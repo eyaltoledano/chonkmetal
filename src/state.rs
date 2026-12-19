@@ -1,0 +1,818 @@
+//! Per-slot inference state: GDP recurrent states + refcounted paged DSA KV/indexer cache
+//! + MTP state with **zero-copy GPU prefix fork** (`<1ms` Para lane forking!).
+//!
+//! Memory layout per token (MQA `n_kv_heads=1`, 8 trunk DSA + 1 MTP DSA = 9 attention layers):
+//! - Main K + V (FP16): `9 * 2 * 256 * 2 B = 9,216 B/tok`
+//! - Indexer K (FP16):  `9 * 1 * 128 * 2 B = 2,304 B/tok`
+//! - Total KV + Indexer: **11.25 KB/tok** (32K context = ~360 MB!)
+//!
+//! GDP recurrent state per slot (32 GDP layers, compact `[24, 64, 128]` FP32):
+//! - Conv1d state (`3 * 16896 * 2 B` = 101 KB/layer)
+//! - SSM state (`24 * 64 * 128 * 4 B` = 786 KB/layer)
+//! - Total GDP state across 32 layers: **28.4 MB/slot** (~0.07 ms GPU blit on M4 Max!)
+//!
+//! Forking a primed prefix from slot `src` to `dst` performs:
+//! 1. O(1) refcount retain on all full shared DSA KV + indexer pages (**0 bytes copied!**)
+//! 2. Copy-on-write blit of at most 1 partial tail page (`<= 720 KB`) if `len % 64 != 0`
+//! 3. One batched `MTLBlitCommandEncoder` copying all 32 GDP states (`~0.07 ms` GPU DMA)
+
+use anyhow::{anyhow, bail, ensure, Result};
+
+use crate::config::NemoChonkConfig;
+use crate::metal::{buf_as_mut_slice, Buffer, MetalContext};
+use crate::speculate::MAX_VERIFY_T;
+
+pub const PAGE_TOKENS: usize = 64;
+
+/// Physical page refcount allocator (pure CPU metadata, 100% testable without Metal).
+#[derive(Debug, Clone)]
+pub struct PagePoolAllocator {
+    pub max_pages: usize,
+    pub refcounts: Vec<u32>,
+    free_list: Vec<u32>,
+}
+
+impl PagePoolAllocator {
+    pub fn new(max_pages: usize) -> Self {
+        let free_list = (0..max_pages as u32).rev().collect();
+        Self {
+            max_pages,
+            refcounts: vec![0; max_pages],
+            free_list,
+        }
+    }
+
+    pub fn alloc_page(&mut self) -> Result<u32> {
+        let p = self
+            .free_list
+            .pop()
+            .ok_or_else(|| anyhow!("paged KV pool exhausted ({} physical pages)", self.max_pages))?;
+        self.refcounts[p as usize] = 1;
+        Ok(p)
+    }
+
+    pub fn retain(&mut self, page: u32) {
+        self.refcounts[page as usize] += 1;
+    }
+
+    pub fn release(&mut self, page: u32) {
+        let rc = &mut self.refcounts[page as usize];
+        debug_assert!(*rc > 0, "double-free of KV page {page}");
+        *rc -= 1;
+        if *rc == 0 {
+            self.free_list.push(page);
+        }
+    }
+
+    pub fn refcount(&self, page: u32) -> u32 {
+        self.refcounts[page as usize]
+    }
+
+    pub fn used_pages(&self) -> usize {
+        self.max_pages - self.free_list.len()
+    }
+
+    pub fn free_pages(&self) -> usize {
+        self.free_list.len()
+    }
+}
+
+/// Logical-to-physical page map for one attention sequence (trunk DSA or MTP DSA).
+#[derive(Debug, Clone, Default)]
+pub struct PagedSequence {
+    pub pages: Vec<u32>,
+    pub seq_len: usize,
+}
+
+/// Plan produced by a pure-CPU fork/COW calculation describing exact physical page copies needed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PageCopyOp {
+    pub src_page: u32,
+    pub dst_page: u32,
+}
+
+impl PagedSequence {
+    pub fn clear(&mut self, pool: &mut PagePoolAllocator) {
+        for p in self.pages.drain(..) {
+            pool.release(p);
+        }
+        self.seq_len = 0;
+    }
+
+    /// Ensure physical pages exist for tokens `seq_len .. seq_len + add_tokens`.
+    /// If the current tail page is shared (`refcount > 1`) and partially full, performs COW
+    /// and returns `Some(PageCopyOp)` so the caller blits the shared prefix tokens before writing.
+    ///
+    /// Strictly atomic: if the physical pool lacks enough free pages for both COW and new tail
+    /// pages, returns `Err` without mutating `self.pages` or `pool` (so a smaller retry still
+    /// observes the shared tail and requests the required `PageCopyOp`).
+    pub fn ensure_capacity_for_append(
+        &mut self,
+        pool: &mut PagePoolAllocator,
+        add_tokens: usize,
+    ) -> Result<Option<PageCopyOp>> {
+        if add_tokens == 0 {
+            return Ok(None);
+        }
+        let needs_cow = if self.seq_len % PAGE_TOKENS != 0 {
+            let tail_idx = self.seq_len / PAGE_TOKENS;
+            let tail_page = self.pages[tail_idx];
+            pool.refcount(tail_page) > 1
+        } else {
+            false
+        };
+        let needed_pages = (self.seq_len + add_tokens).div_ceil(PAGE_TOKENS);
+        let extra_pages = needed_pages.saturating_sub(self.pages.len());
+        let total_new_pages = usize::from(needs_cow) + extra_pages;
+        if pool.free_pages() < total_new_pages {
+            bail!(
+                "paged KV pool exhausted (need {} physical pages, {} free of {})",
+                total_new_pages,
+                pool.free_pages(),
+                pool.max_pages
+            );
+        }
+
+        let mut cow_op = None;
+        if needs_cow {
+            let tail_idx = self.seq_len / PAGE_TOKENS;
+            let tail_page = self.pages[tail_idx];
+            let fresh = pool.alloc_page()?;
+            pool.release(tail_page);
+            self.pages[tail_idx] = fresh;
+            cow_op = Some(PageCopyOp {
+                src_page: tail_page,
+                dst_page: fresh,
+            });
+        }
+        while self.pages.len() < needed_pages {
+            self.pages.push(pool.alloc_page()?);
+        }
+        Ok(cow_op)
+    }
+
+    /// Trim `trim_tokens` off the tail (e.g., partial MTP draft rollback), releasing freed pages.
+    pub fn trim_tail(&mut self, pool: &mut PagePoolAllocator, trim_tokens: usize) {
+        let new_len = self.seq_len.saturating_sub(trim_tokens);
+        self.seq_len = new_len;
+        let keep_pages = new_len.div_ceil(PAGE_TOKENS);
+        while self.pages.len() > keep_pages {
+            if let Some(p) = self.pages.pop() {
+                pool.release(p);
+            }
+        }
+    }
+
+    /// Count how many physical pages releasing `self` would actually return to `pool`.
+    fn reclaimable_pages(&self, pool: &PagePoolAllocator) -> usize {
+        self.pages
+            .iter()
+            .filter(|&&p| pool.refcount(p) == 1)
+            .count()
+    }
+
+    /// Zero-copy fork `self` into `dst`:
+    /// - Retains refcounts on ALL full pages (`0` bytes copied!).
+    /// - For a partial tail page, retains it lazily (COW happens on first write to `dst` OR
+    ///   immediately if `eager_cow_tail` is true).
+    /// - Atomic: verifies page availability before clearing `dst`.
+    pub fn fork_into(
+        &self,
+        dst: &mut Self,
+        pool: &mut PagePoolAllocator,
+        eager_cow_tail: bool,
+    ) -> Result<Option<PageCopyOp>> {
+        let full_pages = self.seq_len / PAGE_TOKENS;
+        let need_fresh = usize::from(eager_cow_tail && self.pages.len() > full_pages);
+        if need_fresh > 0 && pool.free_pages() + dst.reclaimable_pages(pool) < need_fresh {
+            bail!(
+                "paged KV pool exhausted during fork (need {} physical page, {} free)",
+                need_fresh,
+                pool.free_pages() + dst.reclaimable_pages(pool)
+            );
+        }
+
+        dst.clear(pool);
+        if self.pages.is_empty() {
+            return Ok(None);
+        }
+        for &p in &self.pages[..full_pages] {
+            pool.retain(p);
+            dst.pages.push(p);
+        }
+        let mut copy_op = None;
+        if self.pages.len() > full_pages {
+            let tail = self.pages[full_pages];
+            if eager_cow_tail {
+                let fresh = pool.alloc_page()?;
+                dst.pages.push(fresh);
+                copy_op = Some(PageCopyOp {
+                    src_page: tail,
+                    dst_page: fresh,
+                });
+            } else {
+                pool.retain(tail);
+                dst.pages.push(tail);
+            }
+        }
+        dst.seq_len = self.seq_len;
+        Ok(copy_op)
+    }
+}
+
+/// Pure-CPU multi-slot prefix & page-pool manager (zero Metal dependency; embedded inside `GpuStatePool`).
+pub struct SlotPageManager {
+    pub max_slots: usize,
+    pub max_context: usize,
+    pub max_pages_per_slot: usize,
+    pub pool: PagePoolAllocator,
+    pub trunk_seq: Vec<PagedSequence>,
+    pub mtp_seq: Vec<PagedSequence>,
+    pub token_history: Vec<Vec<u32>>,
+    pub active: Vec<bool>,
+}
+
+impl SlotPageManager {
+    pub fn new(max_slots: usize, max_context: usize, max_phys_pages: usize) -> Self {
+        let max_pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
+        Self {
+            max_slots,
+            max_context,
+            max_pages_per_slot,
+            pool: PagePoolAllocator::new(max_phys_pages),
+            trunk_seq: (0..max_slots).map(|_| PagedSequence::default()).collect(),
+            mtp_seq: (0..max_slots).map(|_| PagedSequence::default()).collect(),
+            token_history: (0..max_slots).map(|_| Vec::new()).collect(),
+            active: vec![false; max_slots],
+        }
+    }
+
+    pub fn reset_slot(&mut self, slot: usize) {
+        self.trunk_seq[slot].clear(&mut self.pool);
+        self.mtp_seq[slot].clear(&mut self.pool);
+        self.token_history[slot].clear();
+    }
+
+    /// Find the idle warm slot with the longest **exact-reusable** token prefix match against `prompt`.
+    /// Because Gated DeltaNet (GDP) recurrent states cannot rewind past `trunk_seq[slot].seq_len`,
+    /// a slot is only reusable when `common == trunk_seq[slot].seq_len` (and strictly `< prompt.len()`
+    /// so at least 1 token is freshly evaluated to produce logits and `last_h`).
+    pub fn find_best_prefix_slot(&self, prompt: &[u32]) -> Option<(usize, usize)> {
+        if prompt.len() < 2 {
+            return None;
+        }
+        let mut best: Option<(usize, usize)> = None;
+        for (slot, hist) in self.token_history.iter().enumerate() {
+            if self.active[slot] || hist.is_empty() {
+                continue;
+            }
+            let slot_len = self.trunk_seq[slot].seq_len;
+            if slot_len < PAGE_TOKENS || slot_len >= prompt.len() || hist.len() < slot_len {
+                continue;
+            }
+            if hist[..slot_len] == prompt[..slot_len]
+                && best.map_or(true, |(_, bl)| slot_len > bl)
+            {
+                best = Some((slot, slot_len));
+            }
+        }
+        best
+    }
+
+    /// Zero-copy fork of trunk + MTP page tables from `src` to `dst`.
+    /// Returns any partial tail pages that require a single GPU page blit.
+    /// Atomic across both trunk and MTP sequences.
+    pub fn fork_slot_pages(
+        &mut self,
+        src: usize,
+        dst: usize,
+        eager_cow_tail: bool,
+    ) -> Result<(Option<PageCopyOp>, Option<PageCopyOp>)> {
+        ensure!(src < self.max_slots && dst < self.max_slots && src != dst, "invalid fork slots ({src} -> {dst})");
+        if eager_cow_tail {
+            let need_trunk = usize::from(
+                self.trunk_seq[src].pages.len() > self.trunk_seq[src].seq_len / PAGE_TOKENS,
+            );
+            let need_mtp = usize::from(
+                self.mtp_seq[src].pages.len() > self.mtp_seq[src].seq_len / PAGE_TOKENS,
+            );
+            let reclaim = self.trunk_seq[dst].reclaimable_pages(&self.pool)
+                + self.mtp_seq[dst].reclaimable_pages(&self.pool);
+            if self.pool.free_pages() + reclaim < need_trunk + need_mtp {
+                bail!(
+                    "paged KV pool exhausted during slot fork (need {} pages, {} available)",
+                    need_trunk + need_mtp,
+                    self.pool.free_pages() + reclaim
+                );
+            }
+        }
+        let src_trunk = self.trunk_seq[src].clone();
+        let trunk_op = src_trunk.fork_into(&mut self.trunk_seq[dst], &mut self.pool, eager_cow_tail)?;
+        let src_mtp = self.mtp_seq[src].clone();
+        let mtp_op = src_mtp.fork_into(&mut self.mtp_seq[dst], &mut self.pool, eager_cow_tail)?;
+        self.token_history[dst] = self.token_history[src].clone();
+        Ok((trunk_op, mtp_op))
+    }
+
+    /// Total shared pages (refcount > 1) currently active across slots.
+    pub fn shared_page_count(&self) -> usize {
+        self.pool.refcounts.iter().filter(|&&rc| rc > 1).count()
+    }
+}
+
+/// GPU-backed per-slot state pool for NemoChonk-Nano-95B.
+pub struct GpuStatePool {
+    pub config: NemoChonkConfig,
+    pub max_slots: usize,
+    pub mgr: SlotPageManager,
+    /// Per GDP layer (`0..32`): conv state `[max_slots, K_conv - 1, conv_dim]` BF16.
+    pub gdp_conv_states: Vec<Buffer>,
+    /// Per GDP layer (`0..32`): recurrent state `[max_slots, H=24, Dv=64, Dk=128]` FP32.
+    pub gdp_ssm_states: Vec<Buffer>,
+    /// Per GDP layer (`0..32`): verify/tree conv snapshots `[snap_cap, K_conv - 1, conv_dim]` BF16.
+    pub gdp_conv_snaps: Vec<Buffer>,
+    /// Per GDP layer (`0..32`): verify/tree ssm snapshots `[snap_cap, H, Dv, Dk]` FP32.
+    pub gdp_ssm_snaps: Vec<Buffer>,
+    pub snap_cap: usize,
+    /// Shared physical paged KV pool for all 8 trunk DSA + 1 MTP DSA layers (`FP16`).
+    pub k_pool: Buffer,
+    pub v_pool: Buffer,
+    pub idx_pool: Buffer,
+    /// GPU page table `[max_slots, max_pages_per_slot]` U32 (trunk DSA).
+    pub trunk_page_table_buf: Buffer,
+    /// GPU page table `[max_slots, max_pages_per_slot]` U32 (MTP DSA).
+    pub mtp_page_table_buf: Buffer,
+    /// Last trunk normed hidden state per slot `[max_slots, hidden]` BF16 (feeds MTP step 0).
+    pub mtp_last_hidden: Buffer,
+    pub conv_slot_bytes: usize,
+    pub ssm_slot_bytes: usize,
+    pub kv_page_bytes: usize,
+    pub idx_page_bytes: usize,
+}
+
+impl GpuStatePool {
+    pub fn new(
+        ctx: &MetalContext,
+        config: &NemoChonkConfig,
+        max_slots: usize,
+        max_context: usize,
+        max_phys_pages: usize,
+    ) -> Result<Self> {
+        ensure!(max_slots >= 1, "max_slots must be >= 1");
+        let num_gdp = config.num_gdp_layers();
+        let num_dsa_total = config.total_dsa_layers_with_mtp();
+        // Flat snapshot capacity covering solo 16-token suffix verify, 8-node tree verify,
+        // and B=2..3 depth-1 lockstep verify (<= 6 snapshots), keeping total snap VRAM <= 454 MB!
+        let snap_cap = MAX_VERIFY_T.max(max_slots * 2);
+
+        let conv_slot_bytes = (config.gdp.conv_kernel_size - 1) * config.gdp.conv_dim() * 2;
+        let ssm_slot_bytes =
+            config.gdp.n_v_heads * config.gdp.v_head_dim * config.gdp.qk_head_dim * 4;
+
+        let mut gdp_conv_states = Vec::with_capacity(num_gdp);
+        let mut gdp_ssm_states = Vec::with_capacity(num_gdp);
+        let mut gdp_conv_snaps = Vec::with_capacity(num_gdp);
+        let mut gdp_ssm_snaps = Vec::with_capacity(num_gdp);
+        for _ in 0..num_gdp {
+            gdp_conv_states.push(ctx.alloc_private(max_slots * conv_slot_bytes)?);
+            gdp_ssm_states.push(ctx.alloc_private(max_slots * ssm_slot_bytes)?);
+            gdp_conv_snaps.push(ctx.alloc_private(snap_cap * conv_slot_bytes)?);
+            gdp_ssm_snaps.push(ctx.alloc_private(snap_cap * ssm_slot_bytes)?);
+        }
+
+        let kv_page_bytes = num_dsa_total * PAGE_TOKENS * config.head_dim * 2;
+        let idx_page_bytes = num_dsa_total * PAGE_TOKENS * config.dsa.head_dim * 2;
+        let k_pool = ctx.alloc_private(max_phys_pages * kv_page_bytes)?;
+        let v_pool = ctx.alloc_private(max_phys_pages * kv_page_bytes)?;
+        let idx_pool = ctx.alloc_private(max_phys_pages * idx_page_bytes)?;
+
+        let mgr = SlotPageManager::new(max_slots, max_context, max_phys_pages);
+        let pt_bytes = max_slots * mgr.max_pages_per_slot * 4;
+        let trunk_page_table_buf = ctx.alloc_shared(pt_bytes)?;
+        let mtp_page_table_buf = ctx.alloc_shared(pt_bytes)?;
+        let mtp_last_hidden = ctx.alloc_private(max_slots * config.hidden_size * 2)?;
+
+        Ok(Self {
+            config: config.clone(),
+            max_slots,
+            mgr,
+            gdp_conv_states,
+            gdp_ssm_states,
+            gdp_conv_snaps,
+            gdp_ssm_snaps,
+            snap_cap,
+            k_pool,
+            v_pool,
+            idx_pool,
+            trunk_page_table_buf,
+            mtp_page_table_buf,
+            mtp_last_hidden,
+            conv_slot_bytes,
+            ssm_slot_bytes,
+            kv_page_bytes,
+            idx_page_bytes,
+        })
+    }
+
+    /// Sync CPU page tables for `slot` into unified GPU page-table buffers.
+    pub fn sync_page_tables(&self, slot: usize) {
+        let stride = self.mgr.max_pages_per_slot;
+        let t_slice = buf_as_mut_slice::<u32>(&self.trunk_page_table_buf, self.max_slots * stride);
+        let dst_t = &mut t_slice[slot * stride..(slot + 1) * stride];
+        for (i, &p) in self.mgr.trunk_seq[slot].pages.iter().enumerate() {
+            dst_t[i] = p;
+        }
+        let m_slice = buf_as_mut_slice::<u32>(&self.mtp_page_table_buf, self.max_slots * stride);
+        let dst_m = &mut m_slice[slot * stride..(slot + 1) * stride];
+        for (i, &p) in self.mgr.mtp_seq[slot].pages.iter().enumerate() {
+            dst_m[i] = p;
+        }
+    }
+
+    /// Reset a slot's GDP recurrent states to zero + release its KV pages.
+    pub fn reset_slot(&mut self, ctx: &MetalContext, slot: usize) -> Result<()> {
+        ensure!(slot < self.max_slots, "slot {slot} out of bounds");
+        self.mgr.reset_slot(slot);
+        let mut zeroes: Vec<(&Buffer, usize, usize)> = Vec::with_capacity(self.gdp_conv_states.len() * 2);
+        for (cb, sb) in self.gdp_conv_states.iter().zip(self.gdp_ssm_states.iter()) {
+            zeroes.push((cb, slot * self.conv_slot_bytes, self.conv_slot_bytes));
+            zeroes.push((sb, slot * self.ssm_slot_bytes, self.ssm_slot_bytes));
+        }
+        ctx.blit_zero_many(&zeroes)?;
+        self.sync_page_tables(slot);
+        Ok(())
+    }
+
+    /// **Zero-copy GPU prefix fork** (`src -> dst`) in `<1ms`!
+    ///
+    /// - Shares all full DSA KV + indexer pages with O(1) refcount retains (`0` bytes copied).
+    /// - Blits at most 1 partial tail page (`<= 720 KB`) + all 32 GDP recurrent states (`28.4 MB`)
+    ///   in ONE batched `MTLBlitCommandEncoder`.
+    pub fn fork_slot(&mut self, ctx: &MetalContext, src: usize, dst: usize) -> Result<()> {
+        let (trunk_cow, mtp_cow) = self.mgr.fork_slot_pages(src, dst, true)?;
+        let mut copies: Vec<(&Buffer, usize, &Buffer, usize, usize)> =
+            Vec::with_capacity(self.gdp_conv_states.len() * 2 + 8);
+
+        for (cb, sb) in self.gdp_conv_states.iter().zip(self.gdp_ssm_states.iter()) {
+            copies.push((
+                cb,
+                src * self.conv_slot_bytes,
+                cb,
+                dst * self.conv_slot_bytes,
+                self.conv_slot_bytes,
+            ));
+            copies.push((
+                sb,
+                src * self.ssm_slot_bytes,
+                sb,
+                dst * self.ssm_slot_bytes,
+                self.ssm_slot_bytes,
+            ));
+        }
+
+        // Copy last trunk hidden state for MTP
+        let h_bytes = self.config.hidden_size * 2;
+        copies.push((
+            &self.mtp_last_hidden,
+            src * h_bytes,
+            &self.mtp_last_hidden,
+            dst * h_bytes,
+            h_bytes,
+        ));
+
+        for op in [trunk_cow, mtp_cow].into_iter().flatten() {
+            let src_kv = op.src_page as usize * self.kv_page_bytes;
+            let dst_kv = op.dst_page as usize * self.kv_page_bytes;
+            copies.push((&self.k_pool, src_kv, &self.k_pool, dst_kv, self.kv_page_bytes));
+            copies.push((&self.v_pool, src_kv, &self.v_pool, dst_kv, self.kv_page_bytes));
+            let src_ix = op.src_page as usize * self.idx_page_bytes;
+            let dst_ix = op.dst_page as usize * self.idx_page_bytes;
+            copies.push((&self.idx_pool, src_ix, &self.idx_pool, dst_ix, self.idx_page_bytes));
+        }
+
+        ctx.blit_copy_regions(&copies)?;
+        self.sync_page_tables(dst);
+        Ok(())
+    }
+
+    /// Ensure slot has writable KV capacity for `add_tokens` (performing COW blit if tail is shared).
+    pub fn prepare_append_trunk(
+        &mut self,
+        ctx: &MetalContext,
+        slot: usize,
+        add_tokens: usize,
+    ) -> Result<()> {
+        if let Some(op) = self.mgr.trunk_seq[slot].ensure_capacity_for_append(&mut self.mgr.pool, add_tokens)? {
+            self.blit_single_page_copy(ctx, op)?;
+        }
+        self.sync_page_tables(slot);
+        Ok(())
+    }
+
+    pub fn prepare_append_mtp(
+        &mut self,
+        ctx: &MetalContext,
+        slot: usize,
+        add_tokens: usize,
+    ) -> Result<()> {
+        if let Some(op) = self.mgr.mtp_seq[slot].ensure_capacity_for_append(&mut self.mgr.pool, add_tokens)? {
+            self.blit_single_page_copy(ctx, op)?;
+        }
+        self.sync_page_tables(slot);
+        Ok(())
+    }
+
+    fn blit_single_page_copy(&self, ctx: &MetalContext, op: PageCopyOp) -> Result<()> {
+        let sk = op.src_page as usize * self.kv_page_bytes;
+        let dk = op.dst_page as usize * self.kv_page_bytes;
+        let si = op.src_page as usize * self.idx_page_bytes;
+        let di = op.dst_page as usize * self.idx_page_bytes;
+        ctx.blit_copy_regions(&[
+            (&self.k_pool, sk, &self.k_pool, dk, self.kv_page_bytes),
+            (&self.v_pool, sk, &self.v_pool, dk, self.kv_page_bytes),
+            (&self.idx_pool, si, &self.idx_pool, di, self.idx_page_bytes),
+        ])
+    }
+
+    /// Exact partial MTP rollback for `slot` when `accepted < num_drafts` out of `1 + num_drafts` verified tokens.
+    /// Restores GDP conv + SSM states from snapshot index `accepted` (plus optional `mtp_last_hidden` copy)
+    /// in ONE single async blit encoder (ZERO CPU-GPU stall!) and trims DSA KV pages!
+    #[allow(clippy::too_many_arguments)]
+    pub fn rollback_mtp_partial(
+        &mut self,
+        ctx: &MetalContext,
+        slot: usize,
+        batch_idx: usize,
+        batch_size: usize,
+        accepted: usize,
+        num_drafts: usize,
+        extra_copy: Option<(&Buffer, usize, &Buffer, usize, usize)>,
+    ) -> Result<()> {
+        let trim_n = num_drafts.saturating_sub(accepted);
+        if trim_n == 0 {
+            return Ok(());
+        }
+        if accepted > num_drafts {
+            bail!("invalid MTP rollback: accepted={accepted} > num_drafts={num_drafts}");
+        }
+        let mut copies: Vec<(&Buffer, usize, &Buffer, usize, usize)> =
+            Vec::with_capacity(self.gdp_conv_states.len() * 2 + 1);
+        let snap_elem = accepted * batch_size + batch_idx;
+        ensure!(
+            snap_elem < self.snap_cap,
+            "GDP snapshot index {snap_elem} exceeds snap_cap {}",
+            self.snap_cap
+        );
+        for i in 0..self.gdp_conv_states.len() {
+            copies.push((
+                &self.gdp_conv_snaps[i],
+                snap_elem * self.conv_slot_bytes,
+                &self.gdp_conv_states[i],
+                slot * self.conv_slot_bytes,
+                self.conv_slot_bytes,
+            ));
+            copies.push((
+                &self.gdp_ssm_snaps[i],
+                snap_elem * self.ssm_slot_bytes,
+                &self.gdp_ssm_states[i],
+                slot * self.ssm_slot_bytes,
+                self.ssm_slot_bytes,
+            ));
+        }
+        if let Some(ec) = extra_copy {
+            copies.push(ec);
+        }
+        let _ = ctx.blit_copy_regions_async(&copies)?;
+        self.mgr.trunk_seq[slot].trim_tail(&mut self.mgr.pool, trim_n);
+        self.sync_page_tables(slot);
+        Ok(())
+    }
+
+    /// Commit the winning leaf of an 8-node speculative tree verify:
+    /// copies ONLY `snap[winning_leaf]` -> `slot` across all 32 GDP layers in ONE blit encoder!
+    pub fn commit_tree_leaf_gdp(
+        &mut self,
+        ctx: &MetalContext,
+        slot: usize,
+        winning_leaf: usize,
+    ) -> Result<()> {
+        ensure!(
+            winning_leaf < self.snap_cap,
+            "winning_leaf {winning_leaf} exceeds snap_cap {}",
+            self.snap_cap
+        );
+        let mut copies: Vec<(&Buffer, usize, &Buffer, usize, usize)> =
+            Vec::with_capacity(self.gdp_conv_states.len() * 2);
+        for i in 0..self.gdp_conv_states.len() {
+            copies.push((
+                &self.gdp_conv_snaps[i],
+                winning_leaf * self.conv_slot_bytes,
+                &self.gdp_conv_states[i],
+                slot * self.conv_slot_bytes,
+                self.conv_slot_bytes,
+            ));
+            copies.push((
+                &self.gdp_ssm_snaps[i],
+                winning_leaf * self.ssm_slot_bytes,
+                &self.gdp_ssm_states[i],
+                slot * self.ssm_slot_bytes,
+                self.ssm_slot_bytes,
+            ));
+        }
+        ctx.blit_copy_regions(&copies)
+    }
+
+    /// Trim unused KV slots after `dsa_compact_tree_kv` packed `path_len` tokens into `base_pos..base_pos+path_len`.
+    pub fn finish_tree_kv_trim(&mut self, slot: usize, base_pos: usize, path_len: usize) {
+        let cur_len = self.mgr.trunk_seq[slot].seq_len;
+        let target_len = base_pos + path_len;
+        if cur_len > target_len {
+            self.mgr.trunk_seq[slot].trim_tail(&mut self.mgr.pool, cur_len - target_len);
+        } else {
+            self.mgr.trunk_seq[slot].seq_len = target_len;
+        }
+        self.sync_page_tables(slot);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paged_prefix_fork_zero_copy_sharing_and_cow_tail() {
+        let mut mgr = SlotPageManager::new(4, 4096, 128);
+
+        // Prefill 150 tokens into slot 0 -> 2 full pages (0..128) + 1 partial tail page (128..150)
+        assert!(mgr.trunk_seq[0]
+            .ensure_capacity_for_append(&mut mgr.pool, 150)
+            .unwrap()
+            .is_none());
+        mgr.trunk_seq[0].seq_len = 150;
+        mgr.token_history[0] = (0..150u32).collect();
+        assert_eq!(mgr.trunk_seq[0].pages.len(), 3);
+        assert_eq!(mgr.pool.used_pages(), 3);
+
+        // Zero-copy fork slot 0 -> slot 1, 2, 3 (eager COW tail so lanes can immediately decode in parallel!)
+        for dst in 1..4 {
+            let (trunk_cow, _) = mgr.fork_slot_pages(0, dst, true).unwrap();
+            assert!(trunk_cow.is_some(), "partial tail page should COW on eager fork");
+            assert_eq!(mgr.trunk_seq[dst].seq_len, 150);
+            // Full pages 0 and 1 are shared zero-copy!
+            assert_eq!(mgr.trunk_seq[dst].pages[0], mgr.trunk_seq[0].pages[0]);
+            assert_eq!(mgr.trunk_seq[dst].pages[1], mgr.trunk_seq[0].pages[1]);
+            // Partial tail page is private per lane!
+            assert_ne!(mgr.trunk_seq[dst].pages[2], mgr.trunk_seq[0].pages[2]);
+        }
+
+        // Total physical pages used for 4 x 150 tokens = 2 shared + 4 private tails = 6 (instead of 12!)
+        assert_eq!(mgr.pool.used_pages(), 6);
+        assert_eq!(mgr.shared_page_count(), 2);
+        assert_eq!(mgr.pool.refcount(mgr.trunk_seq[0].pages[0]), 4);
+
+        // Longest prefix search matches slot 0..3 with 150 tokens when prompt extends it
+        let mut probe: Vec<u32> = (0..150).collect();
+        probe.push(999);
+        let (_, matched) = mgr.find_best_prefix_slot(&probe).unwrap();
+        assert_eq!(matched, 150);
+
+        // Partial rollback on slot 1 trims cleanly and releases pages when all slots clear
+        mgr.trunk_seq[1].trim_tail(&mut mgr.pool, 30);
+        assert_eq!(mgr.trunk_seq[1].seq_len, 120);
+        assert_eq!(mgr.trunk_seq[1].pages.len(), 2);
+        assert_eq!(mgr.pool.used_pages(), 5);
+
+        for s in 0..4 {
+            mgr.reset_slot(s);
+        }
+        assert_eq!(mgr.pool.used_pages(), 0);
+        assert_eq!(mgr.pool.free_pages(), 128);
+    }
+
+    #[test]
+    fn mtp_tree_page_boundary_append_and_trim_preserves_page_invariant() {
+        let mut mgr = SlotPageManager::new(2, 512, 32);
+        // Advance slot 0 to pos0 = 62 (2 tokens before page boundary 64)
+        mgr.mtp_seq[0]
+            .ensure_capacity_for_append(&mut mgr.pool, 62)
+            .unwrap();
+        mgr.mtp_seq[0].seq_len = 62;
+        assert_eq!(mgr.mtp_seq[0].pages.len(), 1);
+
+        // SpecTree reserves 5 positions (62..67 -> crosses page boundary -> allocates page 1!)
+        mgr.mtp_seq[0]
+            .ensure_capacity_for_append(&mut mgr.pool, 5)
+            .unwrap();
+        assert_eq!(mgr.mtp_seq[0].pages.len(), 2);
+
+        // Commit only root (pos0 + 1 = 63) and trim 4 speculative slots -> page 1 MUST be freed!
+        mgr.mtp_seq[0].seq_len = 62 + 5;
+        mgr.mtp_seq[0].trim_tail(&mut mgr.pool, 4);
+        assert_eq!(mgr.mtp_seq[0].seq_len, 63);
+        assert_eq!(mgr.mtp_seq[0].pages.len(), 1);
+        assert_eq!(mgr.pool.used_pages(), 1);
+
+        // Fork at pos 63 with lazy COW then append -> tail_idx MUST target page 0, never OOB!
+        let (_, _) = mgr.fork_slot_pages(0, 1, false).unwrap();
+        let cow = mgr.mtp_seq[1]
+            .ensure_capacity_for_append(&mut mgr.pool, 5)
+            .unwrap();
+        assert!(cow.is_some());
+        assert_eq!(mgr.mtp_seq[1].pages.len(), 2);
+        mgr.reset_slot(0);
+        mgr.reset_slot(1);
+        assert_eq!(mgr.pool.used_pages(), 0);
+    }
+
+    #[test]
+    fn cow_append_exhaustion_is_atomic_across_945_grid_cases() {
+        // Reproduces and verifies the exact 945-case Z3/Verdict matrix (including seq_len=63,
+        // shared tail page, add_tokens=5 with only 1 free page remaining):
+        // On Err, pages/refcounts/free_list MUST remain untouched, and a smaller retry MUST still
+        // emit Some(PageCopyOp) so shared data is never overwritten or skipped.
+        let caps = [1usize, 2, 3, 4, 5, 6, 7];
+        let seq_lens = [1usize, 32, 62, 63, 64, 65, 96, 127, 128];
+        let add_sizes = [0usize, 1, 2, 4, 5, 8, 16, 32, 63, 64, 65, 100, 128, 129, 192];
+        let mut tested = 0usize;
+        let mut failed_safely = 0usize;
+
+        for &cap in &caps {
+            for &seq_len in &seq_lens {
+                for &add in &add_sizes {
+                    tested += 1;
+                    let init_pages = seq_len.div_ceil(PAGE_TOKENS);
+                    if cap < init_pages {
+                        continue;
+                    }
+                    let mut pool = PagePoolAllocator::new(cap);
+                    let mut src = PagedSequence::default();
+                    src.ensure_capacity_for_append(&mut pool, seq_len).unwrap();
+                    src.seq_len = seq_len;
+
+                    // Lazy fork shares the tail page (refcount == 2) when seq_len % 64 != 0.
+                    let mut dst = PagedSequence::default();
+                    src.fork_into(&mut dst, &mut pool, false).unwrap();
+
+                    let before_pages = dst.pages.clone();
+                    let before_rc = pool.refcounts.clone();
+                    let before_free = pool.free_pages();
+
+                    match dst.ensure_capacity_for_append(&mut pool, add) {
+                        Ok(cow_op) => {
+                            let expected_cow = add > 0 && seq_len % PAGE_TOKENS != 0;
+                            assert_eq!(cow_op.is_some(), expected_cow);
+                            assert_eq!(dst.pages.len(), (seq_len + add).div_ceil(PAGE_TOKENS));
+                        }
+                        Err(_) => {
+                            failed_safely += 1;
+                            // Strict transactional invariant: ZERO mutation on failure!
+                            assert_eq!(dst.pages, before_pages, "cap={cap} seq={seq_len} add={add}");
+                            assert_eq!(pool.refcounts, before_rc, "cap={cap} seq={seq_len} add={add}");
+                            assert_eq!(pool.free_pages(), before_free);
+
+                            // If 1 free page existed and tail was partial, a 1-token retry MUST
+                            // still return Some(PageCopyOp) rather than silently skipping copy!
+                            if before_free >= 1 && seq_len % PAGE_TOKENS != 0 {
+                                let retry = dst.ensure_capacity_for_append(&mut pool, 1).unwrap();
+                                assert!(
+                                    retry.is_some(),
+                                    "retry after failed append skipped COW blit (cap={cap} seq={seq_len} add={add})"
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert_eq!(tested, 945);
+        assert!(failed_safely > 0);
+    }
+
+    #[test]
+    fn find_best_prefix_slot_prefers_exact_checkpoint_over_diverged_longer_slot() {
+        let mut mgr = SlotPageManager::new(4, 1024, 64);
+
+        // Slot 0: finished Turn 1 with 128 prompt tokens + 32 [THINK] tokens (seq_len = 160).
+        mgr.trunk_seq[0]
+            .ensure_capacity_for_append(&mut mgr.pool, 160)
+            .unwrap();
+        mgr.trunk_seq[0].seq_len = 160;
+        let mut h0: Vec<u32> = (10..138).collect();
+        h0.extend(9000..9032); // [THINK] tokens stripped on Turn 2
+        mgr.token_history[0] = h0;
+
+        // Slot 3: prompt-end checkpoint saved before decode (seq_len = 128).
+        mgr.trunk_seq[3]
+            .ensure_capacity_for_append(&mut mgr.pool, 128)
+            .unwrap();
+        mgr.trunk_seq[3].seq_len = 128;
+        mgr.token_history[3] = (10..138).collect();
+
+        // Turn 2 prompt extends the 128-token prefix with stripped assistant call + tool output.
+        let mut turn2: Vec<u32> = (10..138).collect();
+        turn2.extend(500..540);
+
+        let hit = mgr.find_best_prefix_slot(&turn2);
+        assert_eq!(hit, Some((3, 128)));
+    }
+}

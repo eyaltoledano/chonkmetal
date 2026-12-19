@@ -1,0 +1,22 @@
+/target/
+**/target/
+.DS_Store
+*.swp
+*.swo
+*~
+
+# Local research artifacts, traces, benchmarks, and model weights
+/research/
+/tools/
+*.gguf
+*.safetensors
+*.bin
+*.npz
+*.pt
+*.pth
+*.jsonl
+
+# Local Verdict store (contracts are committed; local DB state is not)
+.verdict/*.db
+.verdict/*.sqlite*
+.verdict/state/

@@ -1,0 +1,16 @@
+//! `chonkmetal` — Clean-slate pure Rust + Metal 3.2 inference engine for Mistral 5 Nano
+//! (`NemoChonk-Nano-95B-A7B-Preview`), built natively on `para-core` for Paracode.
+
+pub mod chat_protocol;
+pub mod config;
+pub mod drafter;
+pub mod lora;
+pub mod metal;
+pub mod model;
+pub mod safetensors;
+pub mod scheduler;
+pub mod server;
+pub mod speculate;
+pub mod state;
+pub mod tekken;
+pub mod weights;

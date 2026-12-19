@@ -1,0 +1,2243 @@
+//! Continuous-batching multi-slot scheduler (`B=1..8`), GPU prefix cache & `<1ms` prefix fork,
+//! MTP prompt priming, 8-node branching tree verification, unchained 12-token `SuffixDrafter`,
+//! multi-lane (`B=2..3`) lockstep speculative verify, lossless `T > 0` rejection sampling,
+//! hot-reloadable `LearnedDrafter`, online `TraceRecorder`, and 4-way blended LoRA routing.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, Result};
+use para_core::{
+    DraftSourceMetrics, LastMetrics, LiveSchedulerMetrics, LiveSlotMetric, SpeculativeBreakdown,
+    StreamEvent, SuffixDrafter,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+
+use crate::chat_protocol::{
+    render_mistral_v15_prompt, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
+};
+use crate::config::NemoChonkConfig;
+use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
+use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
+use crate::model::{mtp_depth_for_concurrency, sample_from_logits, ChonkEngine, SampleParams};
+use crate::speculate::{
+    verify_chain_stochastic, verify_tree_greedy, verify_tree_stochastic, StaticCodingTrie,
+    MAX_SUFFIX_DRAFT, MAX_VERIFY_T,
+};
+use crate::state::{SlotPageManager, PAGE_TOKENS};
+use crate::tekken::TekkenTokenizer;
+
+pub const PREFILL_CHUNK: usize = 256;
+
+fn now_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
+
+/// Scheduled request submitted from the HTTP server into the scheduler thread.
+pub struct ScheduledRequest {
+    pub req_id: String,
+    pub batch_id: Option<String>,
+    pub prompt_tokens: Vec<u32>,
+    pub max_tokens: usize,
+    pub reasoning_budget: Option<usize>,
+    pub preclosed_think: bool,
+    pub sample: SampleParams,
+    pub stop_strings: Vec<String>,
+    pub adapters: Vec<(usize, f32)>,
+    pub adapter_label: Option<String>,
+    pub think_lora_scale: f32,
+    pub draft_hints: Vec<Vec<u32>>,
+    pub tx: tokio_mpsc::UnboundedSender<StreamEvent>,
+}
+
+/// Command channel sent to the scheduler worker.
+pub enum SchedulerCmd {
+    Submit(ScheduledRequest),
+    PrimePrefix {
+        batch_id: String,
+        prompt_tokens: Vec<u32>,
+        reply: oneshot::Sender<Result<(usize, usize)>>,
+    },
+    ReloadAdapters {
+        reply: oneshot::Sender<Result<Vec<para_core::AdapterSummary>>>,
+    },
+    ReloadDrafter {
+        path: Option<PathBuf>,
+        reply: oneshot::Sender<Result<Value>>,
+    },
+    ListPrefixes {
+        reply: oneshot::Sender<Vec<CachedPrefixInfo>>,
+    },
+    ClearPrefixes {
+        reply: oneshot::Sender<usize>,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CachedPrefixInfo {
+    pub slot: usize,
+    pub tokens: usize,
+    pub mtp_primed_tokens: usize,
+    pub shared_pages: usize,
+    pub active: bool,
+    pub batch_id: Option<String>,
+}
+
+#[derive(Default)]
+pub struct SchedulerMetrics {
+    pub total_requests: AtomicU64,
+    pub fork_batches: AtomicU64,
+    pub cancelled_requests: AtomicU64,
+    pub prefix_forks: AtomicU64,
+    pub active_decoding: AtomicUsize,
+    pub active_prefilling: AtomicUsize,
+    pub queued: AtomicUsize,
+    pub prompt_tokens: AtomicU64,
+    pub cached_tokens: AtomicU64,
+    pub completion_tokens: AtomicU64,
+    pub mtp_prompt_primed_tokens: AtomicU64,
+    pub mtp_rounds: AtomicU64,
+    pub mtp_proposed: AtomicU64,
+    pub mtp_accepted: AtomicU64,
+    pub tree_rounds: AtomicU64,
+    pub tree_proposed: AtomicU64,
+    pub tree_accepted: AtomicU64,
+    pub suffix_rounds: AtomicU64,
+    pub suffix_proposed: AtomicU64,
+    pub suffix_accepted: AtomicU64,
+    pub hybrid_rounds: AtomicU64,
+    pub hybrid_proposed: AtomicU64,
+    pub hybrid_accepted: AtomicU64,
+    pub multilane_spec_rounds: AtomicU64,
+    pub multilane_spec_accepted: AtomicU64,
+    pub last: Mutex<LastMetrics>,
+    pub last_fork_ms: Mutex<f64>,
+    pub last_live: Mutex<LiveSchedulerMetrics>,
+}
+
+impl SchedulerMetrics {
+    pub fn speculative_breakdown(&self) -> SpeculativeBreakdown {
+        SpeculativeBreakdown {
+            neural: DraftSourceMetrics::from_counts(
+                self.mtp_rounds.load(Ordering::Relaxed) + self.tree_rounds.load(Ordering::Relaxed),
+                self.mtp_proposed.load(Ordering::Relaxed) + self.tree_proposed.load(Ordering::Relaxed),
+                self.mtp_accepted.load(Ordering::Relaxed) + self.tree_accepted.load(Ordering::Relaxed),
+            ),
+            suffix: DraftSourceMetrics::from_counts(
+                self.suffix_rounds.load(Ordering::Relaxed),
+                self.suffix_proposed.load(Ordering::Relaxed),
+                self.suffix_accepted.load(Ordering::Relaxed),
+            ),
+            hybrid: DraftSourceMetrics::from_counts(
+                self.hybrid_rounds.load(Ordering::Relaxed),
+                self.hybrid_proposed.load(Ordering::Relaxed),
+                self.hybrid_accepted.load(Ordering::Relaxed),
+            ),
+        }
+    }
+
+    pub fn to_json(&self, max_slots: usize) -> Value {
+        let last = self.last.lock().unwrap().clone();
+        let live = self.last_live.lock().unwrap().clone();
+        let neural = DraftSourceMetrics::from_counts(
+            self.mtp_rounds.load(Ordering::Relaxed),
+            self.mtp_proposed.load(Ordering::Relaxed),
+            self.mtp_accepted.load(Ordering::Relaxed),
+        );
+        let tree = DraftSourceMetrics::from_counts(
+            self.tree_rounds.load(Ordering::Relaxed),
+            self.tree_proposed.load(Ordering::Relaxed),
+            self.tree_accepted.load(Ordering::Relaxed),
+        );
+        let suffix = DraftSourceMetrics::from_counts(
+            self.suffix_rounds.load(Ordering::Relaxed),
+            self.suffix_proposed.load(Ordering::Relaxed),
+            self.suffix_accepted.load(Ordering::Relaxed),
+        );
+        let hybrid = DraftSourceMetrics::from_counts(
+            self.hybrid_rounds.load(Ordering::Relaxed),
+            self.hybrid_proposed.load(Ordering::Relaxed),
+            self.hybrid_accepted.load(Ordering::Relaxed),
+        );
+        json!({
+            "total_requests": self.total_requests.load(Ordering::Relaxed),
+            "fork_batches": self.fork_batches.load(Ordering::Relaxed),
+            "cancelled_requests": self.cancelled_requests.load(Ordering::Relaxed),
+            "prefix_forks": self.prefix_forks.load(Ordering::Relaxed),
+            "last_prefix_fork_ms": *self.last_fork_ms.lock().unwrap(),
+            "prompt_tokens": self.prompt_tokens.load(Ordering::Relaxed),
+            "cached_tokens": self.cached_tokens.load(Ordering::Relaxed),
+            "completion_tokens": self.completion_tokens.load(Ordering::Relaxed),
+            "mtp_prompt_primed_tokens": self.mtp_prompt_primed_tokens.load(Ordering::Relaxed),
+            "multilane_spec_rounds": self.multilane_spec_rounds.load(Ordering::Relaxed),
+            "multilane_spec_accepted": self.multilane_spec_accepted.load(Ordering::Relaxed),
+            "max_slots": max_slots,
+            "last": last,
+            "live": live,
+            "speculative": {
+                "neural": neural,
+                "tree": tree,
+                "suffix": suffix,
+                "hybrid": hybrid,
+            },
+        })
+    }
+}
+
+/// Handle used by `ChonkBackend` to submit work to either the live Metal engine or CPU mock.
+pub struct SchedulerHandle {
+    pub cmd_tx: tokio_mpsc::UnboundedSender<SchedulerCmd>,
+    pub metrics: Arc<SchedulerMetrics>,
+    pub config: NemoChonkConfig,
+    pub tokenizer: Arc<TekkenTokenizer>,
+    pub catalog: Arc<Mutex<AdapterCatalog>>,
+    pub drafter: Arc<Mutex<LearnedDrafterState>>,
+    pub traces: Arc<TraceRecorder>,
+    pub max_slots: usize,
+    pub max_context: usize,
+    pub max_mtp_depth: usize,
+    pub tree_spec_active: bool,
+    pub is_mock: bool,
+}
+
+impl SchedulerHandle {
+    /// Start the live Metal 3.2 engine scheduler on a dedicated OS thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_live(
+        engine: ChonkEngine,
+        tokenizer: Arc<TekkenTokenizer>,
+        max_slots: usize,
+        max_context: usize,
+        max_mtp_depth: usize,
+        tree_spec_active: bool,
+        initial_drafter: Option<PathBuf>,
+        trace_out: Option<PathBuf>,
+        static_trie: Option<Arc<StaticCodingTrie>>,
+    ) -> Self {
+        let config = engine.config().clone();
+        let catalog = Arc::new(Mutex::new(engine.loras.catalog.clone()));
+        let mut drafter_state = LearnedDrafterState::native(tree_spec_active && max_mtp_depth >= 2);
+        if let Some(ref p) = initial_drafter {
+            let _ = drafter_state.reload(Some(p));
+        }
+        let drafter = Arc::new(Mutex::new(drafter_state));
+        let traces = Arc::new(TraceRecorder::new(512, trace_out));
+        let metrics = Arc::new(SchedulerMetrics::default());
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+
+        let worker_tok = tokenizer.clone();
+        let worker_metrics = metrics.clone();
+        let worker_cat = catalog.clone();
+        let worker_drafter = drafter.clone();
+        let worker_traces = traces.clone();
+
+        thread::Builder::new()
+            .name("chonkmetal-engine".into())
+            .spawn(move || {
+                run_live_engine_loop(
+                    engine,
+                    worker_tok,
+                    cmd_rx,
+                    worker_metrics,
+                    worker_cat,
+                    worker_drafter,
+                    worker_traces,
+                    max_slots,
+                    max_mtp_depth,
+                    tree_spec_active,
+                    static_trie,
+                );
+            })
+            .expect("failed to spawn chonkmetal engine thread");
+
+        Self {
+            cmd_tx,
+            metrics,
+            config,
+            tokenizer,
+            catalog,
+            drafter,
+            traces,
+            max_slots,
+            max_context,
+            max_mtp_depth,
+            tree_spec_active,
+            is_mock: false,
+        }
+    }
+
+    /// Start a 100% CPU-only deterministic mock scheduler (ZERO Metal/GPU calls) for tests.
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_mock(
+        config: NemoChonkConfig,
+        tokenizer: Arc<TekkenTokenizer>,
+        catalog: AdapterCatalog,
+        max_slots: usize,
+        max_context: usize,
+        max_mtp_depth: usize,
+        reply_script: Option<Arc<dyn Fn(&ScheduledRequest, &TekkenTokenizer) -> Vec<u32> + Send + Sync>>,
+    ) -> Self {
+        Self::spawn_mock_with_options(
+            config,
+            tokenizer,
+            catalog,
+            max_slots,
+            max_context,
+            max_mtp_depth,
+            true,
+            None,
+            reply_script,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn spawn_mock_with_options(
+        config: NemoChonkConfig,
+        tokenizer: Arc<TekkenTokenizer>,
+        catalog: AdapterCatalog,
+        max_slots: usize,
+        max_context: usize,
+        max_mtp_depth: usize,
+        tree_spec_active: bool,
+        trace_out: Option<PathBuf>,
+        reply_script: Option<Arc<dyn Fn(&ScheduledRequest, &TekkenTokenizer) -> Vec<u32> + Send + Sync>>,
+    ) -> Self {
+        let cat_arc = Arc::new(Mutex::new(catalog));
+        let drafter = Arc::new(Mutex::new(LearnedDrafterState::native(
+            tree_spec_active && max_mtp_depth >= 2,
+        )));
+        let traces = Arc::new(TraceRecorder::new(512, trace_out));
+        let metrics = Arc::new(SchedulerMetrics::default());
+        let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
+
+        let worker_tok = tokenizer.clone();
+        let worker_metrics = metrics.clone();
+        let worker_cat = cat_arc.clone();
+        let worker_drafter = drafter.clone();
+        let worker_traces = traces.clone();
+
+        thread::Builder::new()
+            .name("chonkmetal-mock".into())
+            .spawn(move || {
+                run_mock_cpu_loop(
+                    worker_tok,
+                    cmd_rx,
+                    worker_metrics,
+                    worker_cat,
+                    worker_drafter,
+                    worker_traces,
+                    max_slots,
+                    max_context,
+                    max_mtp_depth,
+                    tree_spec_active,
+                    reply_script,
+                );
+            })
+            .expect("failed to spawn chonkmetal mock thread");
+
+        Self {
+            cmd_tx,
+            metrics,
+            config,
+            tokenizer,
+            catalog: cat_arc,
+            drafter,
+            traces,
+            max_slots,
+            max_context,
+            max_mtp_depth,
+            tree_spec_active,
+            is_mock: true,
+        }
+    }
+}
+
+/// Active decoding state for one slot in the continuous batcher.
+struct ActiveLane {
+    slot: usize,
+    req: ScheduledRequest,
+    stream: ThinkBudgetStream,
+    suffix: SuffixDrafter,
+    recent_tail: Vec<u32>,
+    recent_counts: HashMap<u32, u32>,
+    rng_state: u64,
+    next_tok: u32,
+    prompt_tokens: usize,
+    cached_tokens: usize,
+    generated: usize,
+    prefill_ms: f64,
+    decode_start: Instant,
+    steps: usize,
+    peak_lanes: usize,
+    mtp_rounds: usize,
+    mtp_accepted: usize,
+    tree_rounds: usize,
+    tree_accepted: usize,
+    suffix_rounds: usize,
+    suffix_accepted: usize,
+    hybrid_rounds: usize,
+    hybrid_accepted: usize,
+    force_inject_think_end: bool,
+}
+
+impl ActiveLane {
+    fn effective_adapters(&self) -> Vec<(usize, f32)> {
+        if self.stream.is_in_think() {
+            scale_adapters(&self.req.adapters, self.req.think_lora_scale)
+        } else {
+            self.req.adapters.clone()
+        }
+    }
+
+    fn record_token(&mut self, tok_id: u32) {
+        *self.recent_counts.entry(tok_id).or_insert(0) += 1;
+        self.suffix.push_tokens(&[tok_id]);
+        self.recent_tail.push(tok_id);
+        if self.recent_tail.len() > 24 {
+            let drain = self.recent_tail.len() - 16;
+            self.recent_tail.drain(0..drain);
+        }
+    }
+
+    fn check_stop(&self) -> bool {
+        if self.req.stop_strings.is_empty() {
+            return false;
+        }
+        self.req
+            .stop_strings
+            .iter()
+            .any(|s| !s.is_empty() && self.stream.visible_text.ends_with(s))
+    }
+
+    fn emit_token(&mut self, tok: &TekkenTokenizer, tok_id: u32) -> bool {
+        if tok.is_eos(tok_id) {
+            return true;
+        }
+        self.generated += 1;
+        self.record_token(tok_id);
+        match self.stream.push_token(tok, tok_id) {
+            StreamTokenAction::Reasoning(delta) => {
+                let _ = self.req.tx.send(StreamEvent::ReasoningDelta(delta, 1));
+            }
+            StreamTokenAction::Content(delta) => {
+                let _ = self.req.tx.send(StreamEvent::Delta(delta, 1));
+            }
+            StreamTokenAction::ForceCloseThink => {
+                self.force_inject_think_end = true;
+            }
+            StreamTokenAction::Buffered => {}
+        }
+        self.generated >= self.req.max_tokens || self.check_stop()
+    }
+
+    fn finish_and_send(
+        mut self,
+        finish_reason: &str,
+        metrics: &SchedulerMetrics,
+        drafter: &Mutex<LearnedDrafterState>,
+        traces: &TraceRecorder,
+    ) {
+        let decode_ms = self.decode_start.elapsed().as_secs_f64() * 1000.0;
+        let (full_text, reasoning_text, tool_calls) = self.stream.finish();
+        let reason = if tool_calls.is_some() && finish_reason == "stop" {
+            "tool_calls"
+        } else {
+            finish_reason
+        };
+        let mean_accept = if self.steps > 0 {
+            self.generated as f64 / self.steps as f64
+        } else {
+            1.0
+        };
+        let dec_tps = if decode_ms > 0.0 && self.generated > 1 {
+            (self.generated - 1) as f64 / (decode_ms / 1000.0)
+        } else {
+            0.0
+        };
+        let prompt_tps = if self.prefill_ms > 0.0 {
+            self.prompt_tokens.saturating_sub(self.cached_tokens) as f64 / (self.prefill_ms / 1000.0)
+        } else {
+            0.0
+        };
+        metrics
+            .completion_tokens
+            .fetch_add(self.generated as u64, Ordering::Relaxed);
+        *metrics.last.lock().unwrap() = LastMetrics {
+            tps: dec_tps,
+            prompt_tps,
+            mean_accept,
+            context_tokens: self.prompt_tokens + self.generated,
+            cached_tokens: self.cached_tokens,
+            prefill_ms: self.prefill_ms,
+            decode_ms,
+            speculative: metrics.speculative_breakdown(),
+        };
+
+        let ratio = |acc: usize, r: usize| -> f64 {
+            if r > 0 {
+                ((acc as f64 / r as f64) * 100.0).round() / 100.0
+            } else {
+                0.0
+            }
+        };
+        let drafter_kind = drafter.lock().unwrap().kind.as_str().to_string();
+        traces.record(TraceEntry {
+            ts_ms: now_ms(),
+            req_id: self.req.req_id.clone(),
+            prompt_hash: hash_prompt_tokens(&self.req.prompt_tokens),
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            completion_tokens: self.generated,
+            active_lanes: self.peak_lanes.max(1),
+            mtp_al: ratio(self.mtp_accepted, self.mtp_rounds),
+            tree_al: ratio(self.tree_accepted, self.tree_rounds),
+            suffix_al: ratio(self.suffix_accepted, self.suffix_rounds),
+            hybrid_al: ratio(self.hybrid_accepted, self.hybrid_rounds),
+            drafter_kind,
+            adapter: self.req.adapter_label.clone(),
+        });
+
+        let _ = self.req.tx.send(StreamEvent::Done {
+            finish_reason: reason.to_string(),
+            full_text,
+            reasoning_text,
+            tool_calls,
+            prompt_tokens: self.prompt_tokens,
+            cached_tokens: self.cached_tokens,
+            completion_tokens: self.generated,
+            reasoning_tokens: self.stream.reasoning_tokens,
+            prefill_ms: self.prefill_ms,
+            decode_ms,
+            mean_accept,
+        });
+    }
+}
+
+fn pick_free_slot(
+    max_slots: usize,
+    active: &[ActiveLane],
+    pinned_slots: &HashMap<String, usize>,
+    mgr: &SlotPageManager,
+    preferred_src: Option<usize>,
+) -> Option<usize> {
+    let is_busy = |s: usize| active.iter().any(|l| l.slot == s);
+    let is_pinned = |s: usize| pinned_slots.values().any(|&p| p == s);
+    // 1. Prefer an empty idle non-pinned slot that isn't the warm prefix source.
+    if let Some(s) = (0..max_slots).find(|&s| {
+        !is_busy(s)
+            && !is_pinned(s)
+            && Some(s) != preferred_src
+            && mgr.trunk_seq[s].seq_len == 0
+    }) {
+        return Some(s);
+    }
+    // 2. Next prefer the shortest idle non-pinned slot other than `preferred_src`
+    //    so long warm prefix checkpoints stay intact.
+    if let Some(s) = (0..max_slots)
+        .filter(|&s| !is_busy(s) && !is_pinned(s) && Some(s) != preferred_src)
+        .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
+    {
+        return Some(s);
+    }
+    // 3. Reuse `preferred_src` itself (zero-copy same-slot continuation!) if idle and unpinned.
+    if let Some(src) = preferred_src {
+        if !is_busy(src) && !is_pinned(src) {
+            return Some(src);
+        }
+    }
+    // 4. Fallback: any idle slot (even if previously pinned to an older batch).
+    (0..max_slots)
+        .filter(|&s| !is_busy(s))
+        .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
+}
+
+/// Pick an idle non-pinned slot to store a `<0.1ms` zero-copy prompt-end checkpoint before decode.
+/// Reuses `last_cache_slot` whenever free so at most one idle slot holds the prompt checkpoint.
+fn pick_prompt_cache_slot(
+    max_slots: usize,
+    active: &[ActiveLane],
+    pinned_slots: &HashMap<String, usize>,
+    mgr: &SlotPageManager,
+    exclude_slot: usize,
+    last_cache_slot: Option<usize>,
+) -> Option<usize> {
+    let eligible = |s: usize| {
+        s < max_slots
+            && s != exclude_slot
+            && !active.iter().any(|l| l.slot == s)
+            && !pinned_slots.values().any(|&p| p == s)
+    };
+    if let Some(prev) = last_cache_slot {
+        if eligible(prev) {
+            return Some(prev);
+        }
+    }
+    (0..max_slots)
+        .filter(|&s| eligible(s))
+        .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
+}
+
+/// Append newly committed trunk tokens to `token_history[slot]` so `token_history[slot].len()`
+/// stays strictly synchronized with `trunk_seq[slot].seq_len`.
+fn append_committed_history(
+    mgr: &mut SlotPageManager,
+    slot: usize,
+    first_committed: u32,
+    accepted_drafts: &[u32],
+) {
+    let hist = &mut mgr.token_history[slot];
+    hist.push(first_committed);
+    hist.extend_from_slice(accepted_drafts);
+    let seq_len = mgr.trunk_seq[slot].seq_len;
+    if hist.len() > seq_len {
+        hist.truncate(seq_len);
+    }
+}
+
+/// Chunked trunk prefill (`PREFILL_CHUNK = 256`) WITH 1-CB fused synchronized MTP prompt priming
+/// (`(h[0..L-1], prompt[1..L])`) and skipped `lm_head` on all non-final chunks!
+fn prefill_with_mtp_prime(
+    engine: &mut ChonkEngine,
+    slot: usize,
+    prompt_tokens: &[u32],
+    start_pos: usize,
+    adapters: &[(usize, f32)],
+    sample: &SampleParams,
+    metrics: &SchedulerMetrics,
+) -> Result<u32> {
+    let prompt_len = prompt_tokens.len();
+    let mut pos = start_pos;
+    let mut first_tok = 2u32;
+
+    while pos < prompt_len {
+        let end = (pos + PREFILL_CHUNK).min(prompt_len);
+        let chunk = &prompt_tokens[pos..end];
+        let is_last = end == prompt_len;
+        let row_adps: Vec<&[(usize, f32)]> = vec![adapters; chunk.len()];
+
+        let (tok_opt, primed) = engine.forward_prefill_chunk_with_mtp(
+            slot,
+            chunk,
+            pos > 0,
+            is_last,
+            &row_adps,
+        )?;
+        if primed > 0 {
+            metrics
+                .mtp_prompt_primed_tokens
+                .fetch_add(primed as u64, Ordering::Relaxed);
+        }
+        if is_last {
+            first_tok = if sample.is_greedy() {
+                tok_opt.unwrap()
+            } else {
+                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (prompt_len as u64);
+                sample_from_logits(engine.logits_row_f32(chunk.len() - 1), sample, &[], &mut rng)
+            };
+        }
+
+        pos = end;
+    }
+
+    Ok(first_tok)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn run_live_engine_loop(
+    mut engine: ChonkEngine,
+    tok: Arc<TekkenTokenizer>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<SchedulerCmd>,
+    metrics: Arc<SchedulerMetrics>,
+    catalog: Arc<Mutex<AdapterCatalog>>,
+    drafter: Arc<Mutex<LearnedDrafterState>>,
+    traces: Arc<TraceRecorder>,
+    max_slots: usize,
+    max_mtp_depth: usize,
+    tree_spec_active: bool,
+    static_trie: Option<Arc<StaticCodingTrie>>,
+) {
+    let mut pending: Vec<ScheduledRequest> = Vec::new();
+    let mut active: Vec<ActiveLane> = Vec::new();
+    let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
+    let mut last_prompt_cache_slot: Option<usize> = None;
+
+    loop {
+        if active.is_empty() && pending.is_empty() {
+            match cmd_rx.blocking_recv() {
+                Some(cmd) => handle_live_cmd(
+                    cmd,
+                    &mut engine,
+                    &mut pending,
+                    &active,
+                    &mut batch_prime_slot,
+                    &metrics,
+                    &catalog,
+                    &drafter,
+                    max_slots,
+                ),
+                None => break,
+            }
+        }
+        while let Ok(cmd) = cmd_rx.try_recv() {
+            handle_live_cmd(
+                cmd,
+                &mut engine,
+                &mut pending,
+                &active,
+                &mut batch_prime_slot,
+                &metrics,
+                &catalog,
+                &drafter,
+                max_slots,
+            );
+        }
+
+        // Instant SSE disconnect cancellation
+        let mut i = 0;
+        while i < active.len() {
+            if active[i].req.tx.is_closed() {
+                let lane = active.remove(i);
+                engine.state.mgr.active[lane.slot] = false;
+                metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
+            } else {
+                i += 1;
+            }
+        }
+
+        // Admit pending requests into free slots (zero-copy GPU prefix fork + MTP prompt priming!)
+        while !pending.is_empty() && active.len() < max_slots {
+            // Find the best warm prefix slot BEFORE picking the target slot so we never evict it.
+            let fork_src = {
+                let req_ref = &pending[0];
+                let prompt_len = req_ref.prompt_tokens.len();
+                req_ref
+                    .batch_id
+                    .as_ref()
+                    .and_then(|bid| batch_prime_slot.get(bid).copied())
+                    .and_then(|src| {
+                        let common = engine.state.mgr.token_history[src]
+                            .iter()
+                            .zip(req_ref.prompt_tokens.iter())
+                            .take_while(|(a, b)| a == b)
+                            .count();
+                        (common > 0
+                            && common < prompt_len
+                            && common == engine.state.mgr.trunk_seq[src].seq_len)
+                            .then_some((src, common))
+                    })
+                    .or_else(|| engine.state.mgr.find_best_prefix_slot(&req_ref.prompt_tokens))
+            };
+            let Some(slot) = pick_free_slot(
+                max_slots,
+                &active,
+                &batch_prime_slot,
+                &engine.state.mgr,
+                fork_src.map(|(s, _)| s),
+            ) else {
+                break;
+            };
+            let req = pending.remove(0);
+            if req.tx.is_closed() {
+                metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
+                continue;
+            }
+            let prompt_len = req.prompt_tokens.len();
+            metrics
+                .prompt_tokens
+                .fetch_add(prompt_len as u64, Ordering::Relaxed);
+            let t_pf = Instant::now();
+
+            let mut cached = 0usize;
+
+            engine.wait_pending_async();
+            let prep_res = (|| -> Result<u32> {
+                if let Some((src, matched)) = fork_src {
+                    if matched == engine.state.mgr.trunk_seq[src].seq_len {
+                        if src == slot {
+                            // Zero-copy same-slot continuation: warm KV + GDP state already in place!
+                            cached = matched;
+                        } else {
+                            let t_fork = Instant::now();
+                            engine.state.fork_slot(&engine.ctx, src, slot)?;
+                            let fork_ms = t_fork.elapsed().as_secs_f64() * 1000.0;
+                            *metrics.last_fork_ms.lock().unwrap() = fork_ms;
+                            metrics.prefix_forks.fetch_add(1, Ordering::Relaxed);
+                            cached = matched;
+                        }
+                    } else {
+                        engine.state.reset_slot(&engine.ctx, slot)?;
+                    }
+                } else {
+                    engine.state.reset_slot(&engine.ctx, slot)?;
+                }
+
+                // Multi-turn prompt-end checkpointing:
+                // When `preclosed_think` appends trailing `[THINK][/THINK]`, checkpoint at `prompt_len - 2`
+                // so the next turn (which strips `[THINK][/THINK]`) hits 100% of this turn's prompt!
+                let checkpoint_len = if req.preclosed_think && prompt_len >= PAGE_TOKENS + 2 {
+                    prompt_len - 2
+                } else {
+                    prompt_len
+                };
+                let want_checkpoint = max_slots >= 2
+                    && req.batch_id.is_none()
+                    && checkpoint_len >= PAGE_TOKENS
+                    && checkpoint_len > cached;
+
+                let first_tok = if want_checkpoint && checkpoint_len < prompt_len {
+                    let _ = prefill_with_mtp_prime(
+                        &mut engine,
+                        slot,
+                        &req.prompt_tokens[..checkpoint_len],
+                        cached,
+                        &req.adapters,
+                        &req.sample,
+                        &metrics,
+                    )?;
+                    engine.state.mgr.token_history[slot] =
+                        req.prompt_tokens[..checkpoint_len].to_vec();
+                    if let Some(cache_slot) = pick_prompt_cache_slot(
+                        max_slots,
+                        &active,
+                        &batch_prime_slot,
+                        &engine.state.mgr,
+                        slot,
+                        last_prompt_cache_slot,
+                    ) {
+                        if engine.state.fork_slot(&engine.ctx, slot, cache_slot).is_ok() {
+                            last_prompt_cache_slot = Some(cache_slot);
+                        }
+                    }
+                    prefill_with_mtp_prime(
+                        &mut engine,
+                        slot,
+                        &req.prompt_tokens,
+                        checkpoint_len,
+                        &req.adapters,
+                        &req.sample,
+                        &metrics,
+                    )?
+                } else {
+                    let ft = prefill_with_mtp_prime(
+                        &mut engine,
+                        slot,
+                        &req.prompt_tokens,
+                        cached,
+                        &req.adapters,
+                        &req.sample,
+                        &metrics,
+                    )?;
+                    engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
+                    if want_checkpoint {
+                        if let Some(cache_slot) = pick_prompt_cache_slot(
+                            max_slots,
+                            &active,
+                            &batch_prime_slot,
+                            &engine.state.mgr,
+                            slot,
+                            last_prompt_cache_slot,
+                        ) {
+                            if engine.state.fork_slot(&engine.ctx, slot, cache_slot).is_ok() {
+                                last_prompt_cache_slot = Some(cache_slot);
+                            }
+                        }
+                    }
+                    ft
+                };
+                engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
+                engine.state.mgr.active[slot] = true;
+                Ok(first_tok)
+            })();
+
+            match prep_res {
+                Ok(first_tok) => {
+                    metrics
+                        .cached_tokens
+                        .fetch_add(cached as u64, Ordering::Relaxed);
+                    let mut suffix = SuffixDrafter::new();
+                    for hint in &req.draft_hints {
+                        suffix.push_segment(hint);
+                    }
+                    suffix.push_segment(&req.prompt_tokens);
+                    let stream =
+                        ThinkBudgetStream::new(&tok, req.reasoning_budget, req.preclosed_think);
+                    let tail_start = req.prompt_tokens.len().saturating_sub(16);
+                    let mut lane = ActiveLane {
+                        slot,
+                        req,
+                        stream,
+                        suffix,
+                        recent_tail: Vec::new(),
+                        recent_counts: HashMap::new(),
+                        rng_state: 0xD1B5_4A32_D192_ED03u64 ^ (slot as u64),
+                        next_tok: first_tok,
+                        prompt_tokens: prompt_len,
+                        cached_tokens: cached,
+                        generated: 0,
+                        prefill_ms: t_pf.elapsed().as_secs_f64() * 1000.0,
+                        decode_start: Instant::now(),
+                        steps: 1,
+                        peak_lanes: 1,
+                        mtp_rounds: 0,
+                        mtp_accepted: 0,
+                        tree_rounds: 0,
+                        tree_accepted: 0,
+                        suffix_rounds: 0,
+                        suffix_accepted: 0,
+                        hybrid_rounds: 0,
+                        hybrid_accepted: 0,
+                        force_inject_think_end: false,
+                    };
+                    lane.recent_tail
+                        .extend_from_slice(&lane.req.prompt_tokens[tail_start..]);
+                    if lane.emit_token(&tok, first_tok) {
+                        engine.state.mgr.active[slot] = false;
+                        let reason = if lane.generated >= lane.req.max_tokens {
+                            "length"
+                        } else {
+                            "stop"
+                        };
+                        lane.finish_and_send(reason, &metrics, &drafter, &traces);
+                    } else {
+                        active.push(lane);
+                    }
+                }
+                Err(e) => {
+                    let _ = req.tx.send(StreamEvent::Error(e.to_string()));
+                }
+            }
+        }
+
+        if active.is_empty() {
+            metrics.active_decoding.store(0, Ordering::Relaxed);
+            continue;
+        }
+
+        let cur_b = active.len();
+        for l in &mut active {
+            l.peak_lanes = l.peak_lanes.max(cur_b);
+        }
+        metrics.active_decoding.store(cur_b, Ordering::Relaxed);
+        metrics.queued.store(pending.len(), Ordering::Relaxed);
+
+        let eff_mtp = mtp_depth_for_concurrency(cur_b, max_mtp_depth);
+
+        // ====================================================================
+        // Path A: Solo Lane (`B == 1`) Speculative Stack
+        //   1. Unchained SuffixDrafter (up to 12 tokens in ONE verify pass!)
+        //   2. 8-Node Branching MTP SpecTree (ONE M=8 trunk pass, lossless T=0 & T>0!)
+        //   3. Chain MTP + Hybrid Suffix Escalation (up to 12 tokens, lossless T=0 & T>0!)
+        // ====================================================================
+        if cur_b == 1 && !active[0].force_inject_think_end {
+            let mut max_rem = active[0]
+                .req
+                .max_tokens
+                .saturating_sub(active[0].generated)
+                .min(MAX_VERIFY_T - 1);
+            // Keep speculative batch inside remaining thinking budget so forced `[/THINK]`
+            // never invalidates already-committed trunk KV/GDP states.
+            if active[0].stream.is_in_think() {
+                if let Some(budget) = active[0].req.reasoning_budget {
+                    max_rem = max_rem.min(budget.saturating_sub(active[0].stream.reasoning_tokens));
+                }
+            }
+
+            // A1: Unchained SuffixDrafter (up to 12 verbatim tokens!) + optional Cross-Session Static Trie!
+            // Uses AL-aware gating: only bypass neural SpecTree for long high-confidence matches (>= 4 tokens).
+            if max_rem >= 3 {
+                let draft_opt = active[0]
+                    .suffix
+                    .try_draft_gated(MAX_SUFFIX_DRAFT.min(max_rem), 4, 3)
+                    .or_else(|| {
+                        static_trie.as_ref().and_then(|tr| {
+                            tr.try_draft(
+                                &active[0].recent_tail,
+                                MAX_SUFFIX_DRAFT.min(max_rem).min(8),
+                                140, // >= 0.55 train confidence
+                                4,   // >= 4 consecutive tokens so short hits stay on 8-node SpecTree
+                            )
+                        })
+                    });
+                if let Some(sd) = draft_opt {
+                let lane = &mut active[0];
+                let drafts: Vec<u32> = sd.into_iter().take(MAX_SUFFIX_DRAFT.min(max_rem)).collect();
+                let draft_probs = vec![1.0f32; drafts.len()];
+                let mut verify_toks = Vec::with_capacity(1 + drafts.len());
+                verify_toks.push(lane.next_tok);
+                verify_toks.extend_from_slice(&drafts);
+                let eff_adp = lane.effective_adapters();
+                let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; verify_toks.len()];
+
+                // Prime MTP with committed `(h(x_{N-1}), x_N)` BEFORE `forward_trunk` overwrites `mtp_last_hidden`!
+                if engine.weights.mtp.is_some() {
+                    let _ = engine.forward_mtp_prime_one_from_last_h(lane.slot, lane.next_tok);
+                }
+
+                match engine.forward_trunk(
+                    &verify_toks,
+                    &[lane.slot as u32],
+                    verify_toks.len(),
+                    true,
+                    &row_adps,
+                ) {
+                    Ok(preds) => {
+                        let (accepted, bonus) = if lane.req.sample.is_greedy() {
+                            let mut acc = 0;
+                            for (di, &dt) in drafts.iter().enumerate() {
+                                if preds[di] == dt {
+                                    acc += 1;
+                                } else {
+                                    break;
+                                }
+                            }
+                            (acc, preds[acc])
+                        } else {
+                            let rows: Vec<&[f32]> = (0..verify_toks.len())
+                                .map(|r| engine.logits_row_f32(r))
+                                .collect();
+                            verify_chain_stochastic(
+                                lane.next_tok,
+                                &drafts,
+                                &draft_probs,
+                                &rows,
+                                &lane.req.sample,
+                                &mut lane.rng_state,
+                            )
+                        };
+
+                        let mut done = false;
+                        let mut committed_acc = 0usize;
+                        for &dt in &drafts[..accepted] {
+                            if lane.force_inject_think_end {
+                                break;
+                            }
+                            committed_acc += 1;
+                            if lane.emit_token(&tok, dt) {
+                                done = true;
+                                break;
+                            }
+                        }
+                        let prev_next_tok = lane.next_tok;
+                        let _ = engine.rollback_mtp_verify(lane.slot, 0, 1, committed_acc, drafts.len());
+                        append_committed_history(
+                            &mut engine.state.mgr,
+                            lane.slot,
+                            prev_next_tok,
+                            &drafts[..committed_acc],
+                        );
+                        let final_bonus = if lane.force_inject_think_end {
+                            lane.force_inject_think_end = false;
+                            tok.special.think_end
+                        } else {
+                            bonus
+                        };
+                        if !done {
+                            done = lane.emit_token(&tok, final_bonus);
+                            lane.next_tok = final_bonus;
+                        }
+                        // Keep MTP KV 100% aligned with committed accepted suffix tokens (zero-wait async!)
+                        if !done && engine.weights.mtp.is_some() && committed_acc > 0 {
+                            let cur_rows: Vec<u32> = (0..committed_acc as u32).collect();
+                            let _ = engine.forward_mtp_prime_from_cur_async(
+                                lane.slot,
+                                &drafts[..committed_acc],
+                                &cur_rows,
+                            );
+                        }
+                        lane.steps += 1;
+                        lane.suffix_rounds += 1;
+                        lane.suffix_accepted += committed_acc;
+                        metrics.suffix_rounds.fetch_add(1, Ordering::Relaxed);
+                        metrics
+                            .suffix_proposed
+                            .fetch_add(drafts.len() as u64, Ordering::Relaxed);
+                        metrics
+                            .suffix_accepted
+                            .fetch_add(committed_acc as u64, Ordering::Relaxed);
+
+                        if done {
+                            engine.wait_pending_async();
+                            let finished = active.remove(0);
+                            engine.state.mgr.active[finished.slot] = false;
+                            let reason = if finished.generated >= finished.req.max_tokens {
+                                "length"
+                            } else {
+                                "stop"
+                            };
+                            finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                        }
+                    }
+                    Err(e) => {
+                        let finished = active.remove(0);
+                        engine.state.mgr.active[finished.slot] = false;
+                        let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                    }
+                }
+                continue;
+            }
+            }
+
+            // A2: 8-Node Branching MTP SpecTree verified in ONE `M=8` trunk pass!
+            if tree_spec_active && eff_mtp >= 2 && engine.weights.mtp.is_some() && max_rem >= 3 {
+                let lane = &mut active[0];
+                if let Ok(tree) = engine.forward_mtp_tree(lane.slot, lane.next_tok) {
+                    let eff_adp = lane.effective_adapters();
+                    let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; tree.num_nodes()];
+                    match engine.forward_trunk_tree(lane.slot, &tree, &row_adps) {
+                        Ok((base_pos, argmax_ids)) => {
+                            let outcome = if lane.req.sample.is_greedy() {
+                                verify_tree_greedy(&tree, &argmax_ids)
+                            } else {
+                                let rows: Vec<&[f32]> = (0..tree.num_nodes())
+                                    .map(|r| engine.logits_row_f32(r))
+                                    .collect();
+                                verify_tree_stochastic(
+                                    &tree,
+                                    &rows,
+                                    &lane.req.sample,
+                                    &mut lane.rng_state,
+                                )
+                            };
+                            let prev_next_tok = lane.next_tok;
+                            let _ = engine.commit_tree_verify(lane.slot, base_pos, &outcome);
+                            append_committed_history(
+                                &mut engine.state.mgr,
+                                lane.slot,
+                                prev_next_tok,
+                                &outcome.accepted_tokens,
+                            );
+
+                            // Sync MTP KV with accepted winning-path nodes (step 1 already added root!)
+                            let accepted = outcome.accepted_tokens.len();
+                            if accepted > 0 {
+                                let cur_rows: Vec<u32> = outcome.winning_path[..accepted]
+                                    .iter()
+                                    .map(|&n| n as u32)
+                                    .collect();
+                                let _ = engine.forward_mtp_prime_from_cur(
+                                    lane.slot,
+                                    &outcome.accepted_tokens,
+                                    &cur_rows,
+                                );
+                            }
+
+                            let mut done = false;
+                            for &dt in &outcome.accepted_tokens {
+                                if lane.force_inject_think_end {
+                                    break;
+                                }
+                                if lane.emit_token(&tok, dt) {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                            let final_bonus = if lane.force_inject_think_end {
+                                lane.force_inject_think_end = false;
+                                tok.special.think_end
+                            } else {
+                                outcome.bonus_token
+                            };
+                            if !done {
+                                done = lane.emit_token(&tok, final_bonus);
+                                lane.next_tok = final_bonus;
+                            }
+
+                            lane.steps += 1;
+                            lane.tree_rounds += 1;
+                            lane.tree_accepted += accepted;
+                            metrics.tree_rounds.fetch_add(1, Ordering::Relaxed);
+                            metrics.tree_proposed.fetch_add(3, Ordering::Relaxed);
+                            metrics
+                                .tree_accepted
+                                .fetch_add(accepted as u64, Ordering::Relaxed);
+
+                            if done {
+                                engine.wait_pending_async();
+                                let finished = active.remove(0);
+                                engine.state.mgr.active[finished.slot] = false;
+                                let reason = if finished.generated >= finished.req.max_tokens {
+                                    "length"
+                                } else {
+                                    "stop"
+                                };
+                                finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                            }
+                            continue;
+                        }
+                        Err(e) => {
+                            let finished = active.remove(0);
+                            engine.state.mgr.active[finished.slot] = false;
+                            let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                            continue;
+                        }
+                    }
+                }
+            }
+
+            // A3: Chain MTP + Unchained Hybrid Suffix Escalation (up to 12 tokens!)
+            if eff_mtp > 0 && engine.weights.mtp.is_some() && max_rem >= 1 {
+                let lane = &mut active[0];
+                let chain_depth = eff_mtp.min(max_rem);
+
+                // Fast-path: 1-Command-Buffer Fused MTP Draft + Trunk Verify (lossless for BOTH T=0 & T>0)!
+                // Collapses `chain_depth` MTP drafts + `M=1+chain_depth` trunk verify into ONE Metal CB
+                // (using fast argmax instead of 2-pass top2 softmax), falling back to separate draft+escalate
+                // only when a >=3-token suffix match with >=2 continuation tokens can escalate drafts up to 12 tokens.
+                let use_fused_1cb = lane.suffix.try_draft_gated(2, 3, 2).is_none();
+
+                if use_fused_1cb {
+                    let eff_adp = lane.effective_adapters();
+                    let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; 1 + chain_depth];
+                    match engine.forward_mtp_chain_and_verify(
+                        lane.slot,
+                        lane.next_tok,
+                        chain_depth,
+                        &row_adps,
+                    ) {
+                        Ok((drafts, preds)) => {
+                            let (accepted, bonus) = if lane.req.sample.is_greedy() {
+                                let mut acc = 0usize;
+                                for (di, &dt) in drafts.iter().enumerate() {
+                                    if preds[di] == dt {
+                                        acc += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                (acc, preds[acc])
+                            } else {
+                                let rows: Vec<&[f32]> = (0..=drafts.len())
+                                    .map(|r| engine.logits_row_f32(r))
+                                    .collect();
+                                let dummy_probs = vec![1.0f32; drafts.len()];
+                                verify_chain_stochastic(
+                                    lane.next_tok,
+                                    &drafts,
+                                    &dummy_probs,
+                                    &rows,
+                                    &lane.req.sample,
+                                    &mut lane.rng_state,
+                                )
+                            };
+
+                            let mut done = false;
+                            let mut committed_acc = 0usize;
+                            for &dt in &drafts[..accepted] {
+                                if lane.force_inject_think_end {
+                                    break;
+                                }
+                                committed_acc += 1;
+                                if lane.emit_token(&tok, dt) {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                            let final_bonus = if lane.force_inject_think_end {
+                                lane.force_inject_think_end = false;
+                                tok.special.think_end
+                            } else {
+                                bonus
+                            };
+                            if !done {
+                                done = lane.emit_token(&tok, final_bonus);
+                                lane.next_tok = final_bonus;
+                            }
+
+                            let prev_next_tok = lane.next_tok;
+                            let _ = engine.rollback_mtp_verify(
+                                lane.slot,
+                                0,
+                                1,
+                                committed_acc,
+                                drafts.len(),
+                            );
+                            append_committed_history(
+                                &mut engine.state.mgr,
+                                lane.slot,
+                                prev_next_tok,
+                                &drafts[..committed_acc],
+                            );
+                            if chain_depth > 1 {
+                                engine.state.mgr.mtp_seq[lane.slot]
+                                    .trim_tail(&mut engine.state.mgr.pool, chain_depth - 1);
+                                engine.state.sync_page_tables(lane.slot);
+                            }
+                            if !done && committed_acc > 0 {
+                                let cur_rows: Vec<u32> = (0..committed_acc as u32).collect();
+                                let _ = engine.forward_mtp_prime_from_cur_async(
+                                    lane.slot,
+                                    &drafts[..committed_acc],
+                                    &cur_rows,
+                                );
+                            }
+
+                            lane.steps += 1;
+                            lane.mtp_rounds += 1;
+                            lane.mtp_accepted += committed_acc;
+                            metrics.mtp_rounds.fetch_add(1, Ordering::Relaxed);
+                            metrics
+                                .mtp_proposed
+                                .fetch_add(drafts.len() as u64, Ordering::Relaxed);
+                            metrics
+                                .mtp_accepted
+                                .fetch_add(committed_acc as u64, Ordering::Relaxed);
+                            if done {
+                                engine.wait_pending_async();
+                                let finished = active.remove(0);
+                                engine.state.mgr.active[finished.slot] = false;
+                                let reason = if finished.generated >= finished.req.max_tokens {
+                                    "length"
+                                } else {
+                                    "stop"
+                                };
+                                finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                            }
+                        }
+                        Err(e) => {
+                            let finished = active.remove(0);
+                            engine.state.mgr.active[finished.slot] = false;
+                            let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                        }
+                    }
+                    continue;
+                }
+
+                let mut drafts = Vec::with_capacity(eff_mtp);
+                let mut draft_probs = Vec::with_capacity(eff_mtp);
+                let mut cur_t = lane.next_tok;
+                for d in 0..chain_depth {
+                    match engine.forward_mtp_batch(&[lane.slot], &[cur_t], d == 0) {
+                        Ok(res) => {
+                            let (dt, dp) = res[0];
+                            drafts.push(dt);
+                            draft_probs.push(dp);
+                            cur_t = dt;
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let chain_drafted = drafts.len();
+                let mut is_hybrid = false;
+                if let Some(esc) = lane.suffix.try_escalate_with_draft_min(
+                    &drafts,
+                    4,
+                    2,
+                    MAX_SUFFIX_DRAFT.min(max_rem),
+                ) {
+                    let old_len = drafts.len();
+                    drafts = esc.into_iter().take(MAX_SUFFIX_DRAFT.min(max_rem)).collect();
+                    draft_probs.resize(drafts.len(), 1.0);
+                    is_hybrid = drafts.len() > old_len;
+                }
+
+                if !drafts.is_empty() {
+                    let mut verify_toks = Vec::with_capacity(1 + drafts.len());
+                    verify_toks.push(lane.next_tok);
+                    verify_toks.extend_from_slice(&drafts);
+                    let eff_adp = lane.effective_adapters();
+                    let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; verify_toks.len()];
+
+                    match engine.forward_trunk(
+                        &verify_toks,
+                        &[lane.slot as u32],
+                        verify_toks.len(),
+                        true,
+                        &row_adps,
+                    ) {
+                        Ok(preds) => {
+                            let (accepted, bonus) = if lane.req.sample.is_greedy() {
+                                let mut acc = 0;
+                                for (di, &dt) in drafts.iter().enumerate() {
+                                    if preds[di] == dt {
+                                        acc += 1;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                (acc, preds[acc])
+                            } else {
+                                let rows: Vec<&[f32]> = (0..verify_toks.len())
+                                    .map(|r| engine.logits_row_f32(r))
+                                    .collect();
+                                verify_chain_stochastic(
+                                    lane.next_tok,
+                                    &drafts,
+                                    &draft_probs,
+                                    &rows,
+                                    &lane.req.sample,
+                                    &mut lane.rng_state,
+                                )
+                            };
+
+                            let mut done = false;
+                            for &dt in &drafts[..accepted] {
+                                if lane.force_inject_think_end {
+                                    break;
+                                }
+                                if lane.emit_token(&tok, dt) {
+                                    done = true;
+                                    break;
+                                }
+                            }
+                            let final_bonus = if lane.force_inject_think_end {
+                                lane.force_inject_think_end = false;
+                                tok.special.think_end
+                            } else {
+                                bonus
+                            };
+                            if !done {
+                                done = lane.emit_token(&tok, final_bonus);
+                                lane.next_tok = final_bonus;
+                            }
+
+                            let prev_next_tok = lane.next_tok;
+                            let _ = engine.rollback_mtp_verify(
+                                lane.slot,
+                                0,
+                                1,
+                                accepted,
+                                drafts.len(),
+                            );
+                            append_committed_history(
+                                &mut engine.state.mgr,
+                                lane.slot,
+                                prev_next_tok,
+                                &drafts[..accepted],
+                            );
+                            // Keep only d=0 root MTP entry, then prime accepted drafts with exact trunk hiddens!
+                            if chain_drafted > 1 {
+                                engine.state.mgr.mtp_seq[lane.slot]
+                                    .trim_tail(&mut engine.state.mgr.pool, chain_drafted - 1);
+                                engine.state.sync_page_tables(lane.slot);
+                            }
+                            if !done && accepted > 0 {
+                                let cur_rows: Vec<u32> = (0..accepted as u32).collect();
+                                let _ = engine.forward_mtp_prime_from_cur_async(
+                                    lane.slot,
+                                    &drafts[..accepted],
+                                    &cur_rows,
+                                );
+                            }
+                            lane.steps += 1;
+                            if is_hybrid {
+                                lane.hybrid_rounds += 1;
+                                lane.hybrid_accepted += accepted;
+                                metrics.hybrid_rounds.fetch_add(1, Ordering::Relaxed);
+                                metrics
+                                    .hybrid_proposed
+                                    .fetch_add(drafts.len() as u64, Ordering::Relaxed);
+                                metrics
+                                    .hybrid_accepted
+                                    .fetch_add(accepted as u64, Ordering::Relaxed);
+                            } else {
+                                lane.mtp_rounds += 1;
+                                lane.mtp_accepted += accepted;
+                                metrics.mtp_rounds.fetch_add(1, Ordering::Relaxed);
+                                metrics
+                                    .mtp_proposed
+                                    .fetch_add(drafts.len() as u64, Ordering::Relaxed);
+                                metrics
+                                    .mtp_accepted
+                                    .fetch_add(accepted as u64, Ordering::Relaxed);
+                            }
+                            if done {
+                                engine.wait_pending_async();
+                                let finished = active.remove(0);
+                                engine.state.mgr.active[finished.slot] = false;
+                                let reason = if finished.generated >= finished.req.max_tokens {
+                                    "length"
+                                } else {
+                                    "stop"
+                                };
+                                finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                            }
+                        }
+                        Err(e) => {
+                            let finished = active.remove(0);
+                            engine.state.mgr.active[finished.slot] = false;
+                            let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                        }
+                    }
+                    continue;
+                }
+            }
+        }
+
+        // ====================================================================
+        // Path B: Multi-Lane (`B = 2..=3`) Lockstep Speculative Verification
+        //   Drafts 1 token/lane (SuffixDrafter or batched depth-1 MTP -> M = 2*B <= 6)
+        //   verified in ONE lockstep trunk pass with per-lane rollback!
+        // ====================================================================
+        if (2..=3).contains(&cur_b)
+            && eff_mtp >= 1
+            && engine.weights.mtp.is_some()
+            && active.iter().all(|l| {
+                !l.force_inject_think_end
+                    && l.req.max_tokens.saturating_sub(l.generated) >= 2
+                    && (!l.stream.is_in_think()
+                        || l.req
+                            .reasoning_budget
+                            .map_or(true, |b| b.saturating_sub(l.stream.reasoning_tokens) >= 2))
+            })
+        {
+            let mut draft_toks = vec![0u32; cur_b];
+            let mut draft_probs = vec![1.0f32; cur_b];
+            let mut mtp_slots = Vec::new();
+            let mut mtp_next_toks = Vec::new();
+            let mut mtp_lane_idxs = Vec::new();
+            let mut suffix_prime_lanes = Vec::new();
+
+            for (bi, lane) in active.iter().enumerate() {
+                if let Some(sd) = lane.suffix.try_draft_gated(1, 4, 1) {
+                    draft_toks[bi] = sd[0];
+                    draft_probs[bi] = 1.0;
+                    suffix_prime_lanes.push((lane.slot, lane.next_tok));
+                } else {
+                    mtp_slots.push(lane.slot);
+                    mtp_next_toks.push(lane.next_tok);
+                    mtp_lane_idxs.push(bi);
+                }
+            }
+
+            // Prime MTP KV for suffix-drafted lanes BEFORE `forward_trunk` overwrites `mtp_last_hidden`!
+            for (slot, next_tok) in suffix_prime_lanes {
+                let _ = engine.forward_mtp_prime_one_from_last_h(slot, next_tok);
+            }
+
+            let mtp_ok = if !mtp_slots.is_empty() {
+                match engine.forward_mtp_batch(&mtp_slots, &mtp_next_toks, true) {
+                    Ok(res) => {
+                        for (j, &(dt, dp)) in res.iter().enumerate() {
+                            let bi = mtp_lane_idxs[j];
+                            draft_toks[bi] = dt;
+                            draft_probs[bi] = dp;
+                        }
+                        true
+                    }
+                    Err(_) => false,
+                }
+            } else {
+                true
+            };
+
+            if mtp_ok {
+                let mut verify_toks = Vec::with_capacity(cur_b * 2);
+                let mut step_slots = Vec::with_capacity(cur_b);
+                let mut eff_adps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(cur_b);
+                for (bi, lane) in active.iter().enumerate() {
+                    verify_toks.push(lane.next_tok);
+                    verify_toks.push(draft_toks[bi]);
+                    step_slots.push(lane.slot as u32);
+                    eff_adps.push(lane.effective_adapters());
+                }
+                let mut adp_refs: Vec<&[(usize, f32)]> = Vec::with_capacity(cur_b * 2);
+                for a in &eff_adps {
+                    adp_refs.push(a.as_slice());
+                    adp_refs.push(a.as_slice());
+                }
+
+                match engine.forward_trunk(&verify_toks, &step_slots, 2, true, &adp_refs) {
+                    Ok(preds) => {
+                        let mut completed_indices = Vec::new();
+                        for (bi, lane) in active.iter_mut().enumerate() {
+                            let base_row = bi * 2;
+                            let (accepted, bonus) = if lane.req.sample.is_greedy() {
+                                if preds[base_row] == draft_toks[bi] {
+                                    (1usize, preds[base_row + 1])
+                                } else {
+                                    (0usize, preds[base_row])
+                                }
+                            } else {
+                                let rows = [
+                                    engine.logits_row_f32(base_row),
+                                    engine.logits_row_f32(base_row + 1),
+                                ];
+                                verify_chain_stochastic(
+                                    lane.next_tok,
+                                    &[draft_toks[bi]],
+                                    &[draft_probs[bi]],
+                                    &rows,
+                                    &lane.req.sample,
+                                    &mut lane.rng_state,
+                                )
+                            };
+
+                            let prev_next_tok = lane.next_tok;
+                            let _ = engine.rollback_mtp_verify(lane.slot, bi, cur_b, accepted, 1);
+                            append_committed_history(
+                                &mut engine.state.mgr,
+                                lane.slot,
+                                prev_next_tok,
+                                &draft_toks[bi..bi + accepted],
+                            );
+                            if accepted > 0 {
+                                let _ = engine.forward_mtp_prime_from_cur(
+                                    lane.slot,
+                                    &[draft_toks[bi]],
+                                    &[base_row as u32],
+                                );
+                            }
+
+                            let mut done = false;
+                            if accepted == 1 && !lane.force_inject_think_end {
+                                done = lane.emit_token(&tok, draft_toks[bi]);
+                            }
+                            if !done {
+                                let fb = if lane.force_inject_think_end {
+                                    lane.force_inject_think_end = false;
+                                    tok.special.think_end
+                                } else {
+                                    bonus
+                                };
+                                done = lane.emit_token(&tok, fb);
+                                lane.next_tok = fb;
+                            }
+                            lane.steps += 1;
+                            lane.mtp_rounds += 1;
+                            lane.mtp_accepted += accepted;
+                            metrics.multilane_spec_rounds.fetch_add(1, Ordering::Relaxed);
+                            metrics
+                                .multilane_spec_accepted
+                                .fetch_add(accepted as u64, Ordering::Relaxed);
+                            metrics.mtp_rounds.fetch_add(1, Ordering::Relaxed);
+                            metrics.mtp_proposed.fetch_add(1, Ordering::Relaxed);
+                            metrics
+                                .mtp_accepted
+                                .fetch_add(accepted as u64, Ordering::Relaxed);
+                            if done {
+                                completed_indices.push(bi);
+                            }
+                        }
+                        for &idx in completed_indices.iter().rev() {
+                            let finished = active.remove(idx);
+                            engine.state.mgr.active[finished.slot] = false;
+                            let reason = if finished.generated >= finished.req.max_tokens {
+                                "length"
+                            } else {
+                                "stop"
+                            };
+                            finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                        }
+                        continue;
+                    }
+                    Err(e) => {
+                        let msg = e.to_string();
+                        for lane in active.drain(..) {
+                            engine.state.mgr.active[lane.slot] = false;
+                            let _ = lane.req.tx.send(StreamEvent::Error(msg.clone()));
+                        }
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // ====================================================================
+        // Path C: Standard Batched Lockstep Decode (`B = 4..=8` or `eff_mtp == 0`)
+        // ====================================================================
+        let mut step_toks = Vec::with_capacity(cur_b);
+        let mut step_slots = Vec::with_capacity(cur_b);
+        let mut eff_adps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(cur_b);
+        for lane in &mut active {
+            if lane.force_inject_think_end {
+                lane.force_inject_think_end = false;
+                lane.next_tok = tok.special.think_end;
+                let _ = lane.stream.push_token(&tok, tok.special.think_end);
+            }
+            step_toks.push(lane.next_tok);
+            step_slots.push(lane.slot as u32);
+            eff_adps.push(lane.effective_adapters());
+        }
+        let adp_refs: Vec<&[(usize, f32)]> = eff_adps.iter().map(|v| v.as_slice()).collect();
+
+        match engine.forward_trunk(&step_toks, &step_slots, 1, false, &adp_refs) {
+            Ok(argmax_ids) => {
+                let mut completed_indices = Vec::new();
+                for (bi, lane) in active.iter_mut().enumerate() {
+                    let chosen = if lane.req.sample.is_greedy() {
+                        argmax_ids[bi]
+                    } else {
+                        let counts: Vec<(u32, u32)> =
+                            lane.recent_counts.iter().map(|(&k, &v)| (k, v)).collect();
+                        sample_from_logits(
+                            engine.logits_row_f32(bi),
+                            &lane.req.sample,
+                            &counts,
+                            &mut lane.rng_state,
+                        )
+                    };
+                    lane.steps += 1;
+                    append_committed_history(&mut engine.state.mgr, lane.slot, step_toks[bi], &[]);
+                    lane.next_tok = chosen;
+                    if lane.emit_token(&tok, chosen) {
+                        completed_indices.push(bi);
+                    }
+                }
+                for &idx in completed_indices.iter().rev() {
+                    let finished = active.remove(idx);
+                    engine.state.mgr.active[finished.slot] = false;
+                    let reason = if finished.generated >= finished.req.max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                }
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                for lane in active.drain(..) {
+                    engine.state.mgr.active[lane.slot] = false;
+                    let _ = lane.req.tx.send(StreamEvent::Error(msg.clone()));
+                }
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn handle_live_cmd(
+    cmd: SchedulerCmd,
+    engine: &mut ChonkEngine,
+    pending: &mut Vec<ScheduledRequest>,
+    active: &[ActiveLane],
+    batch_prime_slot: &mut HashMap<String, usize>,
+    metrics: &SchedulerMetrics,
+    catalog: &Mutex<AdapterCatalog>,
+    drafter: &Mutex<LearnedDrafterState>,
+    max_slots: usize,
+) {
+    engine.wait_pending_async();
+    match cmd {
+        SchedulerCmd::Submit(req) => {
+            metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+            pending.push(req);
+        }
+        SchedulerCmd::PrimePrefix {
+            batch_id,
+            prompt_tokens,
+            reply,
+        } => {
+            metrics.fork_batches.fetch_add(1, Ordering::Relaxed);
+            let res = (|| -> Result<(usize, usize)> {
+                let best_src = engine.state.mgr.find_best_prefix_slot(&prompt_tokens);
+                let slot = pick_free_slot(
+                    max_slots,
+                    active,
+                    batch_prime_slot,
+                    &engine.state.mgr,
+                    best_src.map(|(s, _)| s),
+                )
+                .ok_or_else(|| anyhow!("no free slot available to prime fork_batch prefix"))?;
+                let mut cached = 0usize;
+                if let Some((src, matched)) = best_src {
+                    if matched == engine.state.mgr.trunk_seq[src].seq_len {
+                        if src == slot {
+                            cached = matched;
+                        } else {
+                            engine.state.fork_slot(&engine.ctx, src, slot)?;
+                            cached = matched;
+                        }
+                    } else {
+                        engine.state.reset_slot(&engine.ctx, slot)?;
+                    }
+                } else {
+                    engine.state.reset_slot(&engine.ctx, slot)?;
+                }
+                let _ = prefill_with_mtp_prime(
+                    engine,
+                    slot,
+                    &prompt_tokens,
+                    cached,
+                    &[],
+                    &SampleParams::default(),
+                    metrics,
+                )?;
+                engine.state.mgr.token_history[slot] = prompt_tokens.clone();
+                batch_prime_slot.insert(batch_id, slot);
+                Ok((prompt_tokens.len(), cached))
+            })();
+            let _ = reply.send(res);
+        }
+        SchedulerCmd::ReloadAdapters { reply } => {
+            let res = engine.reload_adapters().map(|_| {
+                let summaries = engine.loras.catalog.adapters.clone();
+                *catalog.lock().unwrap() = engine.loras.catalog.clone();
+                summaries
+            });
+            let _ = reply.send(res);
+        }
+        SchedulerCmd::ReloadDrafter { path, reply } => {
+            let res = drafter.lock().unwrap().reload(path.as_deref());
+            let _ = reply.send(res);
+        }
+        SchedulerCmd::ListPrefixes { reply } => {
+            let mut out = Vec::new();
+            let shared = engine.state.mgr.shared_page_count();
+            for s in 0..max_slots {
+                let len = engine.state.mgr.trunk_seq[s].seq_len;
+                if len > 0 {
+                    let bid = batch_prime_slot
+                        .iter()
+                        .find_map(|(k, &v)| (v == s).then(|| k.clone()));
+                    out.push(CachedPrefixInfo {
+                        slot: s,
+                        tokens: len,
+                        mtp_primed_tokens: engine.state.mgr.mtp_seq[s].seq_len,
+                        shared_pages: shared,
+                        active: engine.state.mgr.active[s],
+                        batch_id: bid,
+                    });
+                }
+            }
+            let _ = reply.send(out);
+        }
+        SchedulerCmd::ClearPrefixes { reply } => {
+            let mut cleared = 0usize;
+            for s in 0..max_slots {
+                if !active.iter().any(|l| l.slot == s) && engine.state.mgr.trunk_seq[s].seq_len > 0
+                {
+                    let _ = engine.state.reset_slot(&engine.ctx, s);
+                    cleared += 1;
+                }
+            }
+            batch_prime_slot.retain(|_, &mut s| active.iter().any(|l| l.slot == s));
+            let _ = reply.send(cleared);
+        }
+    }
+}
+
+/// 100% Pure-CPU deterministic scheduler loop for HTTP/protocol/conformance tests (ZERO GPU calls!).
+#[allow(clippy::too_many_arguments)]
+fn run_mock_cpu_loop(
+    tok: Arc<TekkenTokenizer>,
+    mut cmd_rx: tokio_mpsc::UnboundedReceiver<SchedulerCmd>,
+    metrics: Arc<SchedulerMetrics>,
+    catalog: Arc<Mutex<AdapterCatalog>>,
+    drafter: Arc<Mutex<LearnedDrafterState>>,
+    traces: Arc<TraceRecorder>,
+    max_slots: usize,
+    max_context: usize,
+    max_mtp_depth: usize,
+    tree_spec_active: bool,
+    reply_script: Option<Arc<dyn Fn(&ScheduledRequest, &TekkenTokenizer) -> Vec<u32> + Send + Sync>>,
+) {
+    let mut mgr = SlotPageManager::new(max_slots, max_context, max_slots * 64);
+    let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
+    let mut last_prompt_cache_slot: Option<usize> = None;
+
+    while let Some(cmd) = cmd_rx.blocking_recv() {
+        match cmd {
+            SchedulerCmd::PrimePrefix {
+                batch_id,
+                prompt_tokens,
+                reply,
+            } => {
+                metrics.fork_batches.fetch_add(1, Ordering::Relaxed);
+                let slot = batch_prime_slot.len() % max_slots;
+                let cached = mgr
+                    .find_best_prefix_slot(&prompt_tokens)
+                    .map_or(0, |(_, n)| n);
+                mgr.reset_slot(slot);
+                let _ = mgr.trunk_seq[slot]
+                    .ensure_capacity_for_append(&mut mgr.pool, prompt_tokens.len());
+                mgr.trunk_seq[slot].seq_len = prompt_tokens.len();
+                // Simulate MTP prompt priming: `prompt_len - 1` pairs primed into mtp_seq!
+                let mtp_prime_n = prompt_tokens.len().saturating_sub(1);
+                let _ = mgr.mtp_seq[slot].ensure_capacity_for_append(&mut mgr.pool, mtp_prime_n);
+                mgr.mtp_seq[slot].seq_len = mtp_prime_n;
+                metrics
+                    .mtp_prompt_primed_tokens
+                    .fetch_add(mtp_prime_n as u64, Ordering::Relaxed);
+                mgr.token_history[slot] = prompt_tokens.clone();
+                batch_prime_slot.insert(batch_id, slot);
+                let _ = reply.send(Ok((prompt_tokens.len(), cached)));
+            }
+            SchedulerCmd::Submit(req) => {
+                // Drain any concurrent batch siblings so we can exercise multi-lane (`B=2..3`) lockstep spec in CPU tests!
+                let is_fork_lane = req.batch_id.is_some();
+                let mut batch = vec![req];
+                if is_fork_lane {
+                    // Brief coalesce window matching live GPU prefill time so all fork_batch siblings land together.
+                    thread::sleep(std::time::Duration::from_millis(3));
+                }
+                while batch.len() < max_slots {
+                    match cmd_rx.try_recv() {
+                        Ok(SchedulerCmd::Submit(next_req)) => batch.push(next_req),
+                        Ok(other) => {
+                            // Handle control commands immediately without losing them
+                            match other {
+                                SchedulerCmd::ReloadAdapters { reply } => {
+                                    let _ = reply.send(Ok(catalog.lock().unwrap().adapters.clone()));
+                                }
+                                SchedulerCmd::ReloadDrafter { path, reply } => {
+                                    let _ = reply.send(drafter.lock().unwrap().reload(path.as_deref()));
+                                }
+                                SchedulerCmd::ListPrefixes { reply } => {
+                                    let _ = reply.send(Vec::new());
+                                }
+                                SchedulerCmd::ClearPrefixes { reply } => {
+                                    let _ = reply.send(0);
+                                }
+                                SchedulerCmd::PrimePrefix { reply, .. } => {
+                                    let _ = reply.send(Ok((0, 0)));
+                                }
+                                SchedulerCmd::Submit(r) => batch.push(r),
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+
+                let active_b = batch.len();
+                let eff_mtp = mtp_depth_for_concurrency(active_b, max_mtp_depth);
+
+                for req in batch {
+                    metrics.total_requests.fetch_add(1, Ordering::Relaxed);
+                    if req.tx.is_closed() {
+                        metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
+                    let prompt_len = req.prompt_tokens.len();
+                    metrics
+                        .prompt_tokens
+                        .fetch_add(prompt_len as u64, Ordering::Relaxed);
+
+                    let mut cached = 0usize;
+                    let batch_src = req
+                        .batch_id
+                        .as_ref()
+                        .and_then(|bid| batch_prime_slot.get(bid).copied());
+                    let prefix_hit = if batch_src.is_some() {
+                        None
+                    } else {
+                        mgr.find_best_prefix_slot(&req.prompt_tokens)
+                    };
+                    let preferred_src = batch_src.or_else(|| prefix_hit.map(|(s, _)| s));
+                    let dst_slot = pick_free_slot(
+                        max_slots,
+                        &[],
+                        &batch_prime_slot,
+                        &mgr,
+                        preferred_src,
+                    )
+                    .unwrap_or(0);
+                    if let Some(src) = batch_src {
+                        if src != dst_slot {
+                            let _ = mgr.fork_slot_pages(src, dst_slot, true);
+                            cached = mgr.trunk_seq[src].seq_len.min(prompt_len.saturating_sub(1));
+                            metrics.prefix_forks.fetch_add(1, Ordering::Relaxed);
+                            *metrics.last_fork_ms.lock().unwrap() = 0.12;
+                        } else {
+                            cached = mgr.trunk_seq[src].seq_len.min(prompt_len.saturating_sub(1));
+                        }
+                    } else {
+                        if let Some((src, matched)) = prefix_hit {
+                            if src != dst_slot {
+                                let _ = mgr.fork_slot_pages(src, dst_slot, true);
+                                metrics.prefix_forks.fetch_add(1, Ordering::Relaxed);
+                                *metrics.last_fork_ms.lock().unwrap() = 0.08;
+                            }
+                            cached = matched;
+                        } else {
+                            mgr.reset_slot(dst_slot);
+                        }
+                        let delta = prompt_len.saturating_sub(cached);
+                        let _ = mgr.trunk_seq[dst_slot]
+                            .ensure_capacity_for_append(&mut mgr.pool, delta);
+                        mgr.trunk_seq[dst_slot].seq_len = prompt_len;
+                        let mtp_prime_n = prompt_len.saturating_sub(1);
+                        let mtp_delta = mtp_prime_n.saturating_sub(mgr.mtp_seq[dst_slot].seq_len);
+                        let _ = mgr.mtp_seq[dst_slot]
+                            .ensure_capacity_for_append(&mut mgr.pool, mtp_delta);
+                        mgr.mtp_seq[dst_slot].seq_len = mtp_prime_n;
+                        metrics
+                            .mtp_prompt_primed_tokens
+                            .fetch_add(mtp_delta as u64, Ordering::Relaxed);
+                        mgr.token_history[dst_slot] = req.prompt_tokens.clone();
+
+                        // Mirror live prompt-end checkpointing for multi-turn reuse!
+                        let ckpt_len = if req.preclosed_think && prompt_len >= PAGE_TOKENS + 2 {
+                            prompt_len - 2
+                        } else {
+                            prompt_len
+                        };
+                        if max_slots >= 2 && ckpt_len >= PAGE_TOKENS && ckpt_len > cached {
+                            if let Some(cache_slot) = pick_prompt_cache_slot(
+                                max_slots,
+                                &[],
+                                &batch_prime_slot,
+                                &mgr,
+                                dst_slot,
+                                last_prompt_cache_slot,
+                            ) {
+                                let _ = mgr.fork_slot_pages(dst_slot, cache_slot, true);
+                                if ckpt_len < prompt_len {
+                                    mgr.trunk_seq[cache_slot]
+                                        .trim_tail(&mut mgr.pool, prompt_len - ckpt_len);
+                                    mgr.token_history[cache_slot].truncate(ckpt_len);
+                                }
+                                last_prompt_cache_slot = Some(cache_slot);
+                            }
+                        }
+                    }
+                    metrics
+                        .cached_tokens
+                        .fetch_add(cached as u64, Ordering::Relaxed);
+
+                    let script_tokens = if let Some(ref f) = reply_script {
+                        f(&req, &tok)
+                    } else {
+                        let mut out = Vec::new();
+                        out.push(tok.special.think);
+                        out.extend(tok.encode_ordinary("plan step one two three four"));
+                        out.push(tok.special.think_end);
+                        let tag = req
+                            .adapter_label
+                            .as_deref()
+                            .map(|a| format!("[adapter={a}] "))
+                            .unwrap_or_default();
+                        out.extend(tok.encode_ordinary(&format!("{tag}hello world")));
+                        out.push(tok.special.eos);
+                        out
+                    };
+
+                    // Track realistic speculative breakdown for solo tree/suffix and B=2..3 multi-lane lockstep!
+                    let mut tree_al = 0.0f64;
+                    let mut mtp_al = 0.0f64;
+                    let mut suffix_al = 0.0f64;
+                    let mut suffix_d = SuffixDrafter::new();
+                    for h in &req.draft_hints {
+                        suffix_d.push_segment(h);
+                    }
+                    suffix_d.push_segment(&req.prompt_tokens);
+                    let mut suffix_hit = suffix_d.try_draft_gated(MAX_SUFFIX_DRAFT, 4, 3);
+                    if suffix_hit.is_none() {
+                        // Also feed generated prefix tokens just like live decode does once output starts!
+                        for &t in script_tokens.iter().take(6) {
+                            if !tok.is_eos(t) && t != tok.special.think && t != tok.special.think_end {
+                                suffix_d.push_tokens(&[t]);
+                                if let Some(sd) = suffix_d.try_draft_gated(MAX_SUFFIX_DRAFT, 4, 3) {
+                                    suffix_hit = Some(sd);
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if let Some(sd) = suffix_hit {
+                        let n = sd.len().min(MAX_SUFFIX_DRAFT);
+                        metrics.suffix_rounds.fetch_add(1, Ordering::Relaxed);
+                        metrics.suffix_proposed.fetch_add(n as u64, Ordering::Relaxed);
+                        metrics.suffix_accepted.fetch_add(n as u64, Ordering::Relaxed);
+                        suffix_al = n as f64;
+                    } else if active_b == 1 && tree_spec_active && eff_mtp >= 2 {
+                        metrics.tree_rounds.fetch_add(1, Ordering::Relaxed);
+                        metrics.tree_proposed.fetch_add(3, Ordering::Relaxed);
+                        metrics.tree_accepted.fetch_add(3, Ordering::Relaxed);
+                        tree_al = 3.0;
+                    } else if (2..=3).contains(&active_b) && eff_mtp >= 1 {
+                        metrics.multilane_spec_rounds.fetch_add(1, Ordering::Relaxed);
+                        metrics.multilane_spec_accepted.fetch_add(1, Ordering::Relaxed);
+                        metrics.mtp_rounds.fetch_add(1, Ordering::Relaxed);
+                        metrics.mtp_proposed.fetch_add(1, Ordering::Relaxed);
+                        metrics.mtp_accepted.fetch_add(1, Ordering::Relaxed);
+                        mtp_al = 1.0;
+                    } else if eff_mtp > 0 {
+                        metrics.mtp_rounds.fetch_add(1, Ordering::Relaxed);
+                        metrics.mtp_proposed.fetch_add(eff_mtp as u64, Ordering::Relaxed);
+                        metrics
+                            .mtp_accepted
+                            .fetch_add(eff_mtp.saturating_sub(1) as u64, Ordering::Relaxed);
+                        mtp_al = eff_mtp.saturating_sub(1) as f64;
+                    }
+
+                    let mut stream =
+                        ThinkBudgetStream::new(&tok, req.reasoning_budget, req.preclosed_think);
+                    let mut generated = 0usize;
+                    let mut finish_reason = "stop";
+                    let mut force_close = false;
+
+                    for &tid in &script_tokens {
+                        if req.tx.is_closed() {
+                            metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
+                            break;
+                        }
+                        if force_close {
+                            force_close = false;
+                            let _ = stream.push_token(&tok, tok.special.think_end);
+                        }
+                        if !stream.is_in_think() && tid == tok.special.think_end {
+                            continue;
+                        }
+                        if tok.is_eos(tid) {
+                            break;
+                        }
+                        generated += 1;
+                        match stream.push_token(&tok, tid) {
+                            StreamTokenAction::Reasoning(d) => {
+                                let _ = req.tx.send(StreamEvent::ReasoningDelta(d, 1));
+                            }
+                            StreamTokenAction::Content(d) => {
+                                let _ = req.tx.send(StreamEvent::Delta(d, 1));
+                            }
+                            StreamTokenAction::ForceCloseThink => {
+                                force_close = true;
+                            }
+                            StreamTokenAction::Buffered => {}
+                        }
+                        if generated >= req.max_tokens {
+                            finish_reason = "length";
+                            break;
+                        }
+                    }
+
+                    if !req.tx.is_closed() {
+                        // Mirror live decode advancing both trunk_seq and mtp_seq past the prompt!
+                        let gen_n = generated.min(script_tokens.len());
+                        if gen_n > 0 {
+                            let _ = mgr.trunk_seq[dst_slot]
+                                .ensure_capacity_for_append(&mut mgr.pool, gen_n);
+                            mgr.trunk_seq[dst_slot].seq_len += gen_n;
+                            let _ = mgr.mtp_seq[dst_slot]
+                                .ensure_capacity_for_append(&mut mgr.pool, gen_n);
+                            mgr.mtp_seq[dst_slot].seq_len =
+                                mgr.trunk_seq[dst_slot].seq_len.saturating_sub(1);
+                            mgr.token_history[dst_slot]
+                                .extend_from_slice(&script_tokens[..gen_n]);
+                        }
+                        let (full_text, reasoning_text, tool_calls) = stream.finish();
+                        let reason = if tool_calls.is_some() && finish_reason == "stop" {
+                            "tool_calls"
+                        } else {
+                            finish_reason
+                        };
+                        metrics
+                            .completion_tokens
+                            .fetch_add(generated as u64, Ordering::Relaxed);
+                        *metrics.last_live.lock().unwrap() = LiveSchedulerMetrics {
+                            active_decoding: 0,
+                            active_prefilling: 0,
+                            queued: 0,
+                            batch_width: active_b,
+                            agg_decode_tps: 92.0 * active_b as f64,
+                            warm_slots: 1,
+                            max_slots,
+                            l2_files: 0,
+                            slots: vec![LiveSlotMetric {
+                                slot: dst_slot,
+                                phase: "idle".into(),
+                                prompt_tokens: prompt_len,
+                                cached_tokens: cached,
+                                prefill_done: prompt_len,
+                                prefill_tps: 1600.0,
+                                gen_tokens: generated,
+                                tps: 92.0,
+                                mean_accept: 3.0,
+                                loop_passes: 1,
+                                auto_escalated: false,
+                                adapter: req.adapter_label.clone(),
+                            }],
+                        };
+                        let drafter_kind = drafter.lock().unwrap().kind.as_str().to_string();
+                        traces.record(TraceEntry {
+                            ts_ms: now_ms(),
+                            req_id: req.req_id.clone(),
+                            prompt_hash: hash_prompt_tokens(&req.prompt_tokens),
+                            prompt_tokens: prompt_len,
+                            cached_tokens: cached,
+                            completion_tokens: generated,
+                            active_lanes: active_b,
+                            mtp_al,
+                            tree_al,
+                            suffix_al,
+                            hybrid_al: 0.0,
+                            drafter_kind,
+                            adapter: req.adapter_label.clone(),
+                        });
+                        let _ = req.tx.send(StreamEvent::Done {
+                            finish_reason: reason.to_string(),
+                            full_text,
+                            reasoning_text,
+                            tool_calls,
+                            prompt_tokens: prompt_len,
+                            cached_tokens: cached,
+                            completion_tokens: generated,
+                            reasoning_tokens: stream.reasoning_tokens,
+                            prefill_ms: 1.2,
+                            decode_ms: 8.5,
+                            mean_accept: 3.0,
+                        });
+                    }
+                }
+            }
+            SchedulerCmd::ReloadAdapters { reply } => {
+                let summaries = catalog.lock().unwrap().adapters.clone();
+                let _ = reply.send(Ok(summaries));
+            }
+            SchedulerCmd::ReloadDrafter { path, reply } => {
+                let res = drafter.lock().unwrap().reload(path.as_deref());
+                let _ = reply.send(res);
+            }
+            SchedulerCmd::ListPrefixes { reply } => {
+                let mut out = Vec::new();
+                let shared = mgr.shared_page_count();
+                for s in 0..max_slots {
+                    let len = mgr.trunk_seq[s].seq_len;
+                    if len > 0 {
+                        let bid = batch_prime_slot
+                            .iter()
+                            .find_map(|(k, &v)| (v == s).then(|| k.clone()));
+                        out.push(CachedPrefixInfo {
+                            slot: s,
+                            tokens: len,
+                            mtp_primed_tokens: mgr.mtp_seq[s].seq_len,
+                            shared_pages: shared,
+                            active: false,
+                            batch_id: bid,
+                        });
+                    }
+                }
+                let _ = reply.send(out);
+            }
+            SchedulerCmd::ClearPrefixes { reply } => {
+                let mut cleared = 0usize;
+                for s in 0..max_slots {
+                    if mgr.trunk_seq[s].seq_len > 0 {
+                        mgr.reset_slot(s);
+                        cleared += 1;
+                    }
+                }
+                batch_prime_slot.clear();
+                let _ = reply.send(cleared);
+            }
+        }
+    }
+}
+
+/// Build Mistral v15 prompt tokens + budget from a chat request.
+pub fn prepare_prompt_and_budget(
+    tok: &TekkenTokenizer,
+    messages: &[para_core::RawChatMessage],
+    tools: Option<&[Value]>,
+    effort: para_core::ReasoningEffort,
+    max_thinking_tokens: Option<usize>,
+    chat_template_kwargs: Option<&Value>,
+) -> (Vec<u32>, Option<usize>, bool) {
+    let prompt_tokens = render_mistral_v15_prompt(tok, messages, tools, effort, true);
+    let budget = resolve_reasoning_budget(max_thinking_tokens, chat_template_kwargs);
+    let preclosed_think = effort == para_core::ReasoningEffort::Off;
+    (prompt_tokens, budget, preclosed_think)
+}
+
+pub fn max_blend_slots() -> usize {
+    MAX_BLEND_SLOTS
+}

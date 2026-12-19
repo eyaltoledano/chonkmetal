@@ -1,0 +1,629 @@
+//! Native `para-core` Axum 0.8 HTTP server for `chonkmetal`.
+//!
+//! Serves all 23 Paracode + OpenAI routes via `para_core::build_router`, plus:
+//! - `GET /v1/prefixes` & `DELETE /v1/prefixes` (cached GPU prefix handles inspection & eviction)
+//! - Constant-time Bearer / `x-api-key` authentication middleware (leaving `GET /health` open
+//!   with zero secrets exposed)
+//! - Secret redaction on error paths
+
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::{Request, State};
+use axum::http::{header, HeaderMap, StatusCode};
+use axum::middleware::{self, Next};
+use axum::response::{IntoResponse, Response};
+use axum::routing::get;
+use axum::{Json, Router};
+use para_core::{
+    build_router, normalize_draft_hints, resolve_reasoning_effort, unix_ts, BackendError,
+    BoxFuture, ChatCompletionRequest, DrafterReloadPayload, EffortPayload, ForkBatchRequest,
+    ForkLaneSpec, LaneHandle, ParaBackend, RawChatMessage, ReasoningEffort, StreamEvent,
+    ThinkLoraScalePayload,
+};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc as tokio_mpsc, oneshot};
+
+use crate::chat_protocol::render_mistral_v15_prompt;
+use crate::lora::MAX_BLEND_SLOTS;
+use crate::model::{mtp_depth_for_concurrency, SampleParams};
+use crate::scheduler::{prepare_prompt_and_budget, ScheduledRequest, SchedulerCmd, SchedulerHandle};
+use crate::speculate::{MAX_SUFFIX_DRAFT, MAX_TREE_NODES};
+
+pub struct ChonkBackend {
+    pub model_id: String,
+    pub default_max_tokens: usize,
+    pub scheduler: Arc<SchedulerHandle>,
+    default_effort: Mutex<ReasoningEffort>,
+    think_lora_scale_bits: AtomicU32,
+    api_key: Option<String>,
+}
+
+impl ChonkBackend {
+    pub fn new(
+        model_id: String,
+        default_max_tokens: usize,
+        default_effort: ReasoningEffort,
+        api_key: Option<String>,
+        scheduler: Arc<SchedulerHandle>,
+    ) -> Self {
+        Self {
+            model_id,
+            default_max_tokens,
+            scheduler,
+            default_effort: Mutex::new(default_effort),
+            think_lora_scale_bits: AtomicU32::new(1.0f32.to_bits()),
+            api_key,
+        }
+    }
+
+    pub fn current_effort(&self) -> ReasoningEffort {
+        *self.default_effort.lock().unwrap()
+    }
+
+    pub fn current_think_lora_scale(&self) -> f32 {
+        f32::from_bits(self.think_lora_scale_bits.load(Ordering::Relaxed))
+    }
+
+    pub fn redact(&self, text: &str) -> String {
+        redact_secret(text, self.api_key.as_deref())
+    }
+}
+
+impl ParaBackend for ChonkBackend {
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn max_slots(&self) -> usize {
+        self.scheduler.max_slots
+    }
+
+    fn default_max_tokens(&self) -> usize {
+        self.default_max_tokens
+    }
+
+    fn health(&self) -> Value {
+        let cat = self.scheduler.catalog.lock().unwrap();
+        let adapter_names = cat.names();
+        let has_adapters = !adapter_names.is_empty();
+        let dr = self.scheduler.drafter.lock().unwrap();
+        let cfg = &self.scheduler.config;
+        json!({
+            "status": "ok",
+            "para_core": true,
+            "engine": "chonkmetal",
+            "model": self.model_id,
+            "architecture": cfg.architecture_summary(),
+            "slots": self.scheduler.max_slots,
+            "context_window": self.scheduler.max_context,
+            "fork_batch": true,
+            "prefix_fork": true,
+            "prefix_cache": true,
+            "has_adapters": has_adapters,
+            "adapters": adapter_names,
+            "max_blend_slots": MAX_BLEND_SLOTS,
+            "think_lora_scale": self.current_think_lora_scale(),
+            "reasoning_effort": self.current_effort().as_str(),
+            "mtp_max_depth": self.scheduler.max_mtp_depth,
+            "mtp_prompt_priming": true,
+            "drafter_active": dr.drafter_active(),
+            "drafter_kind": dr.kind.as_str(),
+            "tree_spec_active": self.scheduler.tree_spec_active && self.scheduler.max_mtp_depth >= 2,
+            "tree_nodes": MAX_TREE_NODES,
+            "max_suffix_draft": MAX_SUFFIX_DRAFT,
+            "coalesced_mxfp4_moe": true,
+            "mtp_adaptive_policy": {
+                "lanes_1": mtp_depth_for_concurrency(1, self.scheduler.max_mtp_depth),
+                "lanes_2": mtp_depth_for_concurrency(2, self.scheduler.max_mtp_depth),
+                "lanes_4_plus": mtp_depth_for_concurrency(4, self.scheduler.max_mtp_depth),
+            },
+            "num_experts": cfg.moe.num_experts,
+            "experts_per_tok": cfg.moe.num_experts_per_tok,
+            "mock_mode": self.scheduler.is_mock,
+        })
+    }
+
+    fn models(&self) -> Value {
+        json!({
+            "object": "list",
+            "data": [{
+                "id": self.model_id,
+                "object": "model",
+                "created": unix_ts(),
+                "owned_by": "chonkmetal",
+                "max_model_len": self.scheduler.max_context,
+                "num_experts": self.scheduler.config.moe.num_experts,
+            }]
+        })
+    }
+
+    fn metrics(&self) -> Value {
+        self.scheduler.metrics.to_json(self.scheduler.max_slots)
+    }
+
+    fn kv_cache(&self) -> Value {
+        json!({
+            "paged": true,
+            "page_tokens": crate::state::PAGE_TOKENS,
+            "max_slots": self.scheduler.max_slots,
+            "context_window": self.scheduler.max_context,
+            "dsa_layers": self.scheduler.config.total_dsa_layers_with_mtp(),
+            "gdp_layers": self.scheduler.config.num_gdp_layers(),
+            "prefix_forks": self.scheduler.metrics.prefix_forks.load(Ordering::Relaxed),
+            "last_prefix_fork_ms": *self.scheduler.metrics.last_fork_ms.lock().unwrap(),
+        })
+    }
+
+    fn adapters(&self) -> Value {
+        let cat = self.scheduler.catalog.lock().unwrap();
+        json!({
+            "has_adapters": !cat.is_empty(),
+            "max_blend_slots": MAX_BLEND_SLOTS,
+            "think_lora_scale": self.current_think_lora_scale(),
+            "adapters": cat.adapters,
+        })
+    }
+
+    fn reload_adapters(&self) -> BoxFuture<'_, Result<Value, BackendError>> {
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.scheduler
+                .cmd_tx
+                .send(SchedulerCmd::ReloadAdapters { reply: tx })
+                .map_err(|_| BackendError::unavailable("scheduler closed"))?;
+            let summaries = rx
+                .await
+                .map_err(|_| BackendError::unavailable("scheduler dropped reload reply"))?
+                .map_err(|e| BackendError::internal(self.redact(&e.to_string())))?;
+            Ok(json!({
+                "ok": true,
+                "count": summaries.len(),
+                "adapters": summaries,
+            }))
+        })
+    }
+
+    fn reload_drafter(
+        &self,
+        payload: Option<DrafterReloadPayload>,
+    ) -> BoxFuture<'_, Result<Value, BackendError>> {
+        let path = payload
+            .and_then(|p| p.path)
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .map(std::path::PathBuf::from);
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.scheduler
+                .cmd_tx
+                .send(SchedulerCmd::ReloadDrafter { path, reply: tx })
+                .map_err(|_| BackendError::unavailable("scheduler closed"))?;
+            rx.await
+                .map_err(|_| BackendError::unavailable("scheduler dropped drafter reload reply"))?
+                .map_err(|e| BackendError::bad_request(self.redact(&e.to_string())))
+        })
+    }
+
+    fn set_effort(&self, payload: EffortPayload) -> Value {
+        let effort = ReasoningEffort::parse(&payload.effort).unwrap_or(ReasoningEffort::Low);
+        *self.default_effort.lock().unwrap() = effort;
+        json!({ "ok": true, "reasoning_effort": effort.as_str() })
+    }
+
+    fn set_think_lora_scale(&self, payload: ThinkLoraScalePayload) -> Value {
+        let clamped = if payload.scale.is_finite() {
+            payload.scale.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        self.think_lora_scale_bits
+            .store(clamped.to_bits(), Ordering::Relaxed);
+        json!({ "ok": true, "think_lora_scale": clamped })
+    }
+
+    fn submit_chat(
+        &self,
+        req_id: String,
+        req: ChatCompletionRequest,
+    ) -> BoxFuture<'_, Result<tokio_mpsc::UnboundedReceiver<StreamEvent>, BackendError>> {
+        Box::pin(async move {
+            if req.messages.is_empty() {
+                return Err(BackendError::bad_request("messages must not be empty"));
+            }
+            let enable_thinking = req
+                .chat_template_kwargs
+                .as_ref()
+                .and_then(|v| v.get("enable_thinking"))
+                .and_then(|x| x.as_bool());
+            let effort = resolve_reasoning_effort(
+                req.reasoning_effort.as_deref(),
+                enable_thinking,
+                self.current_effort(),
+            );
+            let tools_slice = req
+                .prefix_tools
+                .as_deref()
+                .or(req.tools.as_deref())
+                .filter(|t| !t.is_empty());
+
+            let (prompt_tokens, reasoning_budget, preclosed_think) = prepare_prompt_and_budget(
+                &self.scheduler.tokenizer,
+                &req.messages,
+                tools_slice,
+                effort,
+                req.max_thinking_tokens,
+                req.chat_template_kwargs.as_ref(),
+            );
+
+            let (adapters, adapter_label, meta_think_scale) = {
+                let cat = self.scheduler.catalog.lock().unwrap();
+                match cat.resolve_spec(req.adapter.as_deref()) {
+                    Some((resolved, label)) => {
+                        let ms = cat.metadata_think_lora_scale(&resolved);
+                        (resolved, Some(label), ms)
+                    }
+                    None => (Vec::new(), None, None),
+                }
+            };
+            let think_lora_scale = req
+                .think_lora_scale
+                .or(meta_think_scale)
+                .unwrap_or_else(|| self.current_think_lora_scale())
+                .clamp(0.0, 1.0);
+
+            let hints_text = normalize_draft_hints(req.draft_hints.as_deref(), None);
+            let draft_hints: Vec<Vec<u32>> = hints_text
+                .iter()
+                .map(|h| self.scheduler.tokenizer.encode_ordinary(h))
+                .collect();
+
+            let max_tokens = req
+                .max_completion_tokens
+                .or(req.max_tokens)
+                .unwrap_or(self.default_max_tokens)
+                .max(1);
+            let sample = SampleParams {
+                temperature: req.temperature.unwrap_or(0.0),
+                top_p: req.top_p.unwrap_or(1.0),
+                top_k: req.top_k.unwrap_or(0),
+                min_p: req.min_p.unwrap_or(0.0),
+                presence_penalty: req.presence_penalty.unwrap_or(0.0),
+                frequency_penalty: req.frequency_penalty.unwrap_or(0.0),
+                repetition_penalty: req.repetition_penalty.unwrap_or(1.0),
+            };
+            let stop_strings = req.stop.map(|s| s.into_vec()).unwrap_or_default();
+
+            let (tx, rx) = tokio_mpsc::unbounded_channel();
+            self.scheduler
+                .cmd_tx
+                .send(SchedulerCmd::Submit(ScheduledRequest {
+                    req_id,
+                    batch_id: None,
+                    prompt_tokens,
+                    max_tokens,
+                    reasoning_budget,
+                    preclosed_think,
+                    sample,
+                    stop_strings,
+                    adapters,
+                    adapter_label,
+                    think_lora_scale,
+                    draft_hints,
+                    tx,
+                }))
+                .map_err(|_| BackendError::unavailable("scheduler stopped"))?;
+
+            Ok(rx)
+        })
+    }
+
+    fn prime_fork<'a>(
+        &'a self,
+        batch_id: &'a str,
+        messages: &'a [RawChatMessage],
+        tools: Option<&'a [Value]>,
+        effort: ReasoningEffort,
+    ) -> BoxFuture<'a, Result<(usize, usize), BackendError>> {
+        let base_tokens =
+            render_mistral_v15_prompt(&self.scheduler.tokenizer, messages, tools, effort, false);
+        // Compute the exact BPE-boundary-invariant prefix shared with any appended user lane:
+        // when `prefix_messages` ends in a `user` turn, `sanitize_mistral_turns` joins the lane's
+        // prompt with `"\n\n"`, which can both drop trailing `[/INST]` and merge trailing whitespace
+        // tokens (e.g. `"\n"` + `"\n\n"` -> `"\n\n\n"`). Taking the LCP against a probe suffix
+        // guarantees every fork lane hits 100% of the primed KV + GDP state via `<1ms` GPU fork!
+        let mut probe_msgs = messages.to_vec();
+        probe_msgs.push(RawChatMessage {
+            role: "user".to_string(),
+            content: Some(Value::String("\u{0001}".to_string())),
+            reasoning_content: None,
+            reasoning: None,
+            tool_calls: None,
+            tool_call_id: None,
+            id: None,
+            name: None,
+        });
+        let probe_tokens =
+            render_mistral_v15_prompt(&self.scheduler.tokenizer, &probe_msgs, tools, effort, false);
+        let lcp = base_tokens
+            .iter()
+            .zip(probe_tokens.iter())
+            .take_while(|(a, b)| a == b)
+            .count();
+        let prompt_tokens = if lcp > 0 {
+            base_tokens[..lcp].to_vec()
+        } else {
+            base_tokens
+        };
+        let bid = batch_id.to_string();
+        Box::pin(async move {
+            let (tx, rx) = oneshot::channel();
+            self.scheduler
+                .cmd_tx
+                .send(SchedulerCmd::PrimePrefix {
+                    batch_id: bid,
+                    prompt_tokens,
+                    reply: tx,
+                })
+                .map_err(|_| BackendError::unavailable("scheduler stopped"))?;
+            rx.await
+                .map_err(|_| BackendError::unavailable("scheduler dropped prime_fork reply"))?
+                .map_err(|e| BackendError::internal(self.redact(&e.to_string())))
+        })
+    }
+
+    fn submit_fork_lane(
+        &self,
+        batch_id: &str,
+        idx: usize,
+        req: &mut ForkBatchRequest,
+        lane: ForkLaneSpec,
+    ) -> Result<LaneHandle, BackendError> {
+        let lane_id = lane.id.clone().unwrap_or_else(|| format!("lane-{idx}"));
+        let default_eff = resolve_reasoning_effort(
+            req.reasoning_effort.as_deref(),
+            None,
+            self.current_effort(),
+        );
+        let effort = resolve_reasoning_effort(lane.reasoning_effort.as_deref(), None, default_eff);
+        let tools_slice = lane
+            .tools
+            .as_deref()
+            .or(req.tools.as_deref())
+            .filter(|t| !t.is_empty());
+
+        let mut all_messages = req.prefix_messages.clone();
+        if !lane.suffix_messages.is_empty() {
+            all_messages.extend(lane.suffix_messages.clone());
+        } else if let Some(ref p) = lane.prompt {
+            all_messages.push(RawChatMessage {
+                role: "user".to_string(),
+                content: Some(Value::String(p.clone())),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                id: None,
+                name: None,
+            });
+        }
+
+        let (prompt_tokens, reasoning_budget, preclosed_think) = prepare_prompt_and_budget(
+            &self.scheduler.tokenizer,
+            &all_messages,
+            tools_slice,
+            effort,
+            lane.max_thinking_tokens.or(req.max_thinking_tokens),
+            None,
+        );
+
+        let (adapters, adapter_label, meta_think_scale) = {
+            let cat = self.scheduler.catalog.lock().unwrap();
+            match cat.resolve_spec(lane.adapter.as_deref()) {
+                Some((resolved, label)) => {
+                    let ms = cat.metadata_think_lora_scale(&resolved);
+                    (resolved, Some(label), ms)
+                }
+                None => (Vec::new(), None, None),
+            }
+        };
+        let think_lora_scale = lane
+            .think_lora_scale
+            .or(req.think_lora_scale)
+            .or(meta_think_scale)
+            .unwrap_or_else(|| self.current_think_lora_scale())
+            .clamp(0.0, 1.0);
+
+        let hints_text =
+            normalize_draft_hints(req.draft_hints.as_deref(), lane.draft_hints.as_deref());
+        let draft_hints: Vec<Vec<u32>> = hints_text
+            .iter()
+            .map(|h| self.scheduler.tokenizer.encode_ordinary(h))
+            .collect();
+
+        let max_tokens = lane
+            .max_tokens
+            .or(req.max_tokens)
+            .unwrap_or(self.default_max_tokens)
+            .max(1);
+        let sample = SampleParams {
+            temperature: lane.temperature.or(req.temperature).unwrap_or(0.0),
+            top_p: lane.top_p.or(req.top_p).unwrap_or(1.0),
+            top_k: lane.top_k.or(req.top_k).unwrap_or(0),
+            min_p: lane.min_p.unwrap_or(0.0),
+            presence_penalty: lane.presence_penalty.or(req.presence_penalty).unwrap_or(0.0),
+            frequency_penalty: lane.frequency_penalty.unwrap_or(0.0),
+            repetition_penalty: lane
+                .repetition_penalty
+                .or(req.repetition_penalty)
+                .unwrap_or(1.0),
+        };
+        let stop_strings = lane.stop.map(|s| s.into_vec()).unwrap_or_default();
+
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        self.scheduler
+            .cmd_tx
+            .send(SchedulerCmd::Submit(ScheduledRequest {
+                req_id: format!("{batch_id}-{lane_id}"),
+                batch_id: Some(batch_id.to_string()),
+                prompt_tokens,
+                max_tokens,
+                reasoning_budget,
+                preclosed_think,
+                sample,
+                stop_strings,
+                adapters,
+                adapter_label: adapter_label.clone(),
+                think_lora_scale,
+                draft_hints,
+                tx,
+            }))
+            .map_err(|_| BackendError::unavailable("scheduler stopped"))?;
+
+        Ok(LaneHandle {
+            idx,
+            id: lane_id,
+            loop_passes: lane.loop_passes.unwrap_or(1),
+            adapter: adapter_label,
+            max_tokens,
+            rx,
+        })
+    }
+}
+
+/// Build the complete `chonkmetal` Axum 0.8 router:
+/// - All 23 `para-core` routes (`/health`, `/v1/chat/completions`, `/v1/fork_batch`, `/v1/fork_batch/continue`, `/adapters`, `/metrics`, etc.)
+/// - `/v1/prefixes` (`GET` list cached warm prefix slots, `DELETE` evict idle cached prefixes)
+/// - Constant-time Bearer / `x-api-key` auth middleware when `api_key` is configured
+pub fn build_chonk_router(backend: Arc<ChonkBackend>, api_key: Option<String>) -> Router {
+    let para_router = build_router(backend.clone() as Arc<dyn ParaBackend>);
+    let extra_routes = Router::new()
+        .route(
+            "/v1/prefixes",
+            get(handle_list_prefixes).delete(handle_clear_prefixes),
+        )
+        .route(
+            "/v1/traces",
+            get(handle_list_traces).delete(handle_clear_traces),
+        )
+        .with_state(backend.clone());
+
+    let app = para_router.merge(extra_routes);
+    if let Some(key) = api_key.filter(|k| !k.is_empty()) {
+        app.layer(middleware::from_fn_with_state(Arc::new(key), auth_middleware))
+    } else {
+        app
+    }
+}
+
+async fn handle_list_prefixes(State(backend): State<Arc<ChonkBackend>>) -> Response {
+    let (tx, rx) = oneshot::channel();
+    if backend
+        .scheduler
+        .cmd_tx
+        .send(SchedulerCmd::ListPrefixes { reply: tx })
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "message": "scheduler unavailable" } })),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(prefixes) => Json(json!({
+            "object": "list",
+            "max_slots": backend.scheduler.max_slots,
+            "prefix_forks": backend.scheduler.metrics.prefix_forks.load(Ordering::Relaxed),
+            "last_prefix_fork_ms": *backend.scheduler.metrics.last_fork_ms.lock().unwrap(),
+            "data": prefixes,
+        }))
+        .into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "message": "scheduler dropped prefix list" } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_clear_prefixes(State(backend): State<Arc<ChonkBackend>>) -> Response {
+    let (tx, rx) = oneshot::channel();
+    if backend
+        .scheduler
+        .cmd_tx
+        .send(SchedulerCmd::ClearPrefixes { reply: tx })
+        .is_err()
+    {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "message": "scheduler unavailable" } })),
+        )
+            .into_response();
+    }
+    match rx.await {
+        Ok(cleared) => Json(json!({ "ok": true, "cleared_slots": cleared })).into_response(),
+        Err(_) => (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(json!({ "error": { "message": "scheduler dropped prefix clear" } })),
+        )
+            .into_response(),
+    }
+}
+
+async fn handle_list_traces(State(backend): State<Arc<ChonkBackend>>) -> Response {
+    Json(backend.scheduler.traces.to_json()).into_response()
+}
+
+async fn handle_clear_traces(State(backend): State<Arc<ChonkBackend>>) -> Response {
+    let cleared = backend.scheduler.traces.clear();
+    Json(json!({ "ok": true, "cleared": cleared })).into_response()
+}
+
+async fn auth_middleware(
+    State(expected): State<Arc<String>>,
+    headers: HeaderMap,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+    let supplied = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.strip_prefix("Bearer ").or_else(|| v.strip_prefix("bearer ")))
+        .or_else(|| headers.get("x-api-key").and_then(|v| v.to_str().ok()));
+
+    match supplied {
+        Some(tok) if constant_time_eq(tok.as_bytes(), expected.as_bytes()) => next.run(req).await,
+        _ => (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "error": {
+                    "message": "Invalid or missing API key",
+                    "type": "authentication_error",
+                }
+            })),
+        )
+            .into_response(),
+    }
+}
+
+pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
+    match secret.filter(|s| !s.is_empty()) {
+        Some(s) => text.replace(s, "[REDACTED]"),
+        None => text.to_string(),
+    }
+}

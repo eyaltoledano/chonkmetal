@@ -1,0 +1,92 @@
+# Frozen contract for chonkmetal standalone engine invariants.
+# Run `verdict freeze` before work starts and bump `version` when changing obligations.
+project = "chonkmetal"
+thread = "main"
+version = 1
+
+[[check]]
+id = "release-suite"
+run = "RUSTC_WRAPPER= cargo test --release --offline"
+expect = "test result: ok. 9 passed; 0 failed"
+
+[[check]]
+id = "kv-cow-945"
+run = "RUSTC_WRAPPER= cargo test --release --offline --lib cow_append_exhaustion_is_atomic_across_945_grid_cases"
+expect = "test state::tests::cow_append_exhaustion_is_atomic_across_945_grid_cases ... ok"
+
+[[check]]
+id = "multiturn-cache"
+run = "RUSTC_WRAPPER= cargo test --release --offline --test cpu_conformance multiturn_chat_hits_prefix_cache_across_thinking_and_tool_turns"
+expect = "test multiturn_chat_hits_prefix_cache_across_thinking_and_tool_turns ... ok"
+
+[[check]]
+id = "tool-parser"
+run = "RUSTC_WRAPPER= cargo test --release --offline --lib parse_long_context_tool_calls_with_markers_in_code_trailing_prose_and_missing_args_tag"
+expect = "test chat_protocol::tests::parse_long_context_tool_calls_with_markers_in_code_trailing_prose_and_missing_args_tag ... ok"
+
+[[check]]
+id = "lossless-spec"
+run = "RUSTC_WRAPPER= cargo test --release --offline --lib greedy_and_stochastic_tree_verify_are_lossless"
+expect = "test speculate::tests::greedy_and_stochastic_tree_verify_are_lossless ... ok"
+
+[[check]]
+id = "zero-warnings"
+run = "RUSTC_WRAPPER= RUSTFLAGS='-D warnings' cargo check --release --offline"
+
+[[check]]
+id = "clean-tree"
+run = "! grep -rnE '(/Users/shenron|ngrok\\.pizza)' src tests crates README.md BENCH_PLAN.md Cargo.toml"
+
+[[obligation]]
+id = "full-cpu-suite-passes"
+claim = "All chonkmetal CPU unit tests and para-core HTTP conformance tests pass in release mode."
+falsifier = "Any unit or conformance test fails or fails to compile."
+check = "release-suite"
+kind = "outcome"
+limitations = "Metal GPU hardware tests are marked #[ignore] and verified separately on Apple Silicon."
+
+[[obligation]]
+id = "kv-page-cow-atomic"
+claim = "KV page append and COW fork operations never mutate page table state when physical pages are exhausted."
+falsifier = "Any of the 945 (page_cap, seq_len, append_n) cases returns Err after mutating refcounts or page mappings."
+check = "kv-cow-945"
+kind = "preservation"
+origin = "review_finding"
+
+[[obligation]]
+id = "multiturn-prefix-cache-hits"
+claim = "Multi-turn chat continuations reuse cached prefix slots across thinking and tool-call turns."
+falsifier = "Turn 2 or Turn 3 re-prefills the full prompt instead of hitting the warm slot prefix."
+check = "multiturn-cache"
+kind = "efficiency"
+origin = "review_finding"
+
+[[obligation]]
+id = "long-context-tool-parsing"
+claim = "Mistral v15 tool-call parsing ignores markers inside code blocks, strips trailing prose, and recovers missing [ARGS] tags."
+falsifier = "A valid tool call with code-block markers, trailing prose, or omitted [ARGS] fails to parse into structured JSON."
+check = "tool-parser"
+kind = "outcome"
+origin = "bug_report"
+
+[[obligation]]
+id = "speculative-verification-lossless"
+claim = "Greedy and stochastic tree/chain speculative verification produce the exact target distribution with zero drift."
+falsifier = "Verified token output diverges from exact autoregressive reference semantics."
+check = "lossless-spec"
+kind = "preservation"
+
+[[obligation]]
+id = "release-build-zero-warnings"
+claim = "The release build compiles with zero compiler warnings."
+falsifier = "cargo check --release with -D warnings exits non-zero."
+check = "zero-warnings"
+kind = "outcome"
+
+[[obligation]]
+id = "no-personal-paths-in-source"
+claim = "Tracked engine sources and documentation contain no hardcoded local user paths or private endpoints."
+falsifier = "A personal home path or private ngrok domain appears in engine source files or docs."
+check = "clean-tree"
+kind = "security"
+origin = "policy_default"

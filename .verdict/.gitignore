@@ -1,0 +1,3 @@
+# Local stores, if configured inside this directory
+/*.db
+/*.db-*
