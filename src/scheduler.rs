@@ -20,20 +20,23 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::chat_protocol::{
-    render_mistral_v15_prompt, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
+    render_v15_with_format, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
 };
 use crate::config::NemoChonkConfig;
 use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
 use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
-use crate::model::{mtp_depth_for_concurrency, sample_from_logits, ChonkEngine, SampleParams};
+use crate::model::{
+    adaptive_solo_mtp_depth, mtp_depth_for_concurrency, sample_from_logits, ChonkEngine,
+    SampleParams,
+};
 use crate::speculate::{
     verify_chain_stochastic, verify_tree_greedy, verify_tree_stochastic, StaticCodingTrie,
-    MAX_SUFFIX_DRAFT, MAX_VERIFY_T,
+    MAX_SUFFIX_DRAFT, MAX_TREE_NODES, MAX_VERIFY_T,
 };
 use crate::state::{SlotPageManager, PAGE_TOKENS};
 use crate::tekken::TekkenTokenizer;
 
-pub const PREFILL_CHUNK: usize = 256;
+pub const PREFILL_CHUNK: usize = 512;
 
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -205,6 +208,7 @@ pub struct SchedulerHandle {
     pub max_slots: usize,
     pub max_context: usize,
     pub max_mtp_depth: usize,
+    pub mtp_shortlist_vocab: Option<usize>,
     pub tree_spec_active: bool,
     pub is_mock: bool,
 }
@@ -224,6 +228,7 @@ impl SchedulerHandle {
         static_trie: Option<Arc<StaticCodingTrie>>,
     ) -> Self {
         let config = engine.config().clone();
+        let mtp_shortlist_vocab = engine.shortlist_vocab_size();
         let catalog = Arc::new(Mutex::new(engine.loras.catalog.clone()));
         let mut drafter_state = LearnedDrafterState::native(tree_spec_active && max_mtp_depth >= 2);
         if let Some(ref p) = initial_drafter {
@@ -270,6 +275,7 @@ impl SchedulerHandle {
             max_slots,
             max_context,
             max_mtp_depth,
+            mtp_shortlist_vocab,
             tree_spec_active,
             is_mock: false,
         }
@@ -355,6 +361,7 @@ impl SchedulerHandle {
             max_slots,
             max_context,
             max_mtp_depth,
+            mtp_shortlist_vocab: None,
             tree_spec_active,
             is_mock: true,
         }
@@ -380,6 +387,7 @@ struct ActiveLane {
     peak_lanes: usize,
     mtp_rounds: usize,
     mtp_accepted: usize,
+    mtp_accept_ewma: f32,
     tree_rounds: usize,
     tree_accepted: usize,
     suffix_rounds: usize,
@@ -586,6 +594,42 @@ fn pick_prompt_cache_slot(
         .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
 }
 
+/// Evict idle cached slots (including stale/orphaned fork pins) until the shared physical KV pool
+/// has at least `min_free_pages` free pages. Never touches `active` or `keep_slots`.
+fn evict_idle_cached_slots_for_pages(
+    engine: &mut ChonkEngine,
+    active: &[ActiveLane],
+    pending: &[ScheduledRequest],
+    batch_prime_slot: &mut HashMap<String, usize>,
+    keep_slots: &[usize],
+    min_free_pages: usize,
+) {
+    if engine.state.mgr.pool.free_pages() >= min_free_pages {
+        return;
+    }
+    let active_slots: Vec<usize> = active.iter().map(|l| l.slot).collect();
+    // Only treat a `batch_prime_slot` pin as live if an active or pending request still needs it!
+    let live_pinned: Vec<usize> = batch_prime_slot
+        .iter()
+        .filter(|(bid, _)| {
+            active.iter().any(|l| l.req.batch_id.as_deref() == Some(bid.as_str()))
+                || pending.iter().any(|r| r.batch_id.as_deref() == Some(bid.as_str()))
+        })
+        .map(|(_, &s)| s)
+        .collect();
+    while engine.state.mgr.pool.free_pages() < min_free_pages {
+        let Some(v) = engine
+            .state
+            .mgr
+            .pick_eviction_victim(&active_slots, &live_pinned, keep_slots)
+        else {
+            break;
+        };
+        let _ = engine.state.reset_slot(&engine.ctx, v);
+        batch_prime_slot.retain(|_, &mut s| s != v);
+    }
+}
+
 /// Append newly committed trunk tokens to `token_history[slot]` so `token_history[slot].len()`
 /// stays strictly synchronized with `trunk_seq[slot].seq_len`.
 fn append_committed_history(
@@ -603,8 +647,28 @@ fn append_committed_history(
     }
 }
 
-/// Chunked trunk prefill (`PREFILL_CHUNK = 256`) WITH 1-CB fused synchronized MTP prompt priming
+// Each forward waits for its command buffer. Check before the first dispatch
+// and after every completed chunk, including the last, before publishing KV.
+fn prefill_chunks(
+    mut pos: usize,
+    len: usize,
+    cancelled: impl Fn() -> bool,
+    mut forward: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    loop {
+        anyhow::ensure!(!cancelled(), "prefill cancelled");
+        if pos >= len {
+            return Ok(());
+        }
+        let end = (pos + PREFILL_CHUNK).min(len);
+        forward(pos, end)?;
+        pos = end;
+    }
+}
+
+/// Chunked trunk prefill WITH 1-CB fused synchronized MTP prompt priming
 /// (`(h[0..L-1], prompt[1..L])`) and skipped `lm_head` on all non-final chunks!
+#[allow(clippy::too_many_arguments)]
 fn prefill_with_mtp_prime(
     engine: &mut ChonkEngine,
     slot: usize,
@@ -613,13 +677,12 @@ fn prefill_with_mtp_prime(
     adapters: &[(usize, f32)],
     sample: &SampleParams,
     metrics: &SchedulerMetrics,
+    cancelled: impl Fn() -> bool,
 ) -> Result<u32> {
     let prompt_len = prompt_tokens.len();
-    let mut pos = start_pos;
     let mut first_tok = 2u32;
 
-    while pos < prompt_len {
-        let end = (pos + PREFILL_CHUNK).min(prompt_len);
+    prefill_chunks(start_pos, prompt_len, cancelled, |pos, end| {
         let chunk = &prompt_tokens[pos..end];
         let is_last = end == prompt_len;
         let row_adps: Vec<&[(usize, f32)]> = vec![adapters; chunk.len()];
@@ -641,12 +704,11 @@ fn prefill_with_mtp_prime(
                 tok_opt.unwrap()
             } else {
                 let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (prompt_len as u64);
-                sample_from_logits(engine.logits_row_f32(chunk.len() - 1), sample, &[], &mut rng)
+                sample_from_logits(engine.logits_row_f32(0), sample, &[], &mut rng)
             };
         }
-
-        pos = end;
-    }
+        Ok(())
+    })?;
 
     Ok(first_tok)
 }
@@ -701,12 +763,16 @@ fn run_live_engine_loop(
             );
         }
 
-        // Instant SSE disconnect cancellation
+        // Instant SSE disconnect cancellation — immediately reclaim trunk + MTP physical KV pages
+        // and clear any stale batch pin so cancelled requests can never exhaust the page pool.
         let mut i = 0;
         while i < active.len() {
             if active[i].req.tx.is_closed() {
+                engine.wait_pending_async();
                 let lane = active.remove(i);
+                let _ = engine.state.reset_slot(&engine.ctx, lane.slot);
                 engine.state.mgr.active[lane.slot] = false;
+                batch_prime_slot.retain(|_, &mut s| s != lane.slot);
                 metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
             } else {
                 i += 1;
@@ -745,12 +811,20 @@ fn run_live_engine_loop(
             ) else {
                 break;
             };
-            let req = pending.remove(0);
+            let mut req = pending.remove(0);
             if req.tx.is_closed() {
                 metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
                 continue;
             }
+            let max_context = engine.state.mgr.max_context;
             let prompt_len = req.prompt_tokens.len();
+            if prompt_len >= max_context {
+                let _ = req.tx.send(StreamEvent::Error(format!(
+                    "prompt length ({prompt_len} tokens) exceeds context window ({max_context} tokens); shorten the prompt or increase --context"
+                )));
+                continue;
+            }
+            req.max_tokens = req.max_tokens.min(max_context - prompt_len).max(1);
             metrics
                 .prompt_tokens
                 .fetch_add(prompt_len as u64, Ordering::Relaxed);
@@ -760,6 +834,22 @@ fn run_live_engine_loop(
 
             engine.wait_pending_async();
             let prep_res = (|| -> Result<u32> {
+                let mut keep = vec![slot];
+                if let Some((src, _)) = fork_src {
+                    keep.push(src);
+                }
+                let matched_est = fork_src.map_or(0, |(_, m)| m);
+                let delta_pages = prompt_len.saturating_sub(matched_est).div_ceil(PAGE_TOKENS);
+                let mtp_mult = 1 + usize::from(engine.weights.mtp.is_some());
+                let need_pages = delta_pages * mtp_mult + 4;
+                evict_idle_cached_slots_for_pages(
+                    &mut engine,
+                    &active,
+                    &pending,
+                    &mut batch_prime_slot,
+                    &keep,
+                    need_pages,
+                );
                 if let Some((src, matched)) = fork_src {
                     if matched == engine.state.mgr.trunk_seq[src].seq_len {
                         if src == slot {
@@ -768,6 +858,7 @@ fn run_live_engine_loop(
                         } else {
                             let t_fork = Instant::now();
                             engine.state.fork_slot(&engine.ctx, src, slot)?;
+                            batch_prime_slot.retain(|_, &mut s| s != slot);
                             let fork_ms = t_fork.elapsed().as_secs_f64() * 1000.0;
                             *metrics.last_fork_ms.lock().unwrap() = fork_ms;
                             metrics.prefix_forks.fetch_add(1, Ordering::Relaxed);
@@ -775,9 +866,11 @@ fn run_live_engine_loop(
                         }
                     } else {
                         engine.state.reset_slot(&engine.ctx, slot)?;
+                        batch_prime_slot.retain(|_, &mut s| s != slot);
                     }
                 } else {
                     engine.state.reset_slot(&engine.ctx, slot)?;
+                    batch_prime_slot.retain(|_, &mut s| s != slot);
                 }
 
                 // Multi-turn prompt-end checkpointing:
@@ -802,6 +895,7 @@ fn run_live_engine_loop(
                         &req.adapters,
                         &req.sample,
                         &metrics,
+                        || req.tx.is_closed(),
                     )?;
                     engine.state.mgr.token_history[slot] =
                         req.prompt_tokens[..checkpoint_len].to_vec();
@@ -825,6 +919,7 @@ fn run_live_engine_loop(
                         &req.adapters,
                         &req.sample,
                         &metrics,
+                        || req.tx.is_closed(),
                     )?
                 } else {
                     let ft = prefill_with_mtp_prime(
@@ -835,6 +930,7 @@ fn run_live_engine_loop(
                         &req.adapters,
                         &req.sample,
                         &metrics,
+                        || req.tx.is_closed(),
                     )?;
                     engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                     if want_checkpoint {
@@ -889,6 +985,7 @@ fn run_live_engine_loop(
                         peak_lanes: 1,
                         mtp_rounds: 0,
                         mtp_accepted: 0,
+                        mtp_accept_ewma: 0.65,
                         tree_rounds: 0,
                         tree_accepted: 0,
                         suffix_rounds: 0,
@@ -912,8 +1009,30 @@ fn run_live_engine_loop(
                     }
                 }
                 Err(e) => {
-                    let _ = req.tx.send(StreamEvent::Error(e.to_string()));
+                    let _ = engine.state.reset_slot(&engine.ctx, slot);
+                    engine.state.mgr.active[slot] = false;
+                    if req.tx.is_closed() {
+                        metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
+                    } else {
+                        let _ = req.tx.send(StreamEvent::Error(e.to_string()));
+                    }
                 }
+            }
+        }
+
+        // Hard context-window gate before any decode/speculative step: cleanly finish any lane
+        // that has already reached `max_context` with `finish_reason = "length"`.
+        let max_context = engine.state.mgr.max_context;
+        let mut idx = 0;
+        while idx < active.len() {
+            let slot = active[idx].slot;
+            if engine.state.mgr.trunk_seq[slot].seq_len >= max_context {
+                engine.wait_pending_async();
+                let finished = active.remove(idx);
+                engine.state.mgr.active[finished.slot] = false;
+                finished.finish_and_send("length", &metrics, &drafter, &traces);
+            } else {
+                idx += 1;
             }
         }
 
@@ -923,13 +1042,35 @@ fn run_live_engine_loop(
         }
 
         let cur_b = active.len();
+        // Ensure active decode/MTP/tree steps always have free physical page headroom by evicting
+        // idle or stale-pinned slots before crossing a 64-token page boundary!
+        let decode_headroom = cur_b * 4 + 16;
+        if engine.state.mgr.pool.free_pages() < decode_headroom {
+            engine.wait_pending_async();
+            let active_slots: Vec<usize> = active.iter().map(|l| l.slot).collect();
+            evict_idle_cached_slots_for_pages(
+                &mut engine,
+                &active,
+                &pending,
+                &mut batch_prime_slot,
+                &active_slots,
+                decode_headroom,
+            );
+        }
         for l in &mut active {
             l.peak_lanes = l.peak_lanes.max(cur_b);
         }
         metrics.active_decoding.store(cur_b, Ordering::Relaxed);
         metrics.queued.store(pending.len(), Ordering::Relaxed);
 
-        let eff_mtp = mtp_depth_for_concurrency(cur_b, max_mtp_depth);
+        let b4_mtp_opt = std::env::var("CHONKMETAL_B4_MTP")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let eff_mtp = if cur_b == 4 && b4_mtp_opt && max_mtp_depth > 0 {
+            1
+        } else {
+            mtp_depth_for_concurrency(cur_b, max_mtp_depth)
+        };
 
         // ====================================================================
         // Path A: Solo Lane (`B == 1`) Speculative Stack
@@ -938,11 +1079,15 @@ fn run_live_engine_loop(
         //   3. Chain MTP + Hybrid Suffix Escalation (up to 12 tokens, lossless T=0 & T>0!)
         // ====================================================================
         if cur_b == 1 && !active[0].force_inject_think_end {
+            let slot0 = active[0].slot;
+            let trunk_rem = max_context.saturating_sub(engine.state.mgr.trunk_seq[slot0].seq_len);
+            let mtp_rem = max_context.saturating_sub(engine.state.mgr.mtp_seq[slot0].seq_len);
             let mut max_rem = active[0]
                 .req
                 .max_tokens
                 .saturating_sub(active[0].generated)
-                .min(MAX_VERIFY_T - 1);
+                .min(MAX_VERIFY_T - 1)
+                .min(trunk_rem.saturating_sub(1));
             // Keep speculative batch inside remaining thinking budget so forced `[/THINK]`
             // never invalidates already-committed trunk KV/GDP states.
             if active[0].stream.is_in_think() {
@@ -950,18 +1095,24 @@ fn run_live_engine_loop(
                     max_rem = max_rem.min(budget.saturating_sub(active[0].stream.reasoning_tokens));
                 }
             }
+            let suffix_mtp_cap = if engine.weights.mtp.is_some() {
+                mtp_rem.saturating_sub(1)
+            } else {
+                max_rem
+            };
+            let max_rem_suffix = max_rem.min(suffix_mtp_cap);
 
             // A1: Unchained SuffixDrafter (up to 12 verbatim tokens!) + optional Cross-Session Static Trie!
             // Uses AL-aware gating: only bypass neural SpecTree for long high-confidence matches (>= 4 tokens).
-            if max_rem >= 3 {
+            if max_rem_suffix >= 3 {
                 let draft_opt = active[0]
                     .suffix
-                    .try_draft_gated(MAX_SUFFIX_DRAFT.min(max_rem), 4, 3)
+                    .try_draft_gated(MAX_SUFFIX_DRAFT.min(max_rem_suffix), 4, 3)
                     .or_else(|| {
                         static_trie.as_ref().and_then(|tr| {
                             tr.try_draft(
                                 &active[0].recent_tail,
-                                MAX_SUFFIX_DRAFT.min(max_rem).min(8),
+                                MAX_SUFFIX_DRAFT.min(max_rem_suffix).min(8),
                                 140, // >= 0.55 train confidence
                                 4,   // >= 4 consecutive tokens so short hits stay on 8-node SpecTree
                             )
@@ -969,7 +1120,10 @@ fn run_live_engine_loop(
                     });
                 if let Some(sd) = draft_opt {
                 let lane = &mut active[0];
-                let drafts: Vec<u32> = sd.into_iter().take(MAX_SUFFIX_DRAFT.min(max_rem)).collect();
+                let drafts: Vec<u32> = sd
+                    .into_iter()
+                    .take(MAX_SUFFIX_DRAFT.min(max_rem_suffix))
+                    .collect();
                 let draft_probs = vec![1.0f32; drafts.len()];
                 let mut verify_toks = Vec::with_capacity(1 + drafts.len());
                 verify_toks.push(lane.next_tok);
@@ -1045,7 +1199,12 @@ fn run_live_engine_loop(
                             lane.next_tok = final_bonus;
                         }
                         // Keep MTP KV 100% aligned with committed accepted suffix tokens (zero-wait async!)
-                        if !done && engine.weights.mtp.is_some() && committed_acc > 0 {
+                        if !done
+                            && engine.weights.mtp.is_some()
+                            && committed_acc > 0
+                            && engine.state.mgr.mtp_seq[lane.slot].seq_len + committed_acc
+                                <= max_context
+                        {
                             let cur_rows: Vec<u32> = (0..committed_acc as u32).collect();
                             let _ = engine.forward_mtp_prime_from_cur_async(
                                 lane.slot,
@@ -1078,6 +1237,7 @@ fn run_live_engine_loop(
                     }
                     Err(e) => {
                         let finished = active.remove(0);
+                        let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                         engine.state.mgr.active[finished.slot] = false;
                         let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
                     }
@@ -1087,7 +1247,13 @@ fn run_live_engine_loop(
             }
 
             // A2: 8-Node Branching MTP SpecTree verified in ONE `M=8` trunk pass!
-            if tree_spec_active && eff_mtp >= 2 && engine.weights.mtp.is_some() && max_rem >= 3 {
+            if tree_spec_active
+                && eff_mtp >= 2
+                && engine.weights.mtp.is_some()
+                && max_rem >= 3
+                && trunk_rem >= MAX_TREE_NODES
+                && mtp_rem >= 5
+            {
                 let lane = &mut active[0];
                 if let Ok(tree) = engine.forward_mtp_tree(lane.slot, lane.next_tok) {
                     let eff_adp = lane.effective_adapters();
@@ -1118,7 +1284,10 @@ fn run_live_engine_loop(
 
                             // Sync MTP KV with accepted winning-path nodes (step 1 already added root!)
                             let accepted = outcome.accepted_tokens.len();
-                            if accepted > 0 {
+                            if accepted > 0
+                                && engine.state.mgr.mtp_seq[lane.slot].seq_len + accepted
+                                    <= max_context
+                            {
                                 let cur_rows: Vec<u32> = outcome.winning_path[..accepted]
                                     .iter()
                                     .map(|&n| n as u32)
@@ -1175,6 +1344,7 @@ fn run_live_engine_loop(
                         }
                         Err(e) => {
                             let finished = active.remove(0);
+                            let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                             engine.state.mgr.active[finished.slot] = false;
                             let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
                             continue;
@@ -1184,9 +1354,11 @@ fn run_live_engine_loop(
             }
 
             // A3: Chain MTP + Unchained Hybrid Suffix Escalation (up to 12 tokens!)
-            if eff_mtp > 0 && engine.weights.mtp.is_some() && max_rem >= 1 {
+            let chain_cap = max_rem.min(mtp_rem);
+            if eff_mtp > 0 && engine.weights.mtp.is_some() && chain_cap >= 1 {
                 let lane = &mut active[0];
-                let chain_depth = eff_mtp.min(max_rem);
+                let adaptive_d = adaptive_solo_mtp_depth(eff_mtp, lane.mtp_accept_ewma);
+                let chain_depth = adaptive_d.min(chain_cap);
 
                 // Fast-path: 1-Command-Buffer Fused MTP Draft + Trunk Verify (lossless for BOTH T=0 & T>0)!
                 // Collapses `chain_depth` MTP drafts + `M=1+chain_depth` trunk verify into ONE Metal CB
@@ -1229,6 +1401,7 @@ fn run_live_engine_loop(
                                 )
                             };
 
+                            let prev_next_tok = lane.next_tok;
                             let mut done = false;
                             let mut committed_acc = 0usize;
                             for &dt in &drafts[..accepted] {
@@ -1252,7 +1425,6 @@ fn run_live_engine_loop(
                                 lane.next_tok = final_bonus;
                             }
 
-                            let prev_next_tok = lane.next_tok;
                             let _ = engine.rollback_mtp_verify(
                                 lane.slot,
                                 0,
@@ -1271,7 +1443,11 @@ fn run_live_engine_loop(
                                     .trim_tail(&mut engine.state.mgr.pool, chain_depth - 1);
                                 engine.state.sync_page_tables(lane.slot);
                             }
-                            if !done && committed_acc > 0 {
+                            if !done
+                                && committed_acc > 0
+                                && engine.state.mgr.mtp_seq[lane.slot].seq_len + committed_acc
+                                    <= max_context
+                            {
                                 let cur_rows: Vec<u32> = (0..committed_acc as u32).collect();
                                 let _ = engine.forward_mtp_prime_from_cur_async(
                                     lane.slot,
@@ -1280,6 +1456,8 @@ fn run_live_engine_loop(
                                 );
                             }
 
+                            let accept_rate = committed_acc as f32 / drafts.len().max(1) as f32;
+                            lane.mtp_accept_ewma = 0.75 * lane.mtp_accept_ewma + 0.25 * accept_rate;
                             lane.steps += 1;
                             lane.mtp_rounds += 1;
                             lane.mtp_accepted += committed_acc;
@@ -1304,6 +1482,7 @@ fn run_live_engine_loop(
                         }
                         Err(e) => {
                             let finished = active.remove(0);
+                            let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                             engine.state.mgr.active[finished.slot] = false;
                             let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
                         }
@@ -1327,14 +1506,15 @@ fn run_live_engine_loop(
                 }
                 let chain_drafted = drafts.len();
                 let mut is_hybrid = false;
+                let esc_cap = MAX_SUFFIX_DRAFT.min(max_rem).min(mtp_rem.saturating_sub(1));
                 if let Some(esc) = lane.suffix.try_escalate_with_draft_min(
                     &drafts,
                     4,
                     2,
-                    MAX_SUFFIX_DRAFT.min(max_rem),
+                    esc_cap,
                 ) {
                     let old_len = drafts.len();
-                    drafts = esc.into_iter().take(MAX_SUFFIX_DRAFT.min(max_rem)).collect();
+                    drafts = esc.into_iter().take(esc_cap).collect();
                     draft_probs.resize(drafts.len(), 1.0);
                     is_hybrid = drafts.len() > old_len;
                 }
@@ -1378,6 +1558,7 @@ fn run_live_engine_loop(
                                 )
                             };
 
+                            let prev_next_tok = lane.next_tok;
                             let mut done = false;
                             for &dt in &drafts[..accepted] {
                                 if lane.force_inject_think_end {
@@ -1399,7 +1580,6 @@ fn run_live_engine_loop(
                                 lane.next_tok = final_bonus;
                             }
 
-                            let prev_next_tok = lane.next_tok;
                             let _ = engine.rollback_mtp_verify(
                                 lane.slot,
                                 0,
@@ -1413,13 +1593,19 @@ fn run_live_engine_loop(
                                 prev_next_tok,
                                 &drafts[..accepted],
                             );
+                            let accept_rate = accepted as f32 / drafts.len().max(1) as f32;
+                            lane.mtp_accept_ewma = 0.75 * lane.mtp_accept_ewma + 0.25 * accept_rate;
                             // Keep only d=0 root MTP entry, then prime accepted drafts with exact trunk hiddens!
                             if chain_drafted > 1 {
                                 engine.state.mgr.mtp_seq[lane.slot]
                                     .trim_tail(&mut engine.state.mgr.pool, chain_drafted - 1);
                                 engine.state.sync_page_tables(lane.slot);
                             }
-                            if !done && accepted > 0 {
+                            if !done
+                                && accepted > 0
+                                && engine.state.mgr.mtp_seq[lane.slot].seq_len + accepted
+                                    <= max_context
+                            {
                                 let cur_rows: Vec<u32> = (0..accepted as u32).collect();
                                 let _ = engine.forward_mtp_prime_from_cur_async(
                                     lane.slot,
@@ -1463,6 +1649,7 @@ fn run_live_engine_loop(
                         }
                         Err(e) => {
                             let finished = active.remove(0);
+                            let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                             engine.state.mgr.active[finished.slot] = false;
                             let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
                         }
@@ -1483,6 +1670,8 @@ fn run_live_engine_loop(
             && active.iter().all(|l| {
                 !l.force_inject_think_end
                     && l.req.max_tokens.saturating_sub(l.generated) >= 2
+                    && engine.state.mgr.trunk_seq[l.slot].seq_len + 2 <= max_context
+                    && engine.state.mgr.mtp_seq[l.slot].seq_len + 2 <= max_context
                     && (!l.stream.is_in_think()
                         || l.req
                             .reasoning_budget
@@ -1579,7 +1768,9 @@ fn run_live_engine_loop(
                                 prev_next_tok,
                                 &draft_toks[bi..bi + accepted],
                             );
-                            if accepted > 0 {
+                            if accepted > 0
+                                && engine.state.mgr.mtp_seq[lane.slot].seq_len + 1 <= max_context
+                            {
                                 let _ = engine.forward_mtp_prime_from_cur(
                                     lane.slot,
                                     &[draft_toks[bi]],
@@ -1678,14 +1869,17 @@ fn run_live_engine_loop(
                     lane.steps += 1;
                     append_committed_history(&mut engine.state.mgr, lane.slot, step_toks[bi], &[]);
                     lane.next_tok = chosen;
-                    if lane.emit_token(&tok, chosen) {
+                    if lane.emit_token(&tok, chosen)
+                        || engine.state.mgr.trunk_seq[lane.slot].seq_len >= max_context
+                    {
                         completed_indices.push(bi);
                     }
                 }
                 for &idx in completed_indices.iter().rev() {
                     let finished = active.remove(idx);
+                    let hit_ctx = engine.state.mgr.trunk_seq[finished.slot].seq_len >= max_context;
                     engine.state.mgr.active[finished.slot] = false;
-                    let reason = if finished.generated >= finished.req.max_tokens {
+                    let reason = if finished.generated >= finished.req.max_tokens || hit_ctx {
                         "length"
                     } else {
                         "stop"
@@ -1727,8 +1921,18 @@ fn handle_live_cmd(
             prompt_tokens,
             reply,
         } => {
+            if reply.is_closed() {
+                return;
+            }
             metrics.fork_batches.fetch_add(1, Ordering::Relaxed);
             let res = (|| -> Result<(usize, usize)> {
+                let max_context = engine.state.mgr.max_context;
+                if prompt_tokens.len() >= max_context {
+                    anyhow::bail!(
+                        "prefix length ({} tokens) exceeds context window ({max_context} tokens)",
+                        prompt_tokens.len()
+                    );
+                }
                 let best_src = engine.state.mgr.find_best_prefix_slot(&prompt_tokens);
                 let slot = pick_free_slot(
                     max_slots,
@@ -1738,6 +1942,24 @@ fn handle_live_cmd(
                     best_src.map(|(s, _)| s),
                 )
                 .ok_or_else(|| anyhow!("no free slot available to prime fork_batch prefix"))?;
+                let mut keep = vec![slot];
+                if let Some((src, _)) = best_src {
+                    keep.push(src);
+                }
+                let matched_est = best_src.map_or(0, |(_, m)| m);
+                let delta_pages = prompt_tokens
+                    .len()
+                    .saturating_sub(matched_est)
+                    .div_ceil(PAGE_TOKENS);
+                let mtp_mult = 1 + usize::from(engine.weights.mtp.is_some());
+                evict_idle_cached_slots_for_pages(
+                    engine,
+                    active,
+                    pending,
+                    batch_prime_slot,
+                    &keep,
+                    delta_pages * mtp_mult + 4,
+                );
                 let mut cached = 0usize;
                 if let Some((src, matched)) = best_src {
                     if matched == engine.state.mgr.trunk_seq[src].seq_len {
@@ -1745,13 +1967,16 @@ fn handle_live_cmd(
                             cached = matched;
                         } else {
                             engine.state.fork_slot(&engine.ctx, src, slot)?;
+                            batch_prime_slot.retain(|_, &mut s| s != slot);
                             cached = matched;
                         }
                     } else {
                         engine.state.reset_slot(&engine.ctx, slot)?;
+                        batch_prime_slot.retain(|_, &mut s| s != slot);
                     }
                 } else {
                     engine.state.reset_slot(&engine.ctx, slot)?;
+                    batch_prime_slot.retain(|_, &mut s| s != slot);
                 }
                 let _ = prefill_with_mtp_prime(
                     engine,
@@ -1761,7 +1986,12 @@ fn handle_live_cmd(
                     &[],
                     &SampleParams::default(),
                     metrics,
-                )?;
+                    || reply.is_closed(),
+                )
+                .inspect_err(|_| {
+                    // A partial prime must never become a reusable prefix.
+                    let _ = engine.state.reset_slot(&engine.ctx, slot);
+                })?;
                 engine.state.mgr.token_history[slot] = prompt_tokens.clone();
                 batch_prime_slot.insert(batch_id, slot);
                 Ok((prompt_tokens.len(), cached))
@@ -1831,7 +2061,11 @@ fn run_mock_cpu_loop(
     tree_spec_active: bool,
     reply_script: Option<Arc<dyn Fn(&ScheduledRequest, &TekkenTokenizer) -> Vec<u32> + Send + Sync>>,
 ) {
-    let mut mgr = SlotPageManager::new(max_slots, max_context, max_slots * 64);
+    let mut mgr = SlotPageManager::new(
+        max_slots,
+        max_context,
+        max_slots * 2 * max_context.div_ceil(PAGE_TOKENS) + 16,
+    );
     let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
     let mut last_prompt_cache_slot: Option<usize> = None;
 
@@ -1843,6 +2077,13 @@ fn run_mock_cpu_loop(
                 reply,
             } => {
                 metrics.fork_batches.fetch_add(1, Ordering::Relaxed);
+                if prompt_tokens.len() >= max_context {
+                    let _ = reply.send(Err(anyhow!(
+                        "context_length_exceeded: prompt length ({}) exceeds context window ({max_context})",
+                        prompt_tokens.len()
+                    )));
+                    continue;
+                }
                 let slot = batch_prime_slot.len() % max_slots;
                 let cached = mgr
                     .find_best_prefix_slot(&prompt_tokens)
@@ -1908,6 +2149,12 @@ fn run_mock_cpu_loop(
                         continue;
                     }
                     let prompt_len = req.prompt_tokens.len();
+                    if prompt_len >= max_context {
+                        let _ = req.tx.send(StreamEvent::Error(format!(
+                            "context_length_exceeded: prompt length ({prompt_len}) exceeds context window ({max_context})"
+                        )));
+                        continue;
+                    }
                     metrics
                         .prompt_tokens
                         .fetch_add(prompt_len as u64, Ordering::Relaxed);
@@ -2232,7 +2479,19 @@ pub fn prepare_prompt_and_budget(
     max_thinking_tokens: Option<usize>,
     chat_template_kwargs: Option<&Value>,
 ) -> (Vec<u32>, Option<usize>, bool) {
-    let prompt_tokens = render_mistral_v15_prompt(tok, messages, tools, effort, true);
+    prepare_with_format(tok, messages, tools, effort, max_thinking_tokens, chat_template_kwargs, None)
+}
+
+pub(crate) fn prepare_with_format(
+    tok: &TekkenTokenizer,
+    messages: &[para_core::RawChatMessage],
+    tools: Option<&[Value]>,
+    effort: para_core::ReasoningEffort,
+    max_thinking_tokens: Option<usize>,
+    chat_template_kwargs: Option<&Value>,
+    response_format: Option<&Value>,
+) -> (Vec<u32>, Option<usize>, bool) {
+    let prompt_tokens = render_v15_with_format(tok, messages, tools, effort, true, response_format);
     let budget = resolve_reasoning_budget(max_thinking_tokens, chat_template_kwargs);
     let preclosed_think = effort == para_core::ReasoningEffort::Off;
     (prompt_tokens, budget, preclosed_think)
@@ -2240,4 +2499,46 @@ pub fn prepare_prompt_and_budget(
 
 pub fn max_blend_slots() -> usize {
     MAX_BLEND_SLOTS
+}
+
+#[cfg(test)]
+mod prefill_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn dropping_chat_body_stops_before_the_next_chunk() {
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        let mut body = Some(para_core::sse::chat_sse_response("id".into(), "model".into(), 0, rx));
+        let mut chunks = 0;
+        let result = prefill_chunks(0, 32 * PREFILL_CHUNK, || tx.is_closed(), |_, _| {
+            chunks += 1;
+            drop(body.take()); // Client leaves before the first token.
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(chunks, 1);
+    }
+
+    #[test]
+    fn cancelled_prime_never_publishes_even_on_the_final_chunk() {
+        let (reply, rx) = oneshot::channel::<()>();
+        let mut receiver = Some(rx);
+        let result = prefill_chunks(7, 9, || reply.is_closed(), |_, _| {
+            drop(receiver.take());
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(prefill_chunks(0, 1, || reply.is_closed(), |_, _| panic!("dispatched")).is_err());
+    }
+
+    #[test]
+    fn connected_prefill_resumes_at_cached_offset_and_finishes_tail() {
+        let mut ranges = Vec::new();
+        let end = 7 + PREFILL_CHUNK;
+        prefill_chunks(7, end + 2, || false, |start, stop| {
+            ranges.push((start, stop));
+            Ok(())
+        }).unwrap();
+        assert_eq!(ranges, [(7, end), (end, end + 2)]);
+    }
 }

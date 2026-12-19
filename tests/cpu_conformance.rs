@@ -654,7 +654,7 @@ async fn bearer_auth_enforcement_health_exemption_and_redaction() {
 
 #[tokio::test]
 async fn mtp_prompt_priming_12tok_suffix_tree_and_multilane_spec() {
-    assert_eq!(PREFILL_CHUNK, 256);
+    assert_eq!(PREFILL_CHUNK, 512);
     assert_eq!(MAX_VERIFY_T, 16);
     assert_eq!(MAX_SUFFIX_DRAFT, 12);
     assert_eq!(MAX_TREE_NODES, 8);
@@ -1025,4 +1025,284 @@ async fn multiturn_chat_hits_prefix_cache_across_thinking_and_tool_turns() {
         cached, p1,
         "Turn 2 must reuse 100% of Turn 1's prompt prefix ({p1} tokens), got cached={cached}"
     );
+}
+
+#[tokio::test]
+async fn context_window_overflow_returns_400_clamps_decode_and_keeps_server_healthy() {
+    let cfg = NemoChonkConfig::default();
+    let tok = Arc::new(TekkenTokenizer::synthetic_v15());
+    // Tight 1024-token context window (16 pages of 64) so we hit exact page boundary fast
+    // AND exceed `Prefixes::save()`'s byte threshold for `/v1/fork_batch/continue` preflight!
+    let max_ctx = 1024usize;
+    let sched = Arc::new(SchedulerHandle::spawn_mock_with_options(
+        cfg,
+        tok,
+        mock_catalog(),
+        4,
+        max_ctx,
+        3,
+        false,
+        None,
+        None,
+    ));
+    let backend = Arc::new(ChonkBackend::new(
+        "NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX".to_string(),
+        128,
+        ReasoningEffort::Low,
+        None,
+        sched,
+    ));
+    let app = build_chonk_router(backend, None);
+
+    // 1. Oversized prompt (>= max_ctx) -> clear HTTP 400 Bad Request (ZERO panic!)
+    let huge_prompt = "alpha beta gamma delta ".repeat(120);
+    let over_req = json!({
+        "messages": [{"role": "user", "content": huge_prompt}],
+        "max_tokens": 64,
+        "stream": false
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(over_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, _, body) = read_json(resp).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "oversized prompt must return 400: {body}");
+    assert_eq!(
+        body["error"]["type"].as_str(),
+        Some("exceed_context_size_error"),
+        "expected structured exceed_context_size_error for Para auto-compaction: {body}"
+    );
+    assert_eq!(body["error"]["n_ctx"].as_u64(), Some(max_ctx as u64));
+    assert!(
+        body["error"]["n_prompt_tokens"].as_u64().unwrap_or(0) > max_ctx as u64,
+        "expected n_prompt_tokens > n_ctx, got: {body}"
+    );
+    let err_msg = body["error"]["message"].as_str().unwrap_or("");
+    assert!(
+        err_msg.contains("context_length_exceeded"),
+        "expected context_length_exceeded in message, got: {err_msg}"
+    );
+
+    // 2. Oversized streaming fork_batch (lane 0 fits, lane 1 overflows) -> HTTP 400 BEFORE SSE opens!
+    let over_fork = json!({
+        "prefix_messages": [{"role": "user", "content": "shared prefix"}],
+        "stream": true,
+        "lanes": [
+            {"id": "l0", "prompt": "short ok lane", "max_tokens": 16},
+            {"id": "l1", "prompt": huge_prompt, "max_tokens": 16}
+        ]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/fork_batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(over_fork.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, _, body) = read_json(resp).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "oversized streaming fork_batch must fail 400 preflight: {body}");
+    assert_eq!(body["error"]["type"].as_str(), Some("exceed_context_size_error"));
+    assert_eq!(body["error"]["n_ctx"].as_u64(), Some(max_ctx as u64));
+
+    // 2b. /v1/fork_batch/continue expanded prefix overflow -> HTTP 400 BEFORE SSE opens!
+    let save_fork = json!({
+        "prefix_messages": [{"role": "user", "content": "a".repeat(700)}],
+        "lanes": [{"id": "l0", "prompt": "ok", "max_tokens": 4}]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/fork_batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-q4-prefix", "save")
+                .body(Body::from(save_fork.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, headers, _) = read_json(resp).await;
+    assert_eq!(status, StatusCode::OK);
+    let prefix_id = headers["x-q4-prefix"].to_str().unwrap().to_string();
+    let cont_over = json!({
+        "prefix_messages": [{"role": "user", "content": "b".repeat(1200)}],
+        "stream": true,
+        "lanes": [{"id": "l0", "prompt": "ok", "max_tokens": 4}]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/fork_batch/continue")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-q4-prefix", &prefix_id)
+                .body(Body::from(cont_over.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, _, body) = read_json(resp).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "oversized fork_batch/continue must fail 400 preflight: {body}");
+    assert_eq!(body["error"]["type"].as_str(), Some("exceed_context_size_error"));
+
+    // 3. Near-limit prompt where prompt + max_tokens > max_ctx (like OS22 30,781 + 8,192 > 32,768)
+    //    -> succeeds 200 OK with clamped output budget and total tokens <= max_ctx!
+    let near_prompt = "x".repeat(900);
+    let near_req = json!({
+        "messages": [{"role": "user", "content": near_prompt}],
+        "max_tokens": 500,
+        "stream": false
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(near_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (status, _, body) = read_json(resp).await;
+    assert_eq!(status, StatusCode::OK, "near-limit prompt must clamp cleanly: {body}");
+    let pt = body["usage"]["prompt_tokens"].as_u64().unwrap() as usize;
+    let ct = body["usage"]["completion_tokens"].as_u64().unwrap() as usize;
+    assert!(pt < max_ctx && pt + ct <= max_ctx, "total tokens {} + {} exceeded {max_ctx}", pt, ct);
+
+    // 4. /health remains 200 OK with scheduler_alive == true, and the next normal request succeeds!
+    let h_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (h_status, _, h_body) = read_json(h_resp).await;
+    assert_eq!(h_status, StatusCode::OK);
+    assert_eq!(h_body["status"], "ok");
+    assert_eq!(h_body["scheduler_alive"], true);
+
+    let ok_req = json!({
+        "messages": [{"role": "user", "content": "Say hello."}],
+        "max_tokens": 16,
+        "stream": false
+    });
+    let ok_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(ok_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (ok_status, _, ok_body) = read_json(ok_resp).await;
+    assert_eq!(ok_status, StatusCode::OK, "subsequent request must succeed cleanly: {ok_body}");
+}
+
+#[tokio::test]
+async fn closed_scheduler_marks_health_and_chat_unavailable_503() {
+    let mut sched = SchedulerHandle::spawn_mock_with_options(
+        NemoChonkConfig::default(),
+        Arc::new(TekkenTokenizer::synthetic_v15()),
+        mock_catalog(),
+        2,
+        128,
+        3,
+        false,
+        None,
+        None,
+    );
+    let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
+    drop(rx);
+    sched.cmd_tx = tx;
+    let backend = Arc::new(ChonkBackend::new(
+        "test-nano".to_string(),
+        16,
+        ReasoningEffort::Low,
+        None,
+        Arc::new(sched),
+    ));
+    let app = build_chonk_router(backend, None);
+
+    let h_resp = app
+        .clone()
+        .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (h_status, _, h_body) = read_json(h_resp).await;
+    assert_eq!(h_status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(h_body["status"], "unavailable");
+    assert_eq!(h_body["scheduler_alive"], false);
+    assert_eq!(h_body["error"], "scheduler stopped");
+
+    let c_resp = app
+        .oneshot(
+            Request::builder()
+                .method(Method::POST)
+                .uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"messages":[{"role":"user","content":"hi"}]}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(c_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+}
+
+#[tokio::test]
+async fn rejected_prefix_extensions_do_not_evict_the_original_handle() {
+    let app = build_mock_app(None, None);
+    let post = |path: &str, prefix: &str, body: Value| {
+        app.clone().oneshot(
+            Request::post(path)
+                .header(header::CONTENT_TYPE, "application/json")
+                .header("x-q4-prefix", prefix)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+    };
+    let lane = json!([{"prompt": "ok", "max_tokens": 1}]);
+    let save = json!({
+        "prefix_messages": [{"role": "user", "content": "a".repeat(700)}],
+        "lanes": lane
+    });
+    let (status, headers, _) = read_json(post("/v1/fork_batch", "save", save).await.unwrap()).await;
+    assert_eq!(status, StatusCode::OK);
+    let id = headers["x-q4-prefix"].to_str().unwrap().to_string();
+    let path = "/v1/fork_batch/continue";
+
+    // Each extension fits the text cache but exceeds the model window after expansion.
+    for i in 0..8 {
+        let bad = json!({
+            "prefix_messages": [{"role": "user", "content": "b".repeat(32_200)}],
+            "stream": i % 2 == 0,
+            "lanes": lane
+        });
+        let (status, headers, body) = read_json(post(path, &id, bad).await.unwrap()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST);
+        assert_eq!(body["error"]["type"], "exceed_context_size_error");
+        assert!(!headers.contains_key("x-q4-prefix"));
+    }
+    let retry = post(path, &id, json!({"lanes": lane})).await.unwrap();
+    assert_eq!(retry.status(), StatusCode::OK);
+    assert_eq!(retry.headers()["x-q4-prefix"], id.as_str());
 }

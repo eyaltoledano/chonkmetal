@@ -68,6 +68,60 @@ impl ChonkBackend {
     pub fn redact(&self, text: &str) -> String {
         redact_secret(text, self.api_key.as_deref())
     }
+
+    fn render_fork_lane(
+        &self,
+        req: &ForkBatchRequest,
+        lane: &ForkLaneSpec,
+    ) -> Result<(Vec<u32>, Option<usize>, bool, usize), BackendError> {
+        let default_eff = resolve_reasoning_effort(
+            req.reasoning_effort.as_deref(),
+            None,
+            self.current_effort(),
+        );
+        let effort = resolve_reasoning_effort(lane.reasoning_effort.as_deref(), None, default_eff);
+        let tools_slice = lane
+            .tools
+            .as_deref()
+            .or(req.tools.as_deref())
+            .filter(|t| !t.is_empty());
+
+        let mut all_messages = req.prefix_messages.clone();
+        if !lane.suffix_messages.is_empty() {
+            all_messages.extend(lane.suffix_messages.clone());
+        } else if let Some(ref p) = lane.prompt {
+            all_messages.push(RawChatMessage {
+                role: "user".to_string(),
+                content: Some(Value::String(p.clone())),
+                reasoning_content: None,
+                reasoning: None,
+                tool_calls: None,
+                tool_call_id: None,
+                id: None,
+                name: None,
+            });
+        }
+
+        let (prompt_tokens, reasoning_budget, preclosed_think) = prepare_prompt_and_budget(
+            &self.scheduler.tokenizer,
+            &all_messages,
+            tools_slice,
+            effort,
+            lane.max_thinking_tokens.or(req.max_thinking_tokens),
+            None,
+        );
+        let requested_max_tokens = lane
+            .max_tokens
+            .or(req.max_tokens)
+            .unwrap_or(self.default_max_tokens)
+            .max(1);
+        let max_tokens = validate_and_clamp_context(
+            prompt_tokens.len(),
+            requested_max_tokens,
+            self.scheduler.max_context,
+        )?;
+        Ok((prompt_tokens, reasoning_budget, preclosed_think, max_tokens))
+    }
 }
 
 impl ParaBackend for ChonkBackend {
@@ -83,7 +137,32 @@ impl ParaBackend for ChonkBackend {
         self.default_max_tokens
     }
 
+    fn default_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        Some(self.current_effort())
+    }
+
+    fn validate_fork(&self, req: &ForkBatchRequest) -> Result<(), BackendError> {
+        if self.scheduler.cmd_tx.is_closed() {
+            return Err(BackendError::unavailable("scheduler stopped"));
+        }
+        for lane in &req.lanes {
+            self.render_fork_lane(req, lane)?;
+        }
+        Ok(())
+    }
+
     fn health(&self) -> Value {
+        let scheduler_alive = !self.scheduler.cmd_tx.is_closed();
+        if !scheduler_alive {
+            return json!({
+                "status": "unavailable",
+                "scheduler_alive": false,
+                "para_core": true,
+                "engine": "chonkmetal",
+                "model": self.model_id,
+                "error": "scheduler stopped",
+            });
+        }
         let cat = self.scheduler.catalog.lock().unwrap();
         let adapter_names = cat.names();
         let has_adapters = !adapter_names.is_empty();
@@ -91,6 +170,7 @@ impl ParaBackend for ChonkBackend {
         let cfg = &self.scheduler.config;
         json!({
             "status": "ok",
+            "scheduler_alive": true,
             "para_core": true,
             "engine": "chonkmetal",
             "model": self.model_id,
@@ -106,6 +186,7 @@ impl ParaBackend for ChonkBackend {
             "think_lora_scale": self.current_think_lora_scale(),
             "reasoning_effort": self.current_effort().as_str(),
             "mtp_max_depth": self.scheduler.max_mtp_depth,
+            "mtp_shortlist_vocab": self.scheduler.mtp_shortlist_vocab,
             "mtp_prompt_priming": true,
             "drafter_active": dr.drafter_active(),
             "drafter_kind": dr.kind.as_str(),
@@ -247,14 +328,25 @@ impl ParaBackend for ChonkBackend {
                 .or(req.tools.as_deref())
                 .filter(|t| !t.is_empty());
 
-            let (prompt_tokens, reasoning_budget, preclosed_think) = prepare_prompt_and_budget(
+            let (prompt_tokens, reasoning_budget, preclosed_think) = crate::scheduler::prepare_with_format(
                 &self.scheduler.tokenizer,
                 &req.messages,
                 tools_slice,
                 effort,
                 req.max_thinking_tokens,
                 req.chat_template_kwargs.as_ref(),
+                req.response_format.as_ref(),
             );
+            let requested_max_tokens = req
+                .max_completion_tokens
+                .or(req.max_tokens)
+                .unwrap_or(self.default_max_tokens)
+                .max(1);
+            let max_tokens = validate_and_clamp_context(
+                prompt_tokens.len(),
+                requested_max_tokens,
+                self.scheduler.max_context,
+            )?;
 
             let (adapters, adapter_label, meta_think_scale) = {
                 let cat = self.scheduler.catalog.lock().unwrap();
@@ -278,11 +370,6 @@ impl ParaBackend for ChonkBackend {
                 .map(|h| self.scheduler.tokenizer.encode_ordinary(h))
                 .collect();
 
-            let max_tokens = req
-                .max_completion_tokens
-                .or(req.max_tokens)
-                .unwrap_or(self.default_max_tokens)
-                .max(1);
             let sample = SampleParams {
                 temperature: req.temperature.unwrap_or(0.0),
                 top_p: req.top_p.unwrap_or(1.0),
@@ -357,6 +444,7 @@ impl ParaBackend for ChonkBackend {
         };
         let bid = batch_id.to_string();
         Box::pin(async move {
+            validate_and_clamp_context(prompt_tokens.len(), 1, self.scheduler.max_context)?;
             let (tx, rx) = oneshot::channel();
             self.scheduler
                 .cmd_tx
@@ -380,42 +468,8 @@ impl ParaBackend for ChonkBackend {
         lane: ForkLaneSpec,
     ) -> Result<LaneHandle, BackendError> {
         let lane_id = lane.id.clone().unwrap_or_else(|| format!("lane-{idx}"));
-        let default_eff = resolve_reasoning_effort(
-            req.reasoning_effort.as_deref(),
-            None,
-            self.current_effort(),
-        );
-        let effort = resolve_reasoning_effort(lane.reasoning_effort.as_deref(), None, default_eff);
-        let tools_slice = lane
-            .tools
-            .as_deref()
-            .or(req.tools.as_deref())
-            .filter(|t| !t.is_empty());
-
-        let mut all_messages = req.prefix_messages.clone();
-        if !lane.suffix_messages.is_empty() {
-            all_messages.extend(lane.suffix_messages.clone());
-        } else if let Some(ref p) = lane.prompt {
-            all_messages.push(RawChatMessage {
-                role: "user".to_string(),
-                content: Some(Value::String(p.clone())),
-                reasoning_content: None,
-                reasoning: None,
-                tool_calls: None,
-                tool_call_id: None,
-                id: None,
-                name: None,
-            });
-        }
-
-        let (prompt_tokens, reasoning_budget, preclosed_think) = prepare_prompt_and_budget(
-            &self.scheduler.tokenizer,
-            &all_messages,
-            tools_slice,
-            effort,
-            lane.max_thinking_tokens.or(req.max_thinking_tokens),
-            None,
-        );
+        let (prompt_tokens, reasoning_budget, preclosed_think, max_tokens) =
+            self.render_fork_lane(req, &lane)?;
 
         let (adapters, adapter_label, meta_think_scale) = {
             let cat = self.scheduler.catalog.lock().unwrap();
@@ -441,11 +495,6 @@ impl ParaBackend for ChonkBackend {
             .map(|h| self.scheduler.tokenizer.encode_ordinary(h))
             .collect();
 
-        let max_tokens = lane
-            .max_tokens
-            .or(req.max_tokens)
-            .unwrap_or(self.default_max_tokens)
-            .max(1);
         let sample = SampleParams {
             temperature: lane.temperature.or(req.temperature).unwrap_or(0.0),
             top_p: lane.top_p.or(req.top_p).unwrap_or(1.0),
@@ -619,6 +668,28 @@ pub fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
         diff |= x ^ y;
     }
     diff == 0
+}
+
+/// Hard context-window gate at HTTP admission: rejects prompts that leave zero generation room
+/// with HTTP 400 Bad Request (`exceed_context_size_error` with `n_ctx` and `n_prompt_tokens` so
+/// Para auto-compacts and retries), and clamps `max_tokens` to remaining context capacity when the
+/// prompt fits so decode and speculative MTP steps never overflow the slot page table.
+fn validate_and_clamp_context(
+    prompt_len: usize,
+    requested_max_tokens: usize,
+    max_context: usize,
+) -> Result<usize, BackendError> {
+    if prompt_len >= max_context {
+        return Err(BackendError::exceed_context_size(
+            max_context,
+            prompt_len,
+            format!(
+                "context_length_exceeded: prompt length ({prompt_len} tokens) exceeds context window ({max_context} tokens); shorten the prompt or increase --context"
+            ),
+        ));
+    }
+    let remaining = max_context - prompt_len;
+    Ok(requested_max_tokens.min(remaining).max(1))
 }
 
 pub fn redact_secret(text: &str, secret: Option<&str>) -> String {

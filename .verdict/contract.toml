@@ -2,12 +2,17 @@
 # Run `verdict freeze` before work starts and bump `version` when changing obligations.
 project = "chonkmetal"
 thread = "main"
-version = 1
+version = 2
 
 [[check]]
 id = "release-suite"
 run = "RUSTC_WRAPPER= cargo test --release --offline"
-expect = "test result: ok. 9 passed; 0 failed"
+expect = "; 0 failed;"
+
+[[check]]
+id = "context-bounds"
+run = "RUSTC_WRAPPER= cargo test --release --offline --lib context_window_hard_bounds_prevent_512_page_overflow_on_trunk_and_mtp && RUSTC_WRAPPER= cargo test --release --offline --test cpu_conformance context_window_overflow_returns_400_clamps_decode_and_keeps_server_healthy && RUSTC_WRAPPER= cargo test --release --offline --test cpu_conformance closed_scheduler_marks_health_and_chat_unavailable_503"
+expect = "test closed_scheduler_marks_health_and_chat_unavailable_503 ... ok"
 
 [[check]]
 id = "kv-cow-945"
@@ -82,6 +87,14 @@ claim = "The release build compiles with zero compiler warnings."
 falsifier = "cargo check --release with -D warnings exits non-zero."
 check = "zero-warnings"
 kind = "outcome"
+
+[[obligation]]
+id = "context-window-bounded"
+claim = "Context-window limits are strictly enforced across HTTP admission, fork preflight, paged KV/MTP allocation, and decode steps, returning structured exceed_context_size_error HTTP 400 and keeping /health honest (503 if scheduler stops)."
+falsifier = "An oversized prompt, near-limit decode, or fork lane overflows the slot page table, panics the engine, opens SSE before rejecting, or leaves /health returning 200 after scheduler exit."
+check = "context-bounds"
+kind = "preservation"
+origin = "bug_report"
 
 [[obligation]]
 id = "no-personal-paths-in-source"

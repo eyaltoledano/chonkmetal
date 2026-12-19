@@ -17,6 +17,10 @@ pub struct Prefixes(VecDeque<(Instant, Uuid, Vec<RawChatMessage>)>);
 
 impl Prefixes {
     pub fn save(&mut self, messages: &[RawChatMessage]) -> Option<Uuid> {
+        Self::prepare(messages).map(|messages| self.insert(messages))
+    }
+
+    pub(crate) fn prepare(messages: &[RawChatMessage]) -> Option<Vec<RawChatMessage>> {
         if messages.is_empty()
             || messages.len() > 256
             || messages.iter().any(|m| {
@@ -46,12 +50,16 @@ impl Prefixes {
         if !(512..=512 * 1024).contains(&size) {
             return None;
         }
+        Some(messages.to_vec())
+    }
+
+    pub(crate) fn insert(&mut self, messages: Vec<RawChatMessage>) -> Uuid {
         if self.0.len() == 8 {
             self.0.pop_front();
         }
         let id = Uuid::new_v4();
-        self.0.push_back((Instant::now(), id, messages.to_vec()));
-        Some(id)
+        self.0.push_back((Instant::now(), id, messages));
+        id
     }
 
     pub fn get(&mut self, id: Uuid) -> Option<Vec<RawChatMessage>> {

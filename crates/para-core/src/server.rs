@@ -38,8 +38,14 @@ pub trait ParaBackend: Send + Sync + 'static {
     fn model_id(&self) -> &str;
     fn max_slots(&self) -> usize;
     fn default_max_tokens(&self) -> usize;
+    fn default_reasoning_effort(&self) -> Option<ReasoningEffort> {
+        None
+    }
 
     fn health(&self) -> Value;
+    fn validate_fork(&self, _req: &ForkBatchRequest) -> Result<(), BackendError> {
+        Ok(())
+    }
     fn models(&self) -> Value;
     fn metrics(&self) -> Value;
     fn kv_cache(&self) -> Value;
@@ -163,7 +169,18 @@ pub fn build_router(backend: Arc<dyn ParaBackend>) -> Router {
 }
 
 fn error_response(err: BackendError) -> Response {
-    (err.status, Json(json!({ "error": { "message": err.message } }))).into_response()
+    let mut obj = serde_json::Map::new();
+    obj.insert("message".to_string(), Value::String(err.message));
+    if let Some(t) = err.error_type {
+        obj.insert("type".to_string(), Value::String(t));
+    }
+    if let Some(n_ctx) = err.n_ctx {
+        obj.insert("n_ctx".to_string(), json!(n_ctx));
+    }
+    if let Some(n_prompt) = err.n_prompt_tokens {
+        obj.insert("n_prompt_tokens".to_string(), json!(n_prompt));
+    }
+    (err.status, Json(json!({ "error": Value::Object(obj) }))).into_response()
 }
 
 fn ok_or_error_json(res: Result<Value, BackendError>) -> Response {
@@ -173,8 +190,18 @@ fn ok_or_error_json(res: Result<Value, BackendError>) -> Response {
     }
 }
 
-async fn handle_health(State(st): State<Arc<ServerState>>) -> Json<Value> {
-    Json(st.backend.health())
+async fn handle_health(State(st): State<Arc<ServerState>>) -> Response {
+    let val = st.backend.health();
+    let ok = val
+        .get("status")
+        .and_then(|v| v.as_str())
+        .unwrap_or("ok")
+        == "ok";
+    if ok {
+        (StatusCode::OK, Json(val)).into_response()
+    } else {
+        (StatusCode::SERVICE_UNAVAILABLE, Json(val)).into_response()
+    }
 }
 
 async fn handle_models(State(st): State<Arc<ServerState>>) -> Json<Value> {
@@ -290,15 +317,12 @@ async fn continue_fork_batch(
     let unchanged = req.prefix_messages.is_empty();
     prefix.append(&mut req.prefix_messages);
     req.prefix_messages = prefix;
-    let saved = if unchanged {
-        id
+    let action = if unchanged {
+        id.map(PrefixAction::Reuse)
     } else {
-        st.prefixes
-            .lock()
-            .ok()
-            .and_then(|mut p| p.save(&req.prefix_messages))
+        Prefixes::prepare(&req.prefix_messages).map(PrefixAction::Save)
     };
-    serve_fork(st, req, saved).await
+    serve_fork(st, req, action).await
 }
 
 async fn handle_fork_batch(
@@ -306,20 +330,37 @@ async fn handle_fork_batch(
     headers: HeaderMap,
     Json(req): Json<ForkBatchRequest>,
 ) -> Response {
-    let saved = if headers.get(PREFIX_HEADER).is_some_and(|v| v == "save") {
-        st.prefixes
-            .lock()
-            .ok()
-            .and_then(|mut p| p.save(&req.prefix_messages))
+    let action = if headers.get(PREFIX_HEADER).is_some_and(|v| v == "save") {
+        Prefixes::prepare(&req.prefix_messages).map(PrefixAction::Save)
     } else {
         None
     };
-    serve_fork(st, req, saved).await
+    serve_fork(st, req, action).await
 }
 
-async fn serve_fork(st: Arc<ServerState>, req: ForkBatchRequest, saved: Option<Uuid>) -> Response {
-    let mut result = run_fork(st, req).await;
-    if let Some(id) = saved.filter(|_| result.status().is_success()) {
+enum PrefixAction {
+    Reuse(Uuid),
+    Save(Vec<RawChatMessage>),
+}
+
+async fn serve_fork(
+    st: Arc<ServerState>,
+    req: ForkBatchRequest,
+    action: Option<PrefixAction>,
+) -> Response {
+    // Only publish a handle when it can be returned. Rejected batches must not evict valid ones.
+    let mut result = run_fork(st.clone(), req).await;
+    if !result.status().is_success() {
+        return result;
+    }
+    let saved = match action {
+        Some(PrefixAction::Reuse(id)) => Some(id),
+        Some(PrefixAction::Save(messages)) => {
+            st.prefixes.lock().ok().map(|mut p| p.insert(messages))
+        }
+        None => None,
+    };
+    if let Some(id) = saved {
         result
             .headers_mut()
             .insert(PREFIX_HEADER, id.to_string().parse().unwrap());
@@ -339,6 +380,16 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
             req.lanes.len(),
             max_slots
         )));
+    }
+
+    // Prime and submit with the same effective default, including when the client omits it.
+    if req.reasoning_effort.is_none() {
+        req.reasoning_effort = st.backend.default_reasoning_effort().map(|e| e.as_str().to_owned());
+    }
+
+    // Validate expanded prefix and every lane BEFORE priming, dispatching siblings, or opening SSE.
+    if let Err(err) = st.backend.validate_fork(&req) {
+        return error_response(err);
     }
 
     let want_stream = req.stream.unwrap_or(false);

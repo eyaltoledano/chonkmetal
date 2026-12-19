@@ -16,7 +16,7 @@ use chonkmetal::scheduler::{SchedulerHandle, PREFILL_CHUNK};
 use chonkmetal::server::{build_chonk_router, ChonkBackend};
 use chonkmetal::speculate::{verify_tree_greedy, StaticCodingTrie};
 use chonkmetal::tekken::TekkenTokenizer;
-use chonkmetal::weights::inspect_checkpoint_cpu;
+use chonkmetal::weights::{inspect_checkpoint_cpu, ShortlistSpec};
 
 #[derive(Parser)]
 #[command(
@@ -64,7 +64,7 @@ enum Commands {
         #[arg(long)]
         mtp_weights: Option<PathBuf>,
         /// Default reasoning effort (`off`, `low`, `high`, `xhigh`).
-        #[arg(long, default_value = "low")]
+        #[arg(long, default_value = "high")]
         reasoning_effort: String,
         /// Optional Bearer / x-api-key authentication token (falls back to CHONKMETAL_API_KEY env).
         #[arg(long)]
@@ -81,6 +81,12 @@ enum Commands {
         /// Optional cross-session CKTRIE01 static coding trie (~1.5 MB) for free extra AL.
         #[arg(long)]
         suffix_trie: Option<PathBuf>,
+        /// Optional CMSHORT1 coding-vocabulary shortlist for SLC-hot lossless MTP drafting.
+        #[arg(long)]
+        mtp_shortlist: Option<PathBuf>,
+        /// Disable automatic MTP vocabulary shortlist discovery.
+        #[arg(long, default_value_t = false)]
+        no_mtp_shortlist: bool,
     },
     /// Pure-CPU checkpoint inspection (config, shards, MXFP4 experts, MTP, Tekken) — ZERO GPU calls!
     Inspect {
@@ -101,8 +107,14 @@ enum Commands {
         /// Optional distilled BF16/F32 MTP weight override safetensors.
         #[arg(long)]
         mtp_weights: Option<PathBuf>,
-        #[arg(long, default_value = "low")]
+        #[arg(long, default_value = "high")]
         reasoning_effort: String,
+        /// Optional CMSHORT1 coding-vocabulary shortlist for SLC-hot lossless MTP drafting.
+        #[arg(long)]
+        mtp_shortlist: Option<PathBuf>,
+        /// Disable automatic MTP vocabulary shortlist discovery.
+        #[arg(long, default_value_t = false)]
+        no_mtp_shortlist: bool,
     },
     /// Benchmark prefill, single-lane SpecTree/MTP decode, multi-lane batch decode, and <1ms GPU prefix fork.
     Bench {
@@ -125,6 +137,30 @@ enum Commands {
         /// Run all 5 modes (ar, mtp_chain, tree8, 4-lane, 8-lane) in ONE single model load!
         #[arg(long, default_value_t = false)]
         all: bool,
+        /// Optional CMSHORT1 coding-vocabulary shortlist for SLC-hot lossless MTP drafting.
+        #[arg(long)]
+        mtp_shortlist: Option<PathBuf>,
+        /// Disable automatic MTP vocabulary shortlist discovery.
+        #[arg(long, default_value_t = false)]
+        no_mtp_shortlist: bool,
+    },
+    /// Build a lossless CMSHORT1 coding-vocabulary shortlist from JSONL traces using native Tekken.
+    BuildShortlist {
+        /// Path to NemoChonk MLX checkpoint directory (reads tekken.json).
+        #[arg(long)]
+        model: PathBuf,
+        /// Training corpus JSONL files (`{"text":...}` or `{"messages":[...]}`).
+        #[arg(long, required = true)]
+        corpus: Vec<PathBuf>,
+        /// Output CMSHORT1 binary path.
+        #[arg(long)]
+        out: PathBuf,
+        /// Number of vocabulary rows to retain (e.g. 8192, 16384, 32768).
+        #[arg(long, default_value_t = 16384)]
+        size: usize,
+        /// Optional held-out eval JSONL to report exact token coverage.
+        #[arg(long)]
+        eval: Option<PathBuf>,
     },
     /// Deterministic greedy token-ID dump for parity comparison against oMLX / llama.cpp.
     Parity {
@@ -159,6 +195,8 @@ async fn main() -> Result<()> {
             trace_out,
             no_tree_spec,
             suffix_trie,
+            mtp_shortlist,
+            no_mtp_shortlist,
         } => {
             cmd_serve(
                 model,
@@ -177,6 +215,8 @@ async fn main() -> Result<()> {
                 trace_out,
                 !no_tree_spec,
                 suffix_trie,
+                mtp_shortlist,
+                no_mtp_shortlist,
             )
             .await
         }
@@ -187,7 +227,18 @@ async fn main() -> Result<()> {
             mtp_depth,
             mtp_weights,
             reasoning_effort,
-        } => cmd_generate(model, prompt, max_tokens, mtp_depth, mtp_weights, reasoning_effort),
+            mtp_shortlist,
+            no_mtp_shortlist,
+        } => cmd_generate(
+            model,
+            prompt,
+            max_tokens,
+            mtp_depth,
+            mtp_weights,
+            reasoning_effort,
+            mtp_shortlist,
+            no_mtp_shortlist,
+        ),
         Commands::Bench {
             model,
             prompt_tokens,
@@ -197,6 +248,8 @@ async fn main() -> Result<()> {
             mtp_weights,
             no_tree_spec,
             all,
+            mtp_shortlist,
+            no_mtp_shortlist,
         } => cmd_bench(
             model,
             prompt_tokens,
@@ -206,7 +259,16 @@ async fn main() -> Result<()> {
             mtp_weights,
             !no_tree_spec,
             all,
+            mtp_shortlist,
+            no_mtp_shortlist,
         ),
+        Commands::BuildShortlist {
+            model,
+            corpus,
+            out,
+            size,
+            eval,
+        } => cmd_build_shortlist(model, corpus, out, size, eval),
         Commands::Parity {
             model,
             prompt,
@@ -246,6 +308,68 @@ fn cmd_inspect(model: PathBuf) -> Result<()> {
     Ok(())
 }
 
+fn resolve_mtp_shortlist(
+    model_dir: &std::path::Path,
+    explicit: Option<PathBuf>,
+    disabled: bool,
+) -> Option<PathBuf> {
+    if disabled {
+        return None;
+    }
+    if let Some(p) = explicit {
+        return Some(p);
+    }
+    let model_local = model_dir.join("lm_shortlist.bin");
+    if model_local.exists() {
+        return Some(model_local);
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let default_hmlx = PathBuf::from(home).join(".hmlx/nano_lm_shortlist_16384.bin");
+        if default_hmlx.exists() {
+            return Some(default_hmlx);
+        }
+    }
+    None
+}
+
+fn cmd_build_shortlist(
+    model: PathBuf,
+    corpus: Vec<PathBuf>,
+    out: PathBuf,
+    size: usize,
+    eval: Option<PathBuf>,
+) -> Result<()> {
+    let t0 = Instant::now();
+    let tok = TekkenTokenizer::from_dir(&model)?;
+    let refs: Vec<&std::path::Path> = corpus.iter().map(|p| p.as_path()).collect();
+    let (spec, total_train_toks) = ShortlistSpec::build_from_jsonl(&tok, &refs, size)?;
+    spec.to_file(&out)?;
+    println!(
+        "[chonkmetal] built CMSHORT1 shortlist {} ({} / {} tokens) from {} training tokens in {:.2}s",
+        out.display(),
+        spec.token_ids.len(),
+        spec.vocab_size,
+        total_train_toks,
+        t0.elapsed().as_secs_f64()
+    );
+    if let Some(eval_path) = eval {
+        let (hits, total) = spec.evaluate_jsonl_coverage(&tok, &eval_path)?;
+        let pct = if total > 0 {
+            100.0 * hits as f64 / total as f64
+        } else {
+            0.0
+        };
+        println!(
+            "[chonkmetal] held-out coverage on {}: {:.3}% ({} / {} tokens)",
+            eval_path.display(),
+            pct,
+            hits,
+            total
+        );
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn cmd_serve(
     model: PathBuf,
@@ -264,6 +388,8 @@ async fn cmd_serve(
     trace_out: Option<PathBuf>,
     tree_spec_active: bool,
     suffix_trie: Option<PathBuf>,
+    mtp_shortlist: Option<PathBuf>,
+    no_mtp_shortlist: bool,
 ) -> Result<()> {
     let static_trie = match suffix_trie {
         Some(ref p) => {
@@ -291,6 +417,14 @@ async fn cmd_serve(
             mp.display()
         );
     }
+    if let Some(ref sp) = resolve_mtp_shortlist(&model, mtp_shortlist, no_mtp_shortlist) {
+        let n = engine.load_mtp_shortlist(sp)?;
+        eprintln!(
+            "[chonkmetal] loaded lossless MTP lm_head shortlist {} ({n} / {} vocab rows, SLC-resident)",
+            sp.display(),
+            engine.config().vocab_size
+        );
+    }
     let eff_mtp = if engine.weights.mtp.is_some() {
         mtp_depth.min(6)
     } else {
@@ -314,7 +448,7 @@ async fn cmd_serve(
         engine.config().architecture_summary(),
     );
 
-    let effort = ReasoningEffort::parse(&reasoning_effort).unwrap_or(ReasoningEffort::Low);
+    let effort = ReasoningEffort::parse(&reasoning_effort).unwrap_or(ReasoningEffort::High);
     let sched = Arc::new(SchedulerHandle::spawn_live(
         engine,
         tok,
@@ -343,6 +477,7 @@ async fn cmd_serve(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_generate(
     model: PathBuf,
     prompt: String,
@@ -350,6 +485,8 @@ fn cmd_generate(
     mtp_depth: usize,
     mtp_weights: Option<PathBuf>,
     reasoning_effort: String,
+    mtp_shortlist: Option<PathBuf>,
+    no_mtp_shortlist: bool,
 ) -> Result<()> {
     let tok = TekkenTokenizer::from_dir(&model)?;
     let mut engine = ChonkEngine::load(&model, None, 1, 8192)?;
@@ -360,7 +497,11 @@ fn cmd_generate(
             mp.display()
         );
     }
-    let effort = ReasoningEffort::parse(&reasoning_effort).unwrap_or(ReasoningEffort::Low);
+    if let Some(ref sp) = resolve_mtp_shortlist(&model, mtp_shortlist, no_mtp_shortlist) {
+        let n = engine.load_mtp_shortlist(sp)?;
+        eprintln!("[chonkmetal] loaded lossless MTP shortlist {} ({n} rows)", sp.display());
+    }
+    let effort = ReasoningEffort::parse(&reasoning_effort).unwrap_or(ReasoningEffort::High);
     let msgs = vec![RawChatMessage {
         role: "user".into(),
         content: Some(Value::String(prompt)),
@@ -467,6 +608,7 @@ fn cmd_generate(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn cmd_bench(
     model: PathBuf,
     prompt_tokens: usize,
@@ -476,6 +618,8 @@ fn cmd_bench(
     mtp_weights: Option<PathBuf>,
     tree_spec: bool,
     run_all: bool,
+    mtp_shortlist: Option<PathBuf>,
+    no_mtp_shortlist: bool,
 ) -> Result<()> {
     let max_lanes = if run_all { 8 } else { lanes.max(2) };
     let mut engine = ChonkEngine::load(&model, None, max_lanes, prompt_tokens + gen_tokens + 256)?;
@@ -485,6 +629,10 @@ fn cmd_bench(
             "[chonkmetal] applied distilled MTP override {} ({n} tensors)",
             mp.display()
         );
+    }
+    if let Some(ref sp) = resolve_mtp_shortlist(&model, mtp_shortlist, no_mtp_shortlist) {
+        let n = engine.load_mtp_shortlist(sp)?;
+        eprintln!("[chonkmetal] loaded lossless MTP shortlist {} ({n} rows)", sp.display());
     }
     let has_mtp = engine.weights.mtp.is_some();
     let max_mtp = if has_mtp { 6 } else { 0 };
@@ -533,7 +681,7 @@ fn run_single_bench_case(
     let prompt: Vec<u32> = (0..prompt_tokens).map(|i| 1050 + (i as u32 % 4096)).collect();
     let has_mtp = engine.weights.mtp.is_some();
 
-    // 1. Prime prefix in slot 0 using PREFILL_CHUNK WITH MTP prompt priming
+    // 1. Prime prefix in slot 0 using 1-CB fused PREFILL_CHUNK WITH KV-only MTP prompt priming
     let t_pf = Instant::now();
     let empty: Vec<&[(usize, f32)]> = vec![&[]; PREFILL_CHUNK];
     let mut pos = 0;
@@ -541,14 +689,16 @@ fn run_single_bench_case(
     while pos < prompt.len() {
         let end = (pos + PREFILL_CHUNK).min(prompt.len());
         let chunk = &prompt[pos..end];
-        if has_mtp && eff_mtp > 0 && pos > 0 {
-            engine.forward_mtp_prime_one_from_last_h(0, chunk[0])?;
-        }
-        let ids = engine.forward_trunk(chunk, &[0], chunk.len(), false, &empty[..chunk.len()])?;
-        last_tok = *ids.last().unwrap();
-        if has_mtp && eff_mtp > 0 && chunk.len() > 1 {
-            let cur_rows: Vec<u32> = (0..(chunk.len() - 1) as u32).collect();
-            engine.forward_mtp_prime_from_cur(0, &chunk[1..], &cur_rows)?;
+        let is_last = end == prompt.len();
+        let (tok_opt, _) = engine.forward_prefill_chunk_with_mtp(
+            0,
+            chunk,
+            pos > 0,
+            is_last,
+            &empty[..chunk.len()],
+        )?;
+        if let Some(t) = tok_opt {
+            last_tok = t;
         }
         pos = end;
     }

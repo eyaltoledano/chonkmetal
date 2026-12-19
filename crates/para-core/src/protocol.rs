@@ -204,6 +204,8 @@ impl TryFrom<Vec<RepairFile>> for RepairConstraints {
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     #[serde(default)]
+    pub response_format: Option<Value>,
+    #[serde(default)]
     pub repair_constraints: Option<RepairConstraints>,
     #[serde(default)]
     pub cache_history: bool,
@@ -572,15 +574,38 @@ pub struct LaneHandle {
 pub struct BackendError {
     pub status: StatusCode,
     pub message: String,
+    pub error_type: Option<String>,
+    pub n_ctx: Option<usize>,
+    pub n_prompt_tokens: Option<usize>,
 }
 
 impl BackendError {
     pub fn new(status: StatusCode, message: impl Into<String>) -> Self {
-        Self { status, message: message.into() }
+        Self {
+            status,
+            message: message.into(),
+            error_type: None,
+            n_ctx: None,
+            n_prompt_tokens: None,
+        }
     }
 
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self::new(StatusCode::BAD_REQUEST, message)
+    }
+
+    pub fn exceed_context_size(
+        n_ctx: usize,
+        n_prompt_tokens: usize,
+        message: impl Into<String>,
+    ) -> Self {
+        Self {
+            status: StatusCode::BAD_REQUEST,
+            message: message.into(),
+            error_type: Some("exceed_context_size_error".to_string()),
+            n_ctx: Some(n_ctx),
+            n_prompt_tokens: Some(n_prompt_tokens),
+        }
     }
 
     pub fn unavailable(message: impl Into<String>) -> Self {

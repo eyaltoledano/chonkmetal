@@ -9,14 +9,18 @@
 //!   and wide-residual stream weights
 //! - Native MTP layer (`mtp.*`)
 
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Write};
 use std::path::Path;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use half::bf16;
 
 use crate::config::{FfnKind, MixerKind, NemoChonkConfig, QuantMode};
-use crate::metal::{Buffer, MetalContext};
+use crate::metal::{buf_as_slice, Buffer, MetalContext};
 use crate::safetensors::{DType, SafetensorsIndex, TensorInfo};
+use crate::tekken::TekkenTokenizer;
 
 /// OCP Microscaling FP4 (E2M1) 4-bit nibble lookup table.
 /// Bit 3 = sign, bits 2..0 = magnitude index `[0, 0.5, 1, 1.5, 2, 3, 4, 6]`.
@@ -178,6 +182,403 @@ pub struct QLinear {
     pub weight: TensorSlice,
     pub scales: Option<TensorSlice>,
     pub biases: Option<TensorSlice>,
+}
+
+/// Pure-CPU lossless vocabulary shortlist specification (`CMSHORT1` binary format).
+///
+/// Used ONLY by the MTP drafter (`dispatch_mtp_body_in_pass_ex`) to shrink `lm_head` from
+/// 604 MiB (262,144 rows) down to 18.9 to 37.8 MiB (8,192 to 16,384 rows, 100% resident in
+/// Apple M4 Max 48 MiB SLC) while trunk verification STILL runs the full 262,144-row `lm_head`
+/// (100% mathematically lossless!).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ShortlistSpec {
+    pub vocab_size: usize,
+    pub token_ids: Vec<u32>,
+}
+
+const SHORTLIST_MAGIC: &[u8; 8] = b"CMSHORT1";
+
+impl ShortlistSpec {
+    pub fn from_file(path: &Path) -> Result<Self> {
+        let mut f = File::open(path)
+            .with_context(|| format!("failed to open shortlist {}", path.display()))?;
+        let mut hdr = [0u8; 16];
+        f.read_exact(&mut hdr)
+            .with_context(|| format!("shortlist header too small: {}", path.display()))?;
+        ensure!(
+            &hdr[..8] == SHORTLIST_MAGIC,
+            "invalid shortlist magic in {} (expected CMSHORT1)",
+            path.display()
+        );
+        let vocab_size = u32::from_le_bytes(hdr[8..12].try_into().unwrap()) as usize;
+        let count = u32::from_le_bytes(hdr[12..16].try_into().unwrap()) as usize;
+        ensure!(
+            count > 0 && count <= vocab_size,
+            "invalid shortlist count={count} for vocab_size={vocab_size}"
+        );
+        let mut raw = vec![0u8; count * 4];
+        f.read_exact(&mut raw)?;
+        let mut token_ids = Vec::with_capacity(count);
+        let mut prev: Option<u32> = None;
+        for chunk in raw.chunks_exact(4) {
+            let id = u32::from_le_bytes(chunk.try_into().unwrap());
+            ensure!(
+                (id as usize) < vocab_size,
+                "shortlist token ID {id} >= vocab_size {vocab_size}"
+            );
+            if let Some(p) = prev {
+                ensure!(id > p, "shortlist token IDs must be strictly ascending ({p} >= {id})");
+            }
+            prev = Some(id);
+            token_ids.push(id);
+        }
+        Ok(Self {
+            vocab_size,
+            token_ids,
+        })
+    }
+
+    pub fn to_file(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)?;
+            }
+        }
+        let mut f = File::create(path)
+            .with_context(|| format!("failed to create shortlist {}", path.display()))?;
+        f.write_all(SHORTLIST_MAGIC)?;
+        f.write_all(&(self.vocab_size as u32).to_le_bytes())?;
+        f.write_all(&(self.token_ids.len() as u32).to_le_bytes())?;
+        for &id in &self.token_ids {
+            f.write_all(&id.to_le_bytes())?;
+        }
+        Ok(())
+    }
+
+    /// Build a coding-focused vocabulary shortlist from one or more JSONL corpus files
+    /// (supports `{"text": ...}` and `{"messages": [{"content": ..., "tool_calls": ...}]}`).
+    /// Always preserves all Tekken special tokens (`0..num_special_tokens`) and single-byte
+    /// fallback tokens (`num_special_tokens..num_special_tokens+256`).
+    pub fn build_from_jsonl(
+        tok: &TekkenTokenizer,
+        corpus_paths: &[&Path],
+        target_size: usize,
+    ) -> Result<(Self, u64)> {
+        let vocab_size = tok.vocab_size;
+        let k = target_size.min(vocab_size);
+        let mandatory_end = (tok.num_special_tokens as usize + 256).min(vocab_size);
+        ensure!(
+            k >= mandatory_end,
+            "target shortlist size {k} must be >= {mandatory_end} (specials + byte tokens)"
+        );
+
+        let mut counts: HashMap<u32, u64> = HashMap::with_capacity(65_536);
+        let mut total_tokens = 0u64;
+
+        let mut count_text = |s: &str| {
+            if s.is_empty() {
+                return;
+            }
+            for id in tok.encode_ordinary(s) {
+                *counts.entry(id).or_insert(0) += 1;
+                total_tokens += 1;
+            }
+        };
+
+        for &path in corpus_paths {
+            let f = File::open(path)
+                .with_context(|| format!("failed to open corpus {}", path.display()))?;
+            let reader = BufReader::new(f);
+            for line in reader.lines() {
+                let line = line?;
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                    continue;
+                };
+                if let Some(t) = val.get("text").and_then(|v| v.as_str()) {
+                    count_text(t);
+                }
+                if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
+                    for m in msgs {
+                        if let Some(c) = m.get("content").and_then(|v| v.as_str()) {
+                            count_text(c);
+                        }
+                        if let Some(tc) = m.get("tool_calls") {
+                            if !tc.is_null() {
+                                count_text(&tc.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<(u32, u64)> = counts
+            .into_iter()
+            .filter(|&(id, _)| (id as usize) >= mandatory_end && (id as usize) < vocab_size)
+            .collect();
+        ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+        let mut selected: Vec<u32> = Vec::with_capacity(k);
+        for id in 0..mandatory_end as u32 {
+            selected.push(id);
+        }
+        for (id, _) in ranked.into_iter().take(k - mandatory_end) {
+            selected.push(id);
+        }
+        if selected.len() < k {
+            let mut present = vec![false; vocab_size];
+            for &id in &selected {
+                present[id as usize] = true;
+            }
+            for id in mandatory_end..vocab_size {
+                if !present[id] {
+                    selected.push(id as u32);
+                    if selected.len() == k {
+                        break;
+                    }
+                }
+            }
+        }
+        selected.sort_unstable();
+        Ok((
+            Self {
+                vocab_size,
+                token_ids: selected,
+            },
+            total_tokens,
+        ))
+    }
+
+    /// Measure exact token coverage `(hits, total)` on a held-out JSONL file.
+    pub fn evaluate_jsonl_coverage(&self, tok: &TekkenTokenizer, path: &Path) -> Result<(u64, u64)> {
+        let mut present = vec![false; self.vocab_size];
+        for &id in &self.token_ids {
+            present[id as usize] = true;
+        }
+        let f = File::open(path)
+            .with_context(|| format!("failed to open eval corpus {}", path.display()))?;
+        let reader = BufReader::new(f);
+        let mut hits = 0u64;
+        let mut total = 0u64;
+        let mut score_text = |s: &str| {
+            if s.is_empty() {
+                return;
+            }
+            for id in tok.encode_ordinary(s) {
+                total += 1;
+                if (id as usize) < present.len() && present[id as usize] {
+                    hits += 1;
+                }
+            }
+        };
+        for line in reader.lines() {
+            let line = line?;
+            if line.trim().is_empty() {
+                continue;
+            }
+            let Ok(val) = serde_json::from_str::<serde_json::Value>(&line) else {
+                continue;
+            };
+            if let Some(t) = val.get("text").and_then(|v| v.as_str()) {
+                score_text(t);
+            }
+            if let Some(msgs) = val.get("messages").and_then(|v| v.as_array()) {
+                for m in msgs {
+                    if let Some(c) = m.get("content").and_then(|v| v.as_str()) {
+                        score_text(c);
+                    }
+                    if let Some(tc) = m.get("tool_calls") {
+                        if !tc.is_null() {
+                            score_text(&tc.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        Ok((hits, total))
+    }
+}
+
+/// Pure-CPU row gather helper for building compact shortlisted `lm_head` matrices.
+pub fn gather_rows_bytes(src: &[u8], num_rows: usize, row_bytes: usize, ids: &[u32]) -> Result<Vec<u8>> {
+    ensure!(
+        src.len() >= num_rows * row_bytes,
+        "source buffer too small: {} < {}",
+        src.len(),
+        num_rows * row_bytes
+    );
+    let mut dst = vec![0u8; ids.len() * row_bytes];
+    for (out_r, &id) in ids.iter().enumerate() {
+        let r = id as usize;
+        ensure!(r < num_rows, "row index {r} >= num_rows {num_rows}");
+        let s_off = r * row_bytes;
+        let d_off = out_r * row_bytes;
+        dst[d_off..d_off + row_bytes].copy_from_slice(&src[s_off..s_off + row_bytes]);
+    }
+    Ok(dst)
+}
+
+/// Row byte stride for `QLinear` weight, scales, and biases tensors.
+pub fn qlinear_row_strides(kind: LinearKind, in_dim: usize, group_size: usize) -> Result<(usize, usize)> {
+    let gs = group_size.max(64);
+    let w_row = match kind {
+        LinearKind::AffineQ4G64 => {
+            ensure!(in_dim % 8 == 0, "Q4 in_dim {in_dim} not divisible by 8");
+            (in_dim / 8) * 4
+        }
+        LinearKind::AffineQ6G64 => {
+            ensure!(in_dim % 64 == 0, "Q6 in_dim {in_dim} not divisible by 64");
+            (in_dim / 64) * 12 * 4
+        }
+        LinearKind::AffineQ8G64 => {
+            ensure!(in_dim % 4 == 0, "Q8 in_dim {in_dim} not divisible by 4");
+            (in_dim / 4) * 4
+        }
+        LinearKind::Bf16 => in_dim * 2,
+    };
+    let sb_row = match kind {
+        LinearKind::Bf16 => 0,
+        _ => {
+            ensure!(in_dim % gs == 0, "in_dim {in_dim} not divisible by group_size {gs}");
+            (in_dim / gs) * 2
+        }
+    };
+    Ok((w_row, sb_row))
+}
+
+/// GPU-private SLC-hot shortlisted `lm_head` + full-vocab remap table for lossless MTP drafting.
+pub struct ShortlistLmHead {
+    pub linear: QLinear,
+    pub id_map: Buffer, // U32 [short_size] (GPU-private)
+    pub vocab_size: usize,
+    pub short_size: usize,
+}
+
+impl ShortlistLmHead {
+    /// Gather `spec.token_ids` rows from `full_lm_head` into compact GPU-private Metal buffers
+    /// (18.9 MiB for 8k or 37.8 MiB for 16k Q4_G64, fitting 100% inside Apple M4 Max 48 MiB SLC!).
+    pub fn from_lm_head(
+        ctx: &MetalContext,
+        full_lm_head: &QLinear,
+        spec: &ShortlistSpec,
+    ) -> Result<Self> {
+        ensure!(
+            spec.vocab_size == full_lm_head.out_dim,
+            "shortlist vocab_size {} != lm_head out_dim {}",
+            spec.vocab_size,
+            full_lm_head.out_dim
+        );
+        let short_size = spec.token_ids.len();
+        let (w_row, sb_row) = qlinear_row_strides(
+            full_lm_head.kind,
+            full_lm_head.in_dim,
+            full_lm_head.group_size,
+        )?;
+        let total_w_src = full_lm_head.out_dim * w_row;
+        let w_src = &buf_as_slice::<u8>(
+            &full_lm_head.weight.buf,
+            full_lm_head.weight.offset + total_w_src,
+        )[full_lm_head.weight.offset..];
+        let w_gathered = gather_rows_bytes(w_src, full_lm_head.out_dim, w_row, &spec.token_ids)?;
+        let w_stage = ctx.alloc_shared_bytes(&w_gathered)?;
+        let w_priv = ctx.alloc_private(w_gathered.len())?;
+
+        let id_bytes: &[u8] = bytemuck::cast_slice(&spec.token_ids);
+        let id_stage = ctx.alloc_shared_bytes(id_bytes)?;
+        let id_priv = ctx.alloc_private(id_bytes.len())?;
+
+        let mut copies: Vec<(&Buffer, &Buffer, usize)> = vec![
+            (&w_stage, &w_priv, w_gathered.len()),
+            (&id_stage, &id_priv, id_bytes.len()),
+        ];
+
+        let (scales_opt, biases_opt, _s_stage_keep, _b_stage_keep) = if sb_row > 0 {
+            let s_slice = full_lm_head
+                .scales
+                .as_ref()
+                .ok_or_else(|| anyhow!("quantized lm_head missing scales"))?;
+            let b_slice = full_lm_head
+                .biases
+                .as_ref()
+                .ok_or_else(|| anyhow!("quantized lm_head missing biases"))?;
+            let total_sb_src = full_lm_head.out_dim * sb_row;
+            let s_src = &buf_as_slice::<u8>(&s_slice.buf, s_slice.offset + total_sb_src)
+                [s_slice.offset..];
+            let b_src = &buf_as_slice::<u8>(&b_slice.buf, b_slice.offset + total_sb_src)
+                [b_slice.offset..];
+            let s_gathered = gather_rows_bytes(s_src, full_lm_head.out_dim, sb_row, &spec.token_ids)?;
+            let b_gathered = gather_rows_bytes(b_src, full_lm_head.out_dim, sb_row, &spec.token_ids)?;
+            let s_stage = ctx.alloc_shared_bytes(&s_gathered)?;
+            let b_stage = ctx.alloc_shared_bytes(&b_gathered)?;
+            let s_priv = ctx.alloc_private(s_gathered.len())?;
+            let b_priv = ctx.alloc_private(b_gathered.len())?;
+            let groups = full_lm_head.in_dim / full_lm_head.group_size.max(64);
+            (
+                Some((
+                    TensorSlice {
+                        buf: s_priv,
+                        offset: 0,
+                        shape: vec![short_size, groups],
+                        dtype: DType::BF16,
+                    },
+                    s_gathered.len(),
+                )),
+                Some((
+                    TensorSlice {
+                        buf: b_priv,
+                        offset: 0,
+                        shape: vec![short_size, groups],
+                        dtype: DType::BF16,
+                    },
+                    b_gathered.len(),
+                )),
+                Some(s_stage),
+                Some(b_stage),
+            )
+        } else {
+            (None, None, None, None)
+        };
+
+        if let (Some((ref s_ts, s_len)), Some(ref s_st)) = (&scales_opt, &_s_stage_keep) {
+            copies.push((s_st, &s_ts.buf, *s_len));
+        }
+        if let (Some((ref b_ts, b_len)), Some(ref b_st)) = (&biases_opt, &_b_stage_keep) {
+            copies.push((b_st, &b_ts.buf, *b_len));
+        }
+        ctx.blit_copy_many(&copies)?;
+
+        let w_shape = match full_lm_head.kind {
+            LinearKind::Bf16 => vec![short_size, full_lm_head.in_dim],
+            _ => vec![short_size, w_row / 4],
+        };
+        let w_dtype = match full_lm_head.kind {
+            LinearKind::Bf16 => DType::BF16,
+            _ => DType::U32,
+        };
+
+        Ok(Self {
+            linear: QLinear {
+                kind: full_lm_head.kind,
+                in_dim: full_lm_head.in_dim,
+                out_dim: short_size,
+                group_size: full_lm_head.group_size,
+                weight: TensorSlice {
+                    buf: w_priv,
+                    offset: 0,
+                    shape: w_shape,
+                    dtype: w_dtype,
+                },
+                scales: scales_opt.map(|(t, _)| t),
+                biases: biases_opt.map(|(t, _)| t),
+            },
+            id_map: id_priv,
+            vocab_size: spec.vocab_size,
+            short_size,
+        })
+    }
 }
 
 /// Stacked MXFP4 routed expert projection: `[num_experts, out_dim, in_dim]`.
@@ -1092,6 +1493,60 @@ mod tests {
         for i in 0..64 {
             let exp = (c8[i] as f32).mul_add(scale, bias);
             assert_eq!(d8[i].to_bits(), exp.to_bits());
+        }
+    }
+
+    #[test]
+    fn shortlist_cmshort1_roundtrip_and_q4_row_gather_bit_exact() {
+        let vocab = 128usize;
+        let in_dim = 128usize; // 2 groups of 64
+        let (w_row, sb_row) = qlinear_row_strides(LinearKind::AffineQ4G64, in_dim, 64).unwrap();
+        assert_eq!(w_row, 64);
+        assert_eq!(sb_row, 4);
+
+        let mut w_all = vec![0u8; vocab * w_row];
+        let mut s_all = vec![0u8; vocab * sb_row];
+        let mut b_all = vec![0u8; vocab * sb_row];
+        for r in 0..vocab {
+            for i in 0..w_row {
+                w_all[r * w_row + i] = ((r * 31 + i * 7) & 0xFF) as u8;
+            }
+            let sc = bf16::from_f32(0.05 + (r % 9) as f32 * 0.01).to_le_bytes();
+            let bi = bf16::from_f32(-0.5 + (r % 5) as f32 * 0.1).to_le_bytes();
+            for g in 0..2 {
+                s_all[r * sb_row + g * 2..r * sb_row + g * 2 + 2].copy_from_slice(&sc);
+                b_all[r * sb_row + g * 2..r * sb_row + g * 2 + 2].copy_from_slice(&bi);
+            }
+        }
+
+        let ids = vec![0u32, 3, 17, 63, 64, 101, 127];
+        let spec = ShortlistSpec {
+            vocab_size: vocab,
+            token_ids: ids.clone(),
+        };
+        let tmp = std::env::temp_dir().join("chonkmetal_test_shortlist.bin");
+        spec.to_file(&tmp).unwrap();
+        let loaded = ShortlistSpec::from_file(&tmp).unwrap();
+        let _ = std::fs::remove_file(&tmp);
+        assert_eq!(loaded, spec);
+
+        let w_g = gather_rows_bytes(&w_all, vocab, w_row, &ids).unwrap();
+        let s_g = gather_rows_bytes(&s_all, vocab, sb_row, &ids).unwrap();
+        let b_g = gather_rows_bytes(&b_all, vocab, sb_row, &ids).unwrap();
+        for (out_r, &orig_r) in ids.iter().enumerate() {
+            let orig = orig_r as usize;
+            assert_eq!(
+                &w_g[out_r * w_row..(out_r + 1) * w_row],
+                &w_all[orig * w_row..(orig + 1) * w_row]
+            );
+            assert_eq!(
+                &s_g[out_r * sb_row..(out_r + 1) * sb_row],
+                &s_all[orig * sb_row..(orig + 1) * sb_row]
+            );
+            assert_eq!(
+                &b_g[out_r * sb_row..(out_r + 1) * sb_row],
+                &b_all[orig * sb_row..(orig + 1) * sb_row]
+            );
         }
     }
 }

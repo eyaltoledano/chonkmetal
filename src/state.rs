@@ -82,6 +82,8 @@ impl PagePoolAllocator {
 pub struct PagedSequence {
     pub pages: Vec<u32>,
     pub seq_len: usize,
+    /// Optional hard token ceiling (`Some(max_context)` for slot-owned sequences).
+    pub limit: Option<usize>,
 }
 
 /// Plan produced by a pure-CPU fork/COW calculation describing exact physical page copies needed.
@@ -111,6 +113,17 @@ impl PagedSequence {
         pool: &mut PagePoolAllocator,
         add_tokens: usize,
     ) -> Result<Option<PageCopyOp>> {
+        let new_len = self
+            .seq_len
+            .checked_add(add_tokens)
+            .ok_or_else(|| anyhow::anyhow!("context_length_exceeded: append integer overflow"))?;
+        if let Some(limit) = self.limit {
+            ensure!(
+                new_len <= limit,
+                "context_length_exceeded: {} + {add_tokens} exceeds context limit {limit}",
+                self.seq_len
+            );
+        }
         if add_tokens == 0 {
             return Ok(None);
         }
@@ -121,7 +134,7 @@ impl PagedSequence {
         } else {
             false
         };
-        let needed_pages = (self.seq_len + add_tokens).div_ceil(PAGE_TOKENS);
+        let needed_pages = new_len.div_ceil(PAGE_TOKENS);
         let extra_pages = needed_pages.saturating_sub(self.pages.len());
         let total_new_pages = usize::from(needs_cow) + extra_pages;
         if pool.free_pages() < total_new_pages {
@@ -149,6 +162,28 @@ impl PagedSequence {
             self.pages.push(pool.alloc_page()?);
         }
         Ok(cow_op)
+    }
+
+    /// Context-bounded atomic append: rejects any append whose resulting length exceeds
+    /// `max_context` or `max_pages_per_slot * PAGE_TOKENS` BEFORE allocating or mutating state.
+    pub fn ensure_capacity_for_append_bounded(
+        &mut self,
+        pool: &mut PagePoolAllocator,
+        add_tokens: usize,
+        max_context: usize,
+        max_pages_per_slot: usize,
+    ) -> Result<Option<PageCopyOp>> {
+        if add_tokens == 0 {
+            return Ok(None);
+        }
+        let new_len = self.seq_len.saturating_add(add_tokens);
+        let needed_pages = new_len.div_ceil(PAGE_TOKENS);
+        if new_len > max_context || needed_pages > max_pages_per_slot {
+            bail!(
+                "context window exceeded ({new_len} > {max_context} tokens; need {needed_pages} > {max_pages_per_slot} pages)"
+            );
+        }
+        self.ensure_capacity_for_append(pool, add_tokens)
     }
 
     /// Trim `trim_tokens` off the tail (e.g., partial MTP draft rollback), releasing freed pages.
@@ -240,8 +275,18 @@ impl SlotPageManager {
             max_context,
             max_pages_per_slot,
             pool: PagePoolAllocator::new(max_phys_pages),
-            trunk_seq: (0..max_slots).map(|_| PagedSequence::default()).collect(),
-            mtp_seq: (0..max_slots).map(|_| PagedSequence::default()).collect(),
+            trunk_seq: (0..max_slots)
+                .map(|_| PagedSequence {
+                    limit: Some(max_context),
+                    ..Default::default()
+                })
+                .collect(),
+            mtp_seq: (0..max_slots)
+                .map(|_| PagedSequence {
+                    limit: Some(max_context),
+                    ..Default::default()
+                })
+                .collect(),
             token_history: (0..max_slots).map(|_| Vec::new()).collect(),
             active: vec![false; max_slots],
         }
@@ -251,6 +296,127 @@ impl SlotPageManager {
         self.trunk_seq[slot].clear(&mut self.pool);
         self.mtp_seq[slot].clear(&mut self.pool);
         self.token_history[slot].clear();
+    }
+
+    /// Pure-CPU context-bounded trunk append check + page allocation (atomic on overflow).
+    pub fn prepare_append_trunk_bounded(
+        &mut self,
+        slot: usize,
+        add_tokens: usize,
+    ) -> Result<Option<PageCopyOp>> {
+        ensure!(slot < self.max_slots, "slot {slot} out of bounds");
+        self.trunk_seq[slot].ensure_capacity_for_append_bounded(
+            &mut self.pool,
+            add_tokens,
+            self.max_context,
+            self.max_pages_per_slot,
+        )
+    }
+
+    /// Pure-CPU context-bounded MTP append check + page allocation (atomic on overflow).
+    pub fn prepare_append_mtp_bounded(
+        &mut self,
+        slot: usize,
+        add_tokens: usize,
+    ) -> Result<Option<PageCopyOp>> {
+        ensure!(slot < self.max_slots, "slot {slot} out of bounds");
+        self.mtp_seq[slot].ensure_capacity_for_append_bounded(
+            &mut self.pool,
+            add_tokens,
+            self.max_context,
+            self.max_pages_per_slot,
+        )
+    }
+
+    /// Pure-CPU check that both trunk and MTP sequences can safely accommodate `trunk_add` and `mtp_add`
+    /// tokens without exceeding `max_context` or `max_pages_per_slot`.
+    pub fn check_slot_context_room(
+        &self,
+        slot: usize,
+        trunk_add: usize,
+        mtp_add: usize,
+    ) -> Result<()> {
+        ensure!(slot < self.max_slots, "slot {slot} out of bounds");
+        let t_new = self
+            .trunk_seq[slot]
+            .seq_len
+            .checked_add(trunk_add)
+            .ok_or_else(|| anyhow::anyhow!("context_length_exceeded: trunk overflow"))?;
+        let t_pages = t_new.div_ceil(PAGE_TOKENS);
+        if t_new > self.max_context
+            || t_pages > self.max_pages_per_slot
+            || self.trunk_seq[slot].pages.len() > self.max_pages_per_slot
+        {
+            bail!(
+                "context_length_exceeded: trunk slot {slot} needs {t_new} > {} tokens",
+                self.max_context
+            );
+        }
+        let m_new = self
+            .mtp_seq[slot]
+            .seq_len
+            .checked_add(mtp_add)
+            .ok_or_else(|| anyhow::anyhow!("context_length_exceeded: MTP overflow"))?;
+        let m_pages = m_new.div_ceil(PAGE_TOKENS);
+        if m_new > self.max_context
+            || m_pages > self.max_pages_per_slot
+            || self.mtp_seq[slot].pages.len() > self.max_pages_per_slot
+        {
+            bail!(
+                "context_length_exceeded: MTP slot {slot} needs {m_new} > {} tokens",
+                self.max_context
+            );
+        }
+        Ok(())
+    }
+
+    /// Pick the best idle slot to evict to reclaim physical KV pages (trunk + MTP).
+    /// Pass 1 prefers unpinned idle slots (reclaiming the most pages first); Pass 2 falls back
+    /// to any idle slot not in `active_slots` or `keep_slots` (reclaiming stale/orphaned pins).
+    pub fn pick_eviction_victim(
+        &self,
+        active_slots: &[usize],
+        live_pinned_slots: &[usize],
+        keep_slots: &[usize],
+    ) -> Option<usize> {
+        let held_pages = |s: usize| self.trunk_seq[s].pages.len() + self.mtp_seq[s].pages.len();
+        let is_eligible = |s: usize, respect_pins: bool| {
+            !keep_slots.contains(&s)
+                && !active_slots.contains(&s)
+                && (!respect_pins || !live_pinned_slots.contains(&s))
+                && (held_pages(s) > 0
+                    || self.trunk_seq[s].seq_len > 0
+                    || self.mtp_seq[s].seq_len > 0)
+        };
+        (0..self.max_slots)
+            .filter(|&s| is_eligible(s, true))
+            .max_by_key(|&s| held_pages(s))
+            .or_else(|| {
+                (0..self.max_slots)
+                    .filter(|&s| is_eligible(s, false))
+                    .max_by_key(|&s| held_pages(s))
+            })
+    }
+
+    /// Pure-CPU eviction loop used by unit tests and scheduler planning: resets idle/stale
+    /// slots until `pool.free_pages() >= min_free_pages` or no evictable idle slot remains.
+    pub fn evict_idle_for_pages(
+        &mut self,
+        active_slots: &[usize],
+        live_pinned_slots: &[usize],
+        keep_slots: &[usize],
+        min_free_pages: usize,
+    ) -> Vec<usize> {
+        let mut evicted = Vec::new();
+        while self.pool.free_pages() < min_free_pages {
+            let Some(v) = self.pick_eviction_victim(active_slots, live_pinned_slots, keep_slots)
+            else {
+                break;
+            };
+            self.reset_slot(v);
+            evicted.push(v);
+        }
+        evicted
     }
 
     /// Find the idle warm slot with the longest **exact-reusable** token prefix match against `prompt`.
@@ -419,12 +585,22 @@ impl GpuStatePool {
         let stride = self.mgr.max_pages_per_slot;
         let t_slice = buf_as_mut_slice::<u32>(&self.trunk_page_table_buf, self.max_slots * stride);
         let dst_t = &mut t_slice[slot * stride..(slot + 1) * stride];
-        for (i, &p) in self.mgr.trunk_seq[slot].pages.iter().enumerate() {
+        debug_assert!(
+            self.mgr.trunk_seq[slot].pages.len() <= stride,
+            "trunk page table overflow: {} > {stride}",
+            self.mgr.trunk_seq[slot].pages.len()
+        );
+        for (i, &p) in self.mgr.trunk_seq[slot].pages.iter().take(stride).enumerate() {
             dst_t[i] = p;
         }
         let m_slice = buf_as_mut_slice::<u32>(&self.mtp_page_table_buf, self.max_slots * stride);
         let dst_m = &mut m_slice[slot * stride..(slot + 1) * stride];
-        for (i, &p) in self.mgr.mtp_seq[slot].pages.iter().enumerate() {
+        debug_assert!(
+            self.mgr.mtp_seq[slot].pages.len() <= stride,
+            "mtp page table overflow: {} > {stride}",
+            self.mgr.mtp_seq[slot].pages.len()
+        );
+        for (i, &p) in self.mgr.mtp_seq[slot].pages.iter().take(stride).enumerate() {
             dst_m[i] = p;
         }
     }
@@ -496,13 +672,14 @@ impl GpuStatePool {
     }
 
     /// Ensure slot has writable KV capacity for `add_tokens` (performing COW blit if tail is shared).
+    /// Strictly enforces `max_context` and `max_pages_per_slot` so page tables can never overflow.
     pub fn prepare_append_trunk(
         &mut self,
         ctx: &MetalContext,
         slot: usize,
         add_tokens: usize,
     ) -> Result<()> {
-        if let Some(op) = self.mgr.trunk_seq[slot].ensure_capacity_for_append(&mut self.mgr.pool, add_tokens)? {
+        if let Some(op) = self.mgr.prepare_append_trunk_bounded(slot, add_tokens)? {
             self.blit_single_page_copy(ctx, op)?;
         }
         self.sync_page_tables(slot);
@@ -515,7 +692,7 @@ impl GpuStatePool {
         slot: usize,
         add_tokens: usize,
     ) -> Result<()> {
-        if let Some(op) = self.mgr.mtp_seq[slot].ensure_capacity_for_append(&mut self.mgr.pool, add_tokens)? {
+        if let Some(op) = self.mgr.prepare_append_mtp_bounded(slot, add_tokens)? {
             self.blit_single_page_copy(ctx, op)?;
         }
         self.sync_page_tables(slot);
@@ -814,5 +991,100 @@ mod tests {
 
         let hit = mgr.find_best_prefix_slot(&turn2);
         assert_eq!(hit, Some((3, 128)));
+    }
+
+    #[test]
+    fn context_window_hard_bounds_prevent_512_page_overflow_on_trunk_and_mtp() {
+        // Reproduces exact OS22 scenario: 4 slots x 32K context (max_pages_per_slot = 512),
+        // prompt 30,781 tokens + decode up to 32,768 + MTP-3 / tree-5 overflow attempts.
+        let max_ctx = 32_768usize;
+        let mut mgr = SlotPageManager::new(4, max_ctx, 2048);
+        assert_eq!(mgr.max_pages_per_slot, 512);
+
+        // Prefill 30,781 trunk tokens and 30,780 MTP tokens.
+        mgr.prepare_append_trunk_bounded(0, 30_781).unwrap();
+        mgr.trunk_seq[0].seq_len = 30_781;
+        mgr.prepare_append_mtp_bounded(0, 30_780).unwrap();
+        mgr.mtp_seq[0].seq_len = 30_780;
+
+        // Decode up to 32,766 (2 tokens remaining).
+        let delta = 32_766 - 30_781;
+        mgr.prepare_append_trunk_bounded(0, delta).unwrap();
+        mgr.trunk_seq[0].seq_len = 32_766;
+        mgr.prepare_append_mtp_bounded(0, delta).unwrap();
+        mgr.mtp_seq[0].seq_len = 32_765;
+
+        // Attempting MTP-3 verify (+4 trunk, +3 mtp) at 32,766 MUST fail atomically (zero page growth).
+        let pages_t_before = mgr.trunk_seq[0].pages.len();
+        let pages_m_before = mgr.mtp_seq[0].pages.len();
+        let free_before = mgr.pool.free_pages();
+        assert!(mgr.check_slot_context_room(0, 4, 3).is_err());
+        assert!(mgr.prepare_append_trunk_bounded(0, 4).is_err());
+        assert!(mgr.prepare_append_mtp_bounded(0, 4).is_err());
+        assert_eq!(mgr.trunk_seq[0].pages.len(), pages_t_before);
+        assert_eq!(mgr.mtp_seq[0].pages.len(), pages_m_before);
+        assert_eq!(mgr.pool.free_pages(), free_before);
+
+        // Reaching exact 32,768 (512 pages) succeeds cleanly; +1 past 32,768 fails atomically.
+        mgr.prepare_append_trunk_bounded(0, 2).unwrap();
+        mgr.trunk_seq[0].seq_len = 32_768;
+        mgr.prepare_append_mtp_bounded(0, 3).unwrap();
+        mgr.mtp_seq[0].seq_len = 32_768;
+        assert_eq!(mgr.trunk_seq[0].pages.len(), 512);
+        assert_eq!(mgr.mtp_seq[0].pages.len(), 512);
+        assert!(mgr.prepare_append_trunk_bounded(0, 1).is_err());
+        assert!(mgr.prepare_append_mtp_bounded(0, 1).is_err());
+        assert_eq!(mgr.trunk_seq[0].pages.len(), 512);
+        assert_eq!(mgr.mtp_seq[0].pages.len(), 512);
+    }
+
+    #[test]
+    fn idle_and_stale_slot_eviction_reclaims_trunk_and_mtp_pages_across_large_requests() {
+        // Reproduces exact live exhaustion: 4 slots x 32K on a tight 2048-page pool across
+        // 4 sequential large (~24K) requests with both trunk + MTP pages, stale fork pins,
+        // and an orphaned slot whose pages were allocated with seq_len == 0.
+        let mut mgr = SlotPageManager::new(4, 32_768, 2048);
+
+        // Request 1 on slot 0 (24,000 trunk + 24,000 MTP = 750 pages).
+        mgr.prepare_append_trunk_bounded(0, 24_000).unwrap();
+        mgr.trunk_seq[0].seq_len = 24_000;
+        mgr.prepare_append_mtp_bounded(0, 24_000).unwrap();
+        mgr.mtp_seq[0].seq_len = 24_000;
+
+        // Request 2 on slot 1 (24,000 trunk + 24,000 MTP = 750 pages; 548 pages free).
+        mgr.prepare_append_trunk_bounded(1, 24_000).unwrap();
+        mgr.trunk_seq[1].seq_len = 24_000;
+        mgr.prepare_append_mtp_bounded(1, 24_000).unwrap();
+        mgr.mtp_seq[1].seq_len = 24_000;
+
+        // Orphaned/cancelled slot 2 with 500 pre-allocated pages and seq_len == 0 (48 pages free).
+        mgr.prepare_append_trunk_bounded(2, 16_000).unwrap();
+        mgr.prepare_append_mtp_bounded(2, 16_000).unwrap();
+        assert_eq!(mgr.pool.free_pages(), 48);
+
+        // Request 3 arrives on slot 3 needing 754 pages (trunk + MTP).
+        // Even if slot 0 was previously pinned by an older fork batch, Pass 1 evicts unpinned
+        // idle slots (slot 1, slot 2) first, freeing enough pages WITHOUT touching active slot 3!
+        let evicted = mgr.evict_idle_for_pages(&[3], &[0], &[3], 754);
+        assert!(
+            evicted.contains(&1),
+            "expected longest unpinned idle slot 1 evicted first, got {evicted:?}"
+        );
+        assert!(mgr.pool.free_pages() >= 754);
+        mgr.prepare_append_trunk_bounded(3, 24_000).unwrap();
+        mgr.trunk_seq[3].seq_len = 24_000;
+        mgr.prepare_append_mtp_bounded(3, 24_000).unwrap();
+        mgr.mtp_seq[3].seq_len = 24_000;
+
+        // Pass 2 fallback: when slot 3 is active and needs 750 more pages (e.g. a 4th large request),
+        // even a stale pin on idle slot 0 is evicted safely while active slot 3 stays untouched!
+        let evicted2 = mgr.evict_idle_for_pages(&[3], &[0], &[3], 1290);
+        assert!(
+            evicted2.contains(&0),
+            "expected stale-pinned idle slot 0 evicted in Pass 2, got {evicted2:?}"
+        );
+        assert_eq!(mgr.trunk_seq[3].seq_len, 24_000);
+        assert_eq!(mgr.mtp_seq[3].seq_len, 24_000);
+        assert_eq!(mgr.pool.free_pages(), 2048 - 750);
     }
 }

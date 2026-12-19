@@ -33,6 +33,21 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 - **Standalone OpenAI + `para-core` HTTP Contract**:
   - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE + instant cancel + non-streaming), `/v1/fork_batch`, `/v1/fork_batch/continue`, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/adapters`, `/adapters/reload`, `/metrics`, `/v1/kv-cache`, `/config/*`, plus constant-time Bearer / `x-api-key` auth
 
+## Benchmarks (Apple M4 Max, 128 GB, 546 GB/s)
+
+Measured on `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX` (`temperature=0`, `reasoning_effort=low`, native depth-3 MTP + lossless 16K shortlist + coding trie; `4/5` coding canary parity with stock `oMLX`):
+
+| Metric | `llama.cpp` (Q8_0 GGUF) | `oMLX` (Q4 MLX) | `chonkmetal` (Q4 MLX) |
+| --- | ---: | ---: | ---: |
+| Solo Coding Median (4-probe) | 57.4 tok/s | 81.4 tok/s | **113.2 tok/s** |
+| Solo Coding Peak | ~65 tok/s | 96.2 tok/s | **119.4 tok/s** |
+| Code Edit (`SuffixDrafter` + MTP-3) | n/a | n/a | **171.2 tok/s** (`7.16x` AL) |
+| 3.6K Prompt Prefill | ~310 tok/s | ~490 tok/s | **841 tok/s** (`4.28 s`) |
+| 4-Lane Shared Prefix Decode (`<1ms` GPU fork) | 63.2 tok/s | n/a | **136.0 tok/s** |
+| 4-Lane Steady Parallel | 76.8 tok/s | n/a | **193.0 tok/s** (`48.4/lane`) |
+| 8-Lane Steady Parallel | 100.4 tok/s | n/a | **289.0 tok/s** (`36.2/lane`) |
+| Multi-Turn Prefix Cache Hit (9.2K prompt) | n/a | n/a | **99.4% to 99.7%** (`14x` to `21x` faster TTFT) |
+
 ## Source Layout
 
 | File | Responsibility |
@@ -74,13 +89,14 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
   --model /path/to/NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX \
   --host 127.0.0.1 \
   --port 8080 \
-  --slots 8 \
+  --slots 4 \
   --context 32768 \
   --mtp-depth 3 \
+  --no-tree-spec \
   --reasoning-effort low
 ```
 
-Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-REAP-384-Flex-Q4-MXFP4-MLX` with no extra flags.
+Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags.
 
 ## License
 

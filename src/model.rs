@@ -18,7 +18,7 @@ use crate::speculate::{SpecTree, SpecTreeTopology, TreeVerifyOutcome, MAX_TREE_N
 use crate::state::{GpuStatePool, PAGE_TOKENS};
 use crate::weights::{
     DsaLayerWeights, FfnWeights, GdpLayerWeights, LatentMoEWeights, LinearKind, MixerWeights,
-    NemoChonkWeights, QLinear,
+    NemoChonkWeights, QLinear, ShortlistLmHead, ShortlistSpec,
 };
 
 // ============================================================================
@@ -38,6 +38,27 @@ pub fn mtp_depth_for_concurrency(active_lanes: usize, max_depth: usize) -> usize
         0 | 1 => max_depth.min(6),
         2 | 3 => max_depth.min(1),
         _ => 0,
+    }
+}
+
+/// Confidence-adaptive solo MTP chain depth controller.
+/// When `max_depth <= 3`, preserves fixed depth; when `max_depth >= 4` (unlocked by SLC-hot
+/// shortlist drafting), ramps depth up to `max_depth.min(6)` on predictable code stretches and
+/// dials back to `2..=3` during high-entropy reasoning to avoid wasted MoE expert fanout.
+#[inline]
+pub fn adaptive_solo_mtp_depth(max_depth: usize, accept_ewma: f32) -> usize {
+    if max_depth <= 3 {
+        return max_depth;
+    }
+    let cap = max_depth.min(6);
+    if accept_ewma >= 0.68 {
+        cap
+    } else if accept_ewma >= 0.45 {
+        cap.min(4)
+    } else if accept_ewma >= 0.28 {
+        3
+    } else {
+        2
     }
 }
 
@@ -687,6 +708,24 @@ struct CoalesceParams {
     w2_out_groups: u32,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+#[allow(dead_code)]
+struct CoalesceDecodeParams {
+    m: u32,
+    top_k: u32,
+    c2p_offset: u32,
+    max_buckets: u32,
+    w1_c1_groups: u32,
+    w2_c1_groups: u32,
+    w1_c2p_groups: u32,
+    w2_c2p_groups: u32,
+}
+
+/// Bucket offset where `count >= 2` decode buckets begin (128 * 200 = 25,600 B, 256-byte aligned).
+#[allow(dead_code)]
+const DECODE_C2P_OFFSET: usize = 128;
+
 #[cfg(test)]
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
@@ -716,6 +755,7 @@ const INDIRECT_ARGS_BYTES: usize = 3 * 4;
 
 struct Workspace {
     max_m: usize,
+    max_logits_m: usize,
     max_ctx_scores: usize,
     token_ids: Buffer,
     slot_ids: Buffer,
@@ -799,11 +839,13 @@ impl Workspace {
     ) -> Result<Self> {
         let h = cfg.hidden_size;
         let q_dim = cfg.num_attention_heads * cfg.head_dim;
-        let max_ctx_scores = max_ctx.min(65_536).max(cfg.dsa.topk);
-        let max_moe_buckets = max_m * cfg.moe.num_experts_per_tok;
+        let max_logits_m = MAX_TREE_NODES.max(32).min(max_m);
+        let max_ctx_scores = max_ctx.min(131_072).max(cfg.dsa.topk);
+        let max_moe_buckets = (max_m * cfg.moe.num_experts_per_tok).max(256);
         let max_experts = max_num_experts.max(cfg.moe.num_experts);
         Ok(Self {
             max_m,
+            max_logits_m,
             max_ctx_scores,
             token_ids: ctx.alloc_shared(max_m * 4)?,
             slot_ids: ctx.alloc_shared(max_m * 4)?,
@@ -846,7 +888,7 @@ impl Workspace {
             routed_norm: ctx.alloc_private(max_m * cfg.moe.expert_latent_dim * 2)?,
             routed_up: ctx.alloc_private(max_m * h * 2)?,
             moe_buckets: ctx.alloc_private(max_moe_buckets * EXPERT_BUCKET_BYTES)?,
-            moe_indirect: ctx.alloc_private(2 * INDIRECT_ARGS_BYTES)?,
+            moe_indirect: ctx.alloc_private(4 * INDIRECT_ARGS_BYTES)?,
             max_moe_buckets,
             mtp_e: ctx.alloc_private(max_m * h * 2)?,
             mtp_eh: ctx.alloc_private(max_m * h * 2 * 2)?,
@@ -864,7 +906,7 @@ impl Workspace {
             tree_parents: ctx.alloc_shared(MAX_TREE_NODES * 4)?,
             tree_anc_mask: ctx.alloc_shared(MAX_TREE_NODES * 4)?,
             winning_path: ctx.alloc_shared(MAX_TREE_NODES * 4)?,
-            logits_f32: ctx.alloc_shared_uninit(max_m * cfg.vocab_size * 4)?,
+            logits_f32: ctx.alloc_shared_uninit(max_logits_m * cfg.vocab_size * 4)?,
             argmax_ids: ctx.alloc_shared(max_m * 4)?,
             argmax_vals: ctx.alloc_shared(max_m * 4)?,
             top2_ids: ctx.alloc_shared(max_m * 2 * 4)?,
@@ -890,6 +932,7 @@ pub struct ChonkEngine {
     pub weights: NemoChonkWeights,
     pub state: GpuStatePool,
     pub loras: LoraRegistry,
+    pub mtp_lm_head_short: Option<ShortlistLmHead>,
     ws: Workspace,
     pending_cmd: Option<CommandBuf>,
     prime_in_flight: bool,
@@ -909,9 +952,13 @@ impl ChonkEngine {
         let ctx = MetalContext::new()?;
         let kernels = ChonkKernels::compile(&ctx)?;
         let weights = NemoChonkWeights::load(&ctx, model_dir)?;
-        let max_phys_pages = (max_slots * max_context).div_ceil(PAGE_TOKENS).max(256);
+        let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
+        let mtp_factor = 1 + usize::from(weights.mtp.is_some());
+        // Size physical KV pool for BOTH trunk and MTP sequences across ALL concurrent slots
+        // (plus headroom for COW tail pages and speculative verify bursts).
+        let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
         let state = GpuStatePool::new(&ctx, &weights.config, max_slots, max_context, max_phys_pages)?;
-        let max_m = (max_slots * 4).max(256);
+        let max_m = (max_slots * 4).max(512);
         let loras = match adapters_dir {
             Some(dir) => LoraRegistry::load_dir(&ctx, &weights.config, dir, max_m)?,
             None => LoraRegistry::empty(&ctx, None, max_m)?,
@@ -929,10 +976,25 @@ impl ChonkEngine {
             weights,
             state,
             loras,
+            mtp_lm_head_short: None,
             ws,
             pending_cmd: None,
             prime_in_flight: false,
         })
+    }
+
+    /// Load a lossless coding-vocabulary shortlist (`CMSHORT1`) into GPU-private memory for SLC-hot
+    /// MTP drafting (trunk verification always remains on full 262,144 vocab = 100% lossless!).
+    pub fn load_mtp_shortlist(&mut self, path: &Path) -> Result<usize> {
+        let spec = ShortlistSpec::from_file(path)?;
+        let short = ShortlistLmHead::from_lm_head(&self.ctx, &self.weights.lm_head, &spec)?;
+        let n = short.short_size;
+        self.mtp_lm_head_short = Some(short);
+        Ok(n)
+    }
+
+    pub fn shortlist_vocab_size(&self) -> Option<usize> {
+        self.mtp_lm_head_short.as_ref().map(|s| s.short_size)
     }
 
     /// Wait for any in-flight async GPU command buffer (MTP prime or rollback blit) before reusing shared metadata or slots.
@@ -973,6 +1035,15 @@ impl ChonkEngine {
         self.dispatch_linear_offset(pass, lin, x_buf, 0, y_buf, 0, m, out_fp32)
     }
 
+    #[inline]
+    fn begin_pass(&self) -> Result<ComputePass<'_>> {
+        if std::env::var_os("CHONKMETAL_SERIAL").is_some() {
+            self.ctx.begin_serial()
+        } else {
+            self.ctx.begin_concurrent()
+        }
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn dispatch_linear_offset(
         &self,
@@ -994,7 +1065,7 @@ impl ChonkEngine {
         };
         let p_bytes = bytemuck::bytes_of(&params);
         match lin.kind {
-            LinearKind::AffineQ4G64 if m == 1 && lin.out_dim <= 32768 => {
+            LinearKind::AffineQ4G64 if m == 1 => {
                 let s = lin.scales.as_ref().unwrap();
                 let b = lin.biases.as_ref().unwrap();
                 pass.dispatch(
@@ -1013,7 +1084,7 @@ impl ChonkEngine {
                     },
                 )
             }
-            LinearKind::AffineQ4G64 if m >= 192 && lin.out_dim >= 3072 && lin.in_dim % 64 == 0 => {
+            LinearKind::AffineQ4G64 if m >= 64 && lin.out_dim >= 3072 && lin.in_dim % 64 == 0 => {
                 let s = lin.scales.as_ref().unwrap();
                 let b = lin.biases.as_ref().unwrap();
                 pass.dispatch(
@@ -1028,6 +1099,25 @@ impl ChonkEngine {
                     &[p_bytes],
                     Grid::Threadgroups {
                         groups: (lin.out_dim.div_ceil(64), m.div_ceil(64), 1),
+                        tg: (32, 4, 1),
+                    },
+                )
+            }
+            LinearKind::AffineQ4G64 if m >= 64 && lin.in_dim % 64 == 0 => {
+                let s = lin.scales.as_ref().unwrap();
+                let b = lin.biases.as_ref().unwrap();
+                pass.dispatch(
+                    &self.kernels.gemm_affine_q4_g64_steel64x32,
+                    &[
+                        (x_buf.as_ref(), x_off),
+                        (lin.weight.buf.as_ref(), lin.weight.offset),
+                        (s.buf.as_ref(), s.offset),
+                        (b.buf.as_ref(), b.offset),
+                        (y_buf.as_ref(), y_off),
+                    ],
+                    &[p_bytes],
+                    Grid::Threadgroups {
+                        groups: (lin.out_dim.div_ceil(32), m.div_ceil(64), 1),
                         tg: (32, 4, 1),
                     },
                 )
@@ -1858,18 +1948,18 @@ impl ChonkEngine {
         if !compute_logits {
             return Ok(false);
         }
-        // Prefill fast-path (`!save_snaps && b == 1 && t_per_slot > 1`): project ONLY the final row `m-1`!
+        // Prefill fast-path (`!save_snaps && b == 1 && t_per_slot > 1`): project ONLY the final row `m-1`
+        // into row 0 of `ws.logits_f32` (saves 480 MiB workspace RAM at `PREFILL_CHUNK = 512`!).
         let last_row_only = !save_snaps && b == 1 && t_per_slot > 1;
         if last_row_only {
             let x_off = (m - 1) * h * 2;
-            let y_off = (m - 1) * cfg.vocab_size * 4;
             self.dispatch_linear_offset(
                 pass,
                 &self.weights.lm_head,
                 &self.ws.cur,
                 x_off,
                 &self.ws.logits_f32,
-                y_off,
+                0,
                 1,
                 true,
             )?;
@@ -1881,7 +1971,7 @@ impl ChonkEngine {
             pass.dispatch(
                 &self.kernels.argmax_logits_f32,
                 &[
-                    (self.ws.logits_f32.as_ref(), y_off),
+                    (self.ws.logits_f32.as_ref(), 0),
                     (self.ws.argmax_ids.as_ref(), 0),
                     (self.ws.argmax_vals.as_ref(), 0),
                 ],
@@ -1892,6 +1982,11 @@ impl ChonkEngine {
                 },
             )?;
         } else {
+            ensure!(
+                m <= self.ws.max_logits_m,
+                "multi-row logits m={m} exceeds max_logits_m={}",
+                self.ws.max_logits_m
+            );
             self.dispatch_linear(pass, &self.weights.lm_head, &self.ws.cur, &self.ws.logits_f32, m, true)?;
             pass.barrier();
             let am_p = ArgmaxParams {
@@ -1932,6 +2027,12 @@ impl ChonkEngine {
         let m = b * t_per_slot;
         ensure!(token_ids.len() == m && m > 0 && m <= self.ws.max_m, "invalid forward_trunk batch m={m}");
 
+        // Validate context room across ALL slots atomically BEFORE mutating any page table.
+        for (i, &slot_u32) in batch_slots.iter().enumerate() {
+            ensure!(!batch_slots[..i].contains(&slot_u32), "duplicate trunk slot {slot_u32}");
+            self.state.mgr.check_slot_context_room(slot_u32 as usize, t_per_slot, 0)?;
+        }
+
         // Prepare paged KV capacity & positions for every slot before entering GPU pass.
         let mut row_slots = Vec::with_capacity(m);
         let mut positions = Vec::with_capacity(m);
@@ -1953,7 +2054,7 @@ impl ChonkEngine {
         buf_as_mut_slice::<u32>(&self.ws.positions, m).copy_from_slice(&positions);
         let has_lora = self.loras.set_row_adapters_weighted(row_adapters);
 
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
         let last_row_only = self.encode_trunk_in_pass(
             &pass,
             batch_slots,
@@ -2001,6 +2102,7 @@ impl ChonkEngine {
         let mtp_intra = if has_mtp && m > 1 { m - 1 } else { 0 };
         let mtp_total = mtp_cross + mtp_intra;
         ensure!(mtp_total <= self.ws.max_m, "mtp_total {mtp_total} exceeds max_m");
+        self.state.mgr.check_slot_context_room(slot, m, mtp_total)?;
 
         if mtp_total > 0 {
             self.state.prepare_append_mtp(&self.ctx, slot, mtp_total)?;
@@ -2044,7 +2146,7 @@ impl ChonkEngine {
         }
         let has_lora = self.loras.set_row_adapters_weighted(row_adapters);
 
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
         if mtp_cross == 1 {
             let mtp = self.weights.mtp.as_ref().unwrap();
             self.dispatch_mtp_body_in_pass_ex(
@@ -2142,6 +2244,7 @@ impl ChonkEngine {
             depth >= 1 && depth <= MAX_TREE_NODES && m <= self.ws.max_m,
             "invalid fused MTP depth={depth}"
         );
+        self.state.mgr.check_slot_context_room(slot, m, depth)?;
         self.state.prepare_append_mtp(&self.ctx, slot, depth)?;
         self.state.prepare_append_trunk(&self.ctx, slot, m)?;
 
@@ -2167,7 +2270,7 @@ impl ChonkEngine {
         let has_lora = self.loras.set_row_adapters_weighted(row_adapters);
 
         let mtp = self.weights.mtp.as_ref().unwrap();
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
 
         // 1. Draft `depth` tokens purely on GPU, writing each argmax into `ws.token_ids[d + 1]`!
         for d in 0..depth {
@@ -2192,6 +2295,7 @@ impl ChonkEngine {
                     out_ids_off: (d + 1) * 4,
                 },
             )?;
+            pass.barrier();
         }
 
         // 2. Immediately verify `[next_tok, draft_0, ..., draft_{depth-1}]` in the SAME command buffer!
@@ -2229,6 +2333,7 @@ impl ChonkEngine {
     ) -> Result<(usize, Vec<u32>)> {
         let m = tree.num_nodes();
         ensure!(m > 0 && m <= MAX_TREE_NODES, "invalid tree size {m}");
+        self.state.mgr.check_slot_context_room(slot, m, 0)?;
         self.state.prepare_append_trunk(&self.ctx, slot, m)?;
         let base_pos = self.state.mgr.trunk_seq[slot].seq_len;
         let max_seq_len = base_pos + m;
@@ -2250,7 +2355,7 @@ impl ChonkEngine {
         let cfg = &self.weights.config;
         let h = cfg.hidden_size;
         let num_res = cfg.wide_residual.num_residuals;
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
 
         // 1. Embed all `m` tree tokens -> 3-stream FP32 wide residual
         let emb_bits = match self.weights.embed_tokens.kind {
@@ -2496,7 +2601,7 @@ impl ChonkEngine {
         buf_as_mut_slice::<u32>(&self.ws.copy_dst_rows, 1)[0] = slot as u32;
 
         let cfg = &self.weights.config;
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
         let comp_p = CompactTreeKvParams {
             slot: slot as u32,
             base_pos: base_pos as u32,
@@ -2638,7 +2743,7 @@ impl ChonkEngine {
         let cfg = &self.weights.config;
         let h = cfg.hidden_size;
         let mtp = self.weights.mtp.as_ref().unwrap();
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
 
         // Gather verified trunk hiddens from `ws.cur[cur_row_indices]` into `ws.mtp_h_out[0..count]`
         let cp = CopyRowsParams {
@@ -2695,7 +2800,7 @@ impl ChonkEngine {
         buf_as_mut_slice::<u32>(&self.ws.row_slot_ids, 1)[0] = slot as u32;
         buf_as_mut_slice::<u32>(&self.ws.positions, 1)[0] = pos as u32;
         let h = self.weights.config.hidden_size;
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
         self.dispatch_mtp_body_in_pass(
             &pass,
             mtp,
@@ -2727,6 +2832,10 @@ impl ChonkEngine {
         let b = slots.len();
         ensure!(b > 0 && b == next_toks.len() && b <= self.ws.max_m);
 
+        for (i, &slot) in slots.iter().enumerate() {
+            ensure!(!slots[..i].contains(&slot), "duplicate MTP slot {slot}");
+            self.state.mgr.check_slot_context_room(slot, 0, 1)?;
+        }
         let mut max_seq_len = 0usize;
         for (bi, &slot) in slots.iter().enumerate() {
             self.state.prepare_append_mtp(&self.ctx, slot, 1)?;
@@ -2743,7 +2852,7 @@ impl ChonkEngine {
 
         let cfg = &self.weights.config;
         let h = cfg.hidden_size;
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
 
         let h_src = if use_last_trunk_h {
             let cp = CopyRowsParams {
@@ -2794,6 +2903,7 @@ impl ChonkEngine {
         // Step 1: Root (mtp_last_hidden[slot], root_tok) -> top-2 (t1a, t1b) + h1
         // Reserve 5 MTP positions [pos0, pos0+1(t1a), pos0+2(t1b), pos0+3(t2aa), pos0+4(t2ab)]
         // so sibling branches NEVER alias KV slots and use exact tree-masked attention!
+        self.state.mgr.check_slot_context_room(slot, MAX_TREE_NODES, 5)?;
         self.state.prepare_append_mtp(&self.ctx, slot, 5)?;
         let pos0 = self.state.mgr.mtp_seq[slot].seq_len;
         buf_as_mut_slice::<u32>(&self.ws.token_ids, 1)[0] = root_tok;
@@ -2804,7 +2914,7 @@ impl ChonkEngine {
         buf_as_mut_slice::<u32>(&self.ws.copy_dst_rows, 2)[0] = 0;
         buf_as_mut_slice::<u32>(&self.ws.copy_dst_rows, 2)[1] = 1;
         {
-            let pass = self.ctx.begin_serial()?;
+            let pass = self.begin_pass()?;
             self.dispatch_mtp_body_in_pass(
                 &pass,
                 mtp,
@@ -2848,7 +2958,7 @@ impl ChonkEngine {
         buf_as_mut_slice::<u32>(&self.ws.copy_src_rows, 2).copy_from_slice(&[0, 0]);
         buf_as_mut_slice::<u32>(&self.ws.copy_dst_rows, 2).copy_from_slice(&[0, 1]);
         {
-            let pass = self.ctx.begin_serial()?;
+            let pass = self.begin_pass()?;
             self.dispatch_mtp_body_in_pass(
                 &pass,
                 mtp,
@@ -2889,7 +2999,7 @@ impl ChonkEngine {
         buf_as_mut_slice::<u32>(&self.ws.tree_anc_mask, 2)
             .copy_from_slice(&[0b0101u32, 0b1001u32]);
         {
-            let pass = self.ctx.begin_serial()?;
+            let pass = self.begin_pass()?;
             self.dispatch_mtp_body_in_pass(
                 &pass,
                 mtp,
@@ -3036,6 +3146,83 @@ impl ChonkEngine {
         self.dispatch_linear(pass, &mtp.linear, &self.ws.mtp_eh, &self.ws.mtp_x, m, false)?;
         pass.barrier();
 
+        // **Fast KV-Only Priming Path (`MtpLogitsMode::None`, 100% Bit-Exact!)**:
+        // MTP is a single decoder layer whose ONLY persistent state across positions is the
+        // DSA KV + Lightning Indexer cache (`k_pool`, `v_pool`, `idx_pool`) at `mtp_dsa_idx`.
+        // During prefill priming & post-accept async sync, nothing downstream of `dsa_paged_kv_write`
+        // is ever read -> skip `q_proj`, DSA attention, `o_proj`, and the ENTIRE 512-expert MTP LatentMoE!
+        if matches!(logits_mode, MtpLogitsMode::None) {
+            pass.dispatch(
+                &self.kernels.rmsnorm_bf16,
+                &[
+                    (self.ws.mtp_x.as_ref(), 0),
+                    (mtp.input_layernorm.buf.as_ref(), mtp.input_layernorm.offset),
+                    (self.ws.cur.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&norm_p)],
+                Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
+            )?;
+            pass.barrier();
+
+            let dsa = &mtp.self_attn;
+            let mtp_dsa_idx = cfg.num_dsa_layers();
+            let mtp_dsa_cfg = cfg.mtp.as_ref().map(|x| &x.dsa).unwrap_or(&cfg.dsa);
+            self.dispatch_linear(pass, &dsa.k_proj, &self.ws.cur, &self.ws.dsa_k, m, false)?;
+            self.dispatch_linear(pass, &dsa.v_proj, &self.ws.cur, &self.ws.dsa_v, m, false)?;
+            self.dispatch_linear(pass, &dsa.indexer.wk, &self.ws.cur, &self.ws.idx_k_raw, m, false)?;
+            pass.barrier();
+
+            let kln_p = NormParams {
+                m: m as u32,
+                dim: cfg.dsa.head_dim as u32,
+                eps: mtp_dsa_cfg.norm_eps,
+                extra: 0.0,
+            };
+            pass.dispatch(
+                &self.kernels.layernorm_bf16,
+                &[
+                    (self.ws.idx_k_raw.as_ref(), 0),
+                    (dsa.indexer.k_norm_w.buf.as_ref(), dsa.indexer.k_norm_w.offset),
+                    (dsa.indexer.k_norm_b.buf.as_ref(), dsa.indexer.k_norm_b.offset),
+                    (self.ws.idx_k.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&kln_p)],
+                Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
+            )?;
+            pass.barrier();
+
+            let num_dsa_total = cfg.total_dsa_layers_with_mtp();
+            let w_p = PagedKvWriteParams {
+                m: m as u32,
+                dsa_layer_idx: mtp_dsa_idx as u32,
+                num_dsa_layers: num_dsa_total as u32,
+                head_dim: cfg.head_dim as u32,
+                idx_head_dim: cfg.dsa.head_dim as u32,
+                page_tokens: PAGE_TOKENS as u32,
+                max_pages_per_slot: self.state.mgr.max_pages_per_slot as u32,
+            };
+            pass.dispatch(
+                &self.kernels.dsa_paged_kv_write,
+                &[
+                    (self.ws.dsa_k.as_ref(), 0),
+                    (self.ws.dsa_v.as_ref(), 0),
+                    (self.ws.idx_k.as_ref(), 0),
+                    (row_slots.0.as_ref(), row_slots.1),
+                    (positions.0.as_ref(), positions.1),
+                    (self.state.mtp_page_table_buf.as_ref(), 0),
+                    (self.state.k_pool.as_ref(), 0),
+                    (self.state.v_pool.as_ref(), 0),
+                    (self.state.idx_pool.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&w_p)],
+                Grid::Threads {
+                    grid: (cfg.head_dim, m, 1),
+                    tg: (256.min(cfg.head_dim), 1, 1),
+                },
+            )?;
+            return Ok(());
+        }
+
         // Both norms read mtp_x and write disjoint shortcut/cur -> run concurrently!
         pass.dispatch(
             &self.kernels.rmsnorm_bf16,
@@ -3145,41 +3332,82 @@ impl ChonkEngine {
         match logits_mode {
             MtpLogitsMode::None => {}
             MtpLogitsMode::Top2 => {
-                self.dispatch_linear(pass, &self.weights.lm_head, &self.ws.mtp_h_out, &self.ws.logits_f32, m, true)?;
-                pass.barrier();
-                let am_p = ArgmaxParams {
-                    m: m as u32,
-                    vocab_size: cfg.vocab_size as u32,
-                };
-                pass.dispatch(
-                    &self.kernels.top2_logits_f32,
-                    &[
-                        (self.ws.logits_f32.as_ref(), 0),
-                        (self.ws.top2_ids.as_ref(), 0),
-                        (self.ws.top2_vals.as_ref(), 0),
-                        (self.ws.top2_probs.as_ref(), 0),
-                    ],
-                    &[bytemuck::bytes_of(&am_p)],
-                    Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
-                )?;
+                if let Some(short) = &self.mtp_lm_head_short {
+                    self.dispatch_linear(pass, &short.linear, &self.ws.mtp_h_out, &self.ws.logits_f32, m, true)?;
+                    pass.barrier();
+                    let am_p = ArgmaxParams {
+                        m: m as u32,
+                        vocab_size: short.short_size as u32,
+                    };
+                    pass.dispatch(
+                        &self.kernels.top2_logits_f32_remap,
+                        &[
+                            (self.ws.logits_f32.as_ref(), 0),
+                            (self.ws.top2_ids.as_ref(), 0),
+                            (self.ws.top2_vals.as_ref(), 0),
+                            (self.ws.top2_probs.as_ref(), 0),
+                            (short.id_map.as_ref(), 0),
+                        ],
+                        &[bytemuck::bytes_of(&am_p)],
+                        Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
+                    )?;
+                } else {
+                    self.dispatch_linear(pass, &self.weights.lm_head, &self.ws.mtp_h_out, &self.ws.logits_f32, m, true)?;
+                    pass.barrier();
+                    let am_p = ArgmaxParams {
+                        m: m as u32,
+                        vocab_size: cfg.vocab_size as u32,
+                    };
+                    pass.dispatch(
+                        &self.kernels.top2_logits_f32,
+                        &[
+                            (self.ws.logits_f32.as_ref(), 0),
+                            (self.ws.top2_ids.as_ref(), 0),
+                            (self.ws.top2_vals.as_ref(), 0),
+                            (self.ws.top2_probs.as_ref(), 0),
+                        ],
+                        &[bytemuck::bytes_of(&am_p)],
+                        Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
+                    )?;
+                }
             }
             MtpLogitsMode::ArgmaxTo { out_ids, out_ids_off } => {
-                self.dispatch_linear(pass, &self.weights.lm_head, &self.ws.mtp_h_out, &self.ws.logits_f32, m, true)?;
-                pass.barrier();
-                let am_p = ArgmaxParams {
-                    m: m as u32,
-                    vocab_size: cfg.vocab_size as u32,
-                };
-                pass.dispatch(
-                    &self.kernels.argmax_logits_f32,
-                    &[
-                        (self.ws.logits_f32.as_ref(), 0),
-                        (out_ids.as_ref(), out_ids_off),
-                        (self.ws.argmax_vals.as_ref(), 0),
-                    ],
-                    &[bytemuck::bytes_of(&am_p)],
-                    Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
-                )?;
+                if let Some(short) = &self.mtp_lm_head_short {
+                    self.dispatch_linear(pass, &short.linear, &self.ws.mtp_h_out, &self.ws.logits_f32, m, true)?;
+                    pass.barrier();
+                    let am_p = ArgmaxParams {
+                        m: m as u32,
+                        vocab_size: short.short_size as u32,
+                    };
+                    pass.dispatch(
+                        &self.kernels.argmax_logits_f32_remap,
+                        &[
+                            (self.ws.logits_f32.as_ref(), 0),
+                            (out_ids.as_ref(), out_ids_off),
+                            (self.ws.argmax_vals.as_ref(), 0),
+                            (short.id_map.as_ref(), 0),
+                        ],
+                        &[bytemuck::bytes_of(&am_p)],
+                        Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
+                    )?;
+                } else {
+                    self.dispatch_linear(pass, &self.weights.lm_head, &self.ws.mtp_h_out, &self.ws.logits_f32, m, true)?;
+                    pass.barrier();
+                    let am_p = ArgmaxParams {
+                        m: m as u32,
+                        vocab_size: cfg.vocab_size as u32,
+                    };
+                    pass.dispatch(
+                        &self.kernels.argmax_logits_f32,
+                        &[
+                            (self.ws.logits_f32.as_ref(), 0),
+                            (out_ids.as_ref(), out_ids_off),
+                            (self.ws.argmax_vals.as_ref(), 0),
+                        ],
+                        &[bytemuck::bytes_of(&am_p)],
+                        Grid::Threadgroups { groups: (m, 1, 1), tg: (256, 1, 1) },
+                    )?;
+                }
             }
         }
         Ok(())
@@ -3206,7 +3434,7 @@ impl ChonkEngine {
         };
         let h_src_off = if use_last_trunk_h { slot * h * 2 } else { 0 };
 
-        let pass = self.ctx.begin_serial()?;
+        let pass = self.begin_pass()?;
         self.dispatch_mtp_body_in_pass(&pass, mtp, h_src_buf, h_src_off, 1, max_seq_len, None, true)?;
         pass.commit_wait();
         self.pending_cmd = None;
@@ -3964,12 +4192,12 @@ impl ChonkEngine {
             scale: 1.0 / (cfg.head_dim as f32).sqrt(),
         };
         let (attn_kern, attn_grid) =
-            if m >= 16 && cfg.head_dim == 256 && cfg.num_attention_heads % 4 == 0 {
+            if m >= 16 && cfg.head_dim == 256 && cfg.num_attention_heads == 16 {
                 (
-                    &self.kernels.dsa_paged_attention_mqa4,
+                    &self.kernels.dsa_paged_attention_mqa16,
                     Grid::Threadgroups {
-                        groups: (cfg.num_attention_heads / 4, m, 1),
-                        tg: (32, 1, 1),
+                        groups: (1, m, 1),
+                        tg: (32, 4, 1),
                     },
                 )
             } else if cfg.head_dim == 256 && cfg.num_attention_heads % 2 == 0 {
@@ -4114,7 +4342,9 @@ impl ChonkEngine {
         };
 
         if m > 1 {
-            // Stage 3a: shared_w2 + single-wave unified coalesced MXFP4 MoE (420 GB/s at M=4!)
+            // Coalesced MXFP4 MoE (`M >= 2`): ONE dispatch per projection with zero split overhead!
+            // `M <= 8` uses `2 KB` decode-specialized `w1_coalesced_decode` + upgraded `uint2` `lut256` `w2_coalesced_decode`!
+            // `M >= 9` uses `moe_mxfp4_w{1,2}_coalesced` (proven faster across M=64..512).
             self.dispatch_linear(pass, &moe.shared_w2, &self.ws.shared_hid, y_out, m, false)?;
             let cp = CoalesceParams {
                 m: m as u32,
@@ -4153,7 +4383,7 @@ impl ChonkEngine {
                 }
             }
 
-            let (w1_coal, w2_coal) = if m <= 8 {
+            let (w1_k, w2_k) = if m <= 8 {
                 (
                     &self.kernels.moe_mxfp4_w1_act_coalesced_decode,
                     &self.kernels.moe_mxfp4_w2_coalesced_decode,
@@ -4166,7 +4396,7 @@ impl ChonkEngine {
             };
 
             pass.dispatch_indirect(
-                w1_coal,
+                w1_k,
                 &[
                     (self.ws.latent_in.as_ref(), 0),
                     (moe.switch_w1.weight.buf.as_ref(), moe.switch_w1.weight.offset),
@@ -4182,7 +4412,7 @@ impl ChonkEngine {
             pass.barrier();
 
             pass.dispatch_indirect(
-                w2_coal,
+                w2_k,
                 &[
                     (self.ws.expert_hid.as_ref(), 0),
                     (moe.switch_w2.weight.buf.as_ref(), moe.switch_w2.weight.offset),
@@ -4209,7 +4439,7 @@ impl ChonkEngine {
             )?;
             pass.barrier();
         } else {
-            // Stage 3: shared_w2 + 100%-SIMD 8-row/TG `moe_mxfp4_w1_act` (`tg=(32, 2, 1)`)!
+            // Stage 3: shared_w2 + 8-row/TG w1 (`457.9 GB/s`) -> paired with RPS=2 LUT w2 (`677.4 GB/s`)!
             self.dispatch_linear(pass, &moe.shared_w2, &self.ws.shared_hid, y_out, m, false)?;
             pass.dispatch(
                 &self.kernels.moe_mxfp4_w1_act,
@@ -4245,9 +4475,9 @@ impl ChonkEngine {
                 }
             }
 
-            // Stage 4: 40-core saturating 8-row/TG parallel w2 (`tg=(32, 2, 1)`) -> FP32 expert_out -> reduce!
+            // Stage 4: low-register RPS=2 uint2 contiguous-32B-stride zero-subnormal LUT w2 (`tg=(32, 2, 1)`)!
             pass.dispatch(
-                &self.kernels.moe_mxfp4_w2_parallel,
+                &self.kernels.moe_mxfp4_w2_rps2_lut,
                 &[
                     (self.ws.expert_hid.as_ref(), 0),
                     (moe.switch_w2.weight.buf.as_ref(), moe.switch_w2.weight.offset),
@@ -4258,7 +4488,7 @@ impl ChonkEngine {
                 ],
                 &[bytemuck::bytes_of(&w2_p)],
                 Grid::Threadgroups {
-                    groups: (mc.expert_latent_dim.div_ceil(8), mc.num_experts_per_tok, m),
+                    groups: (mc.expert_latent_dim.div_ceil(4), mc.num_experts_per_tok, m),
                     tg: (32, 2, 1),
                 },
             )?;
@@ -4435,6 +4665,13 @@ mod tests {
         assert_eq!(mtp_depth_for_concurrency(4, 3), 0);
         assert_eq!(mtp_depth_for_concurrency(8, 3), 0);
         assert_eq!(mtp_depth_for_concurrency(1, 0), 0);
+        assert_eq!(adaptive_solo_mtp_depth(3, 0.9), 3);
+        assert_eq!(adaptive_solo_mtp_depth(3, 0.1), 3);
+        assert_eq!(adaptive_solo_mtp_depth(5, 0.80), 5);
+        assert_eq!(adaptive_solo_mtp_depth(6, 0.72), 6);
+        assert_eq!(adaptive_solo_mtp_depth(6, 0.55), 4);
+        assert_eq!(adaptive_solo_mtp_depth(6, 0.35), 3);
+        assert_eq!(adaptive_solo_mtp_depth(6, 0.15), 2);
     }
 
     #[test]
@@ -5076,6 +5313,177 @@ mod tests {
             }
             eprintln!("M4 Max GPU moe_coalesced_decode (M=8) max row-norm err = {max_d_err:.6}");
             assert!(max_d_err < 1e-2, "moe_coalesced_decode err too high: {max_d_err}");
+
+            // 6b. Magic Pass #5: Verify M=1 `rps2_lut` w1 + `rps2_{fast,lut,shuf}` w2 vs CPU reference!
+            for &(w2_name, w2_mode) in &[("rps2_fast", 0u8), ("rps2_lut", 1u8)] {
+                let w1p1 = MoeMxFp4Params { m: 1, top_k: top_k as u32, in_dim: lat as u32, out_dim: hid as u32, clamp_lim: 16.0 };
+                let w2p1 = MoeMxFp4Params { m: 1, top_k: top_k as u32, in_dim: hid as u32, out_dim: lat as u32, clamp_lim: 16.0 };
+                let rp1 = MoeReduceParams { m: 1, top_k: top_k as u32, latent_dim: lat as u32 };
+                let w2k = match w2_mode {
+                    0 => &kernels.moe_mxfp4_w2_rps2_fast,
+                    1 => &kernels.moe_mxfp4_w2_rps2_lut,
+                    _ => &kernels.moe_mxfp4_w2_rps2_shuf,
+                };
+                let b_o1 = ctx.alloc_shared(lat * 2).unwrap();
+                let pass = ctx.begin_concurrent().unwrap();
+                pass.dispatch(
+                    &kernels.moe_mxfp4_w1_act_rps2_lut,
+                    &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_ids.as_ref(), 0), (b_ehid.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w1p1)],
+                    Grid::Threadgroups { groups: (hid.div_ceil(4), top_k, 1), tg: (32, 2, 1) },
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch(
+                    w2k,
+                    &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_eout.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w2p1)],
+                    Grid::Threadgroups { groups: (lat.div_ceil(4), top_k, 1), tg: (32, 2, 1) },
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch(
+                    &kernels.moe_reduce_topk_sum,
+                    &[(b_eout.as_ref(), 0), (b_o1.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&rp1)],
+                    Grid::Threads { grid: (lat, 1, 1), tg: (lat, 1, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                let g1 = buf_as_slice::<bf16>(&b_o1, lat);
+                let row_scale = cpu_moe[0].iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                let mut e1 = 0.0f32;
+                for c in 0..lat {
+                    e1 = e1.max((g1[c].to_f32() - cpu_moe[0][c]).abs() / row_scale);
+                }
+                eprintln!("M4 Max GPU moe M=1 ({w2_name}) max row-norm err = {e1:.6}");
+                assert!(e1 < 1e-2, "moe M=1 {w2_name} err too high: {e1}");
+            }
+
+            // 6c. Magic Pass #5: Verify 2-way split `moe_coalesce_experts_decode` + concurrent c1/c2p (`M=8`)!
+            let b_bk256 = ctx.alloc_private(256 * EXPERT_BUCKET_BYTES).unwrap();
+            let b_ind4 = ctx.alloc_shared(4 * INDIRECT_ARGS_BYTES).unwrap();
+            for &(label, c1_mode) in &[("c1_lut", 0u8), ("c1_fast", 1u8)] {
+                let cdp = CoalesceDecodeParams {
+                    m: dm as u32,
+                    top_k: top_k as u32,
+                    c2p_offset: DECODE_C2P_OFFSET as u32,
+                    max_buckets: 256,
+                    w1_c1_groups: hid.div_ceil(4) as u32,
+                    w2_c1_groups: lat.div_ceil(4) as u32,
+                    w1_c2p_groups: hid.div_ceil(16) as u32,
+                    w2_c2p_groups: lat.div_ceil(16) as u32,
+                };
+                let (w1_c1, w2_c1) = match c1_mode {
+                    0 => (&kernels.moe_mxfp4_w1_c1_lut, &kernels.moe_mxfp4_w2_c1_lut),
+                    1 => (&kernels.moe_mxfp4_w1_c1_fast, &kernels.moe_mxfp4_w2_c1_fast),
+                    _ => (&kernels.moe_mxfp4_w1_c1_lut, &kernels.moe_mxfp4_w2_c1_shuf),
+                };
+                let c2p_off = DECODE_C2P_OFFSET * EXPERT_BUCKET_BYTES;
+                let b_out_s = ctx.alloc_shared(dm * lat * 2).unwrap();
+                let pass = ctx.begin_concurrent().unwrap();
+                pass.dispatch(
+                    &kernels.moe_coalesce_experts_decode,
+                    &[(b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_bk256.as_ref(), 0), (b_ind4.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&cdp)],
+                    Grid::Threadgroups { groups: (1, 1, 1), tg: (256, 1, 1) },
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch_indirect(
+                    w1_c1,
+                    &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_bk256.as_ref(), 0), (b_ehid.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w1p_d)],
+                    b_ind4.as_ref(), 0, (32, 2, 1),
+                ).unwrap();
+                pass.dispatch_indirect(
+                    &kernels.moe_mxfp4_w1_c2p,
+                    &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_bk256.as_ref(), c2p_off), (b_ehid.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w1p_d)],
+                    b_ind4.as_ref(), 2 * INDIRECT_ARGS_BYTES, (32, 4, 1),
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch_indirect(
+                    w2_c1,
+                    &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_bk256.as_ref(), 0), (b_eout.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w2p_d)],
+                    b_ind4.as_ref(), INDIRECT_ARGS_BYTES, (32, 2, 1),
+                ).unwrap();
+                pass.dispatch_indirect(
+                    &kernels.moe_mxfp4_w2_c2p,
+                    &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_bk256.as_ref(), c2p_off), (b_eout.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w2p_d)],
+                    b_ind4.as_ref(), 3 * INDIRECT_ARGS_BYTES, (32, 4, 1),
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch(
+                    &kernels.moe_reduce_topk_sum,
+                    &[(b_eout.as_ref(), 0), (b_out_s.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&rp_d)],
+                    Grid::Threads { grid: (lat, dm, 1), tg: (lat, 1, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                let gpu_s = buf_as_slice::<bf16>(&b_out_s, dm * lat);
+                let mut max_s_err = 0.0f32;
+                for r in 0..dm {
+                    let row_scale = cpu_moe[r].iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                    for c in 0..lat {
+                        max_s_err = max_s_err.max((gpu_s[r * lat + c].to_f32() - cpu_moe[r][c]).abs() / row_scale);
+                    }
+                }
+                eprintln!("M4 Max GPU moe_split_decode ({label}, M=8) max row-norm err = {max_s_err:.6}");
+                assert!(max_s_err < 1e-2, "moe_split_decode {label} err too high: {max_s_err}");
+            }
+
+            // 6d. Magic Pass #5: Verify Cooperative-SRAM 64-row/TG `prefill64` (`M=14`, count<=8 & count>8)!
+            {
+                let cp_p = CoalesceParams {
+                    m: mcnt as u32,
+                    top_k: top_k as u32,
+                    max_buckets: (mcnt * top_k) as u32,
+                    w1_out_groups: hid.div_ceil(64) as u32,
+                    w2_out_groups: lat.div_ceil(64) as u32,
+                };
+                let w1p_p = MoeMxFp4Params { m: mcnt as u32, top_k: top_k as u32, in_dim: lat as u32, out_dim: hid as u32, clamp_lim: 16.0 };
+                let w2p_p = MoeMxFp4Params { m: mcnt as u32, top_k: top_k as u32, in_dim: hid as u32, out_dim: lat as u32, clamp_lim: 16.0 };
+                let rp_p = MoeReduceParams { m: mcnt as u32, top_k: top_k as u32, latent_dim: lat as u32 };
+                let b_out_p = ctx.alloc_shared(mcnt * lat * 2).unwrap();
+                let pass = ctx.begin_concurrent().unwrap();
+                pass.dispatch(
+                    &kernels.moe_coalesce_experts,
+                    &[(b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_buckets.as_ref(), 0), (b_indirect.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&cp_p)],
+                    Grid::Threadgroups { groups: (1, 1, 1), tg: (256, 1, 1) },
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch_indirect(
+                    &kernels.moe_mxfp4_w1_act_prefill64,
+                    &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_buckets.as_ref(), 0), (b_ehid.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w1p_p)],
+                    b_indirect.as_ref(), 0, (32, 4, 1),
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch_indirect(
+                    &kernels.moe_mxfp4_w2_prefill64,
+                    &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_buckets.as_ref(), 0), (b_eout.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&w2p_p)],
+                    b_indirect.as_ref(), INDIRECT_ARGS_BYTES, (32, 4, 1),
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch(
+                    &kernels.moe_reduce_topk_sum,
+                    &[(b_eout.as_ref(), 0), (b_out_p.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&rp_p)],
+                    Grid::Threads { grid: (lat, mcnt, 1), tg: (lat, 1, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                let gpu_p = buf_as_slice::<bf16>(&b_out_p, mcnt * lat);
+                let mut max_p_err = 0.0f32;
+                for r in 0..mcnt {
+                    let row_scale = cpu_moe[r].iter().map(|v| v.abs()).fold(1.0f32, f32::max);
+                    for c in 0..lat {
+                        max_p_err = max_p_err.max((gpu_p[r * lat + c].to_f32() - cpu_moe[r][c]).abs() / row_scale);
+                    }
+                }
+                eprintln!("M4 Max GPU moe_prefill64 (M=14, count<=8 & >8) max row-norm err = {max_p_err:.6}");
+                assert!(max_p_err < 1e-2, "moe_prefill64 err too high: {max_p_err}");
+            }
         }
 
         // 7. Verify 16-position vectorized `dsa_indexer_scores` + `dsa_paged_attention_mqa2` & `mqa16` (dense + sparse)!
@@ -5450,6 +5858,137 @@ mod tests {
                 pass.commit_wait();
                 assert_eq!(buf_as_slice::<u32>(&bi, 2), &[513, 1026]);
                 assert_eq!(buf_as_slice::<f32>(&bv, 2), &[9.25, 12.5]);
+
+                // Shortlist remap argmax & top2 GPU parity check
+                let id_map: Vec<u32> = (0..vlen as u32).map(|i| 100_000 + i * 3).collect();
+                let b_map = ctx.alloc_shared_bytes(bytemuck::cast_slice(&id_map)).unwrap();
+                let bi_r = ctx.alloc_shared(8).unwrap();
+                let bv_r = ctx.alloc_shared(8).unwrap();
+                let bt2_i = ctx.alloc_shared(16).unwrap();
+                let bt2_v = ctx.alloc_shared(16).unwrap();
+                let bt2_p = ctx.alloc_shared(16).unwrap();
+                let pass = ctx.begin_serial().unwrap();
+                pass.dispatch(
+                    &kernels.argmax_logits_f32_remap,
+                    &[(bl.as_ref(), 0), (bi_r.as_ref(), 0), (bv_r.as_ref(), 0), (b_map.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&amp)],
+                    Grid::Threadgroups { groups: (2, 1, 1), tg: (256, 1, 1) },
+                ).unwrap();
+                pass.dispatch(
+                    &kernels.top2_logits_f32_remap,
+                    &[(bl.as_ref(), 0), (bt2_i.as_ref(), 0), (bt2_v.as_ref(), 0), (bt2_p.as_ref(), 0), (b_map.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&amp)],
+                    Grid::Threadgroups { groups: (2, 1, 1), tg: (256, 1, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                assert_eq!(buf_as_slice::<u32>(&bi_r, 2), &[id_map[513], id_map[1026]]);
+                assert_eq!(buf_as_slice::<u32>(&bt2_i, 4)[0], id_map[513]);
+                assert_eq!(buf_as_slice::<u32>(&bt2_i, 4)[2], id_map[1026]);
+
+                // 4-Pass IEEE-754 Radix-256 `dsa_topk_select` exact threshold parity (with negatives, ties, -inf)
+                let (tk_m, tk_len, tk_k) = (2usize, 3602usize, 2048usize);
+                let mut scores = vec![0.0f32; tk_m * tk_len];
+                for r in 0..tk_m {
+                    for i in 0..tk_len {
+                        scores[r * tk_len + i] = if i % 17 == 0 {
+                            f32::NEG_INFINITY
+                        } else if i % 11 == 0 {
+                            -1.25 // tie cluster
+                        } else {
+                            (((i * 37 + r * 19) % 500) as f32 - 200.0) * 0.03
+                        };
+                    }
+                }
+                let qpos = [tk_len as u32 - 1, tk_len as u32 - 1];
+                let b_sc = ctx.alloc_shared_bytes(bytemuck::cast_slice(&scores)).unwrap();
+                let b_qp = ctx.alloc_shared_bytes(bytemuck::cast_slice(&qpos)).unwrap();
+                let b_tk = ctx.alloc_shared(tk_m * tk_k * 4).unwrap();
+                let tkp = TopKParams { m: tk_m as u32, max_seq_len: tk_len as u32, topk: tk_k as u32 };
+                let pass = ctx.begin_serial().unwrap();
+                pass.dispatch(
+                    &kernels.dsa_topk_select,
+                    &[(b_sc.as_ref(), 0), (b_qp.as_ref(), 0), (b_tk.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&tkp)],
+                    Grid::Threadgroups { groups: (tk_m, 1, 1), tg: (256, 1, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                let tk_out = buf_as_slice::<u32>(&b_tk, tk_m * tk_k);
+                for r in 0..tk_m {
+                    let row_scores = &scores[r * tk_len..(r + 1) * tk_len];
+                    let mut sorted = row_scores.to_vec();
+                    sorted.sort_by(|a, b| b.total_cmp(a));
+                    let kth_val = sorted[tk_k - 1];
+                    let mut seen = std::collections::HashSet::new();
+                    let mut min_sel = f32::INFINITY;
+                    for &idx in &tk_out[r * tk_k..(r + 1) * tk_k] {
+                        assert!((idx as usize) < tk_len, "invalid topk idx {idx}");
+                        assert!(seen.insert(idx), "duplicate topk idx {idx}");
+                        min_sel = min_sel.min(row_scores[idx as usize]);
+                    }
+                    assert!(
+                        min_sel >= kth_val,
+                        "radix dsa_topk_select row {r}: min selected {min_sel} < exact kth {kth_val}"
+                    );
+                }
+                eprintln!("M4 Max GPU radix dsa_topk_select (L={tk_len}, K={tk_k}): EXACT PASS!");
+
+                // `dsa_paged_attention_mqa16` vs reference `dsa_paged_attention` parity check!
+                let (am, pages, seq_len) = (16usize, 4usize, 200usize);
+                let q_host: Vec<bf16> = (0..am * 16 * 256)
+                    .map(|i| bf16::from_f32((((i * 11) % 31) as f32 - 15.0) * 0.04))
+                    .collect();
+                let k_host: Vec<half::f16> = (0..pages * 64 * 256)
+                    .map(|i| half::f16::from_f32((((i * 7) % 29) as f32 - 14.0) * 0.04))
+                    .collect();
+                let v_host: Vec<half::f16> = (0..pages * 64 * 256)
+                    .map(|i| half::f16::from_f32((((i * 13) % 23) as f32 - 11.0) * 0.04))
+                    .collect();
+                let sl_h = vec![0u32; am];
+                let qp_h: Vec<u32> = (0..am).map(|i| (seq_len - am + i) as u32).collect();
+                let pt_h: Vec<u32> = (0..pages as u32).collect();
+                let bq = ctx.alloc_shared_bytes(bytemuck::cast_slice(&q_host)).unwrap();
+                let bk = ctx.alloc_shared_bytes(bytemuck::cast_slice(&k_host)).unwrap();
+                let bv_p = ctx.alloc_shared_bytes(bytemuck::cast_slice(&v_host)).unwrap();
+                let bsl = ctx.alloc_shared_bytes(bytemuck::cast_slice(&sl_h)).unwrap();
+                let bqp = ctx.alloc_shared_bytes(bytemuck::cast_slice(&qp_h)).unwrap();
+                let bpt = ctx.alloc_shared_bytes(bytemuck::cast_slice(&pt_h)).unwrap();
+                let btk_dummy = ctx.alloc_shared(am * 4).unwrap();
+                let bo_ref = ctx.alloc_shared(am * 16 * 256 * 2).unwrap();
+                let bo_16 = ctx.alloc_shared(am * 16 * 256 * 2).unwrap();
+                let ap = DsaAttnParams {
+                    m: am as u32,
+                    num_heads: 16,
+                    head_dim: 256,
+                    dsa_layer_idx: 0,
+                    num_dsa_layers: 1,
+                    page_tokens: 64,
+                    max_pages_per_slot: pages as u32,
+                    use_topk: 0,
+                    topk: 2048,
+                    scale: 1.0 / 16.0,
+                };
+                let pass = ctx.begin_serial().unwrap();
+                pass.dispatch(
+                    &kernels.dsa_paged_attention,
+                    &[(bq.as_ref(), 0), (bk.as_ref(), 0), (bv_p.as_ref(), 0), (bsl.as_ref(), 0), (bqp.as_ref(), 0), (bpt.as_ref(), 0), (btk_dummy.as_ref(), 0), (bo_ref.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&ap)],
+                    Grid::Threadgroups { groups: (16, am, 1), tg: (32, 1, 1) },
+                ).unwrap();
+                pass.dispatch(
+                    &kernels.dsa_paged_attention_mqa16,
+                    &[(bq.as_ref(), 0), (bk.as_ref(), 0), (bv_p.as_ref(), 0), (bsl.as_ref(), 0), (bqp.as_ref(), 0), (bpt.as_ref(), 0), (btk_dummy.as_ref(), 0), (bo_16.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&ap)],
+                    Grid::Threadgroups { groups: (1, am, 1), tg: (32, 4, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                let r_ref = buf_as_slice::<bf16>(&bo_ref, am * 16 * 256);
+                let r_16 = buf_as_slice::<bf16>(&bo_16, am * 16 * 256);
+                let mut max_ae = 0.0f32;
+                for i in 0..r_ref.len() {
+                    max_ae = max_ae.max((r_ref[i].to_f32() - r_16[i].to_f32()).abs());
+                }
+                eprintln!("M4 Max GPU dsa_paged_attention_mqa16 vs ref: max_err={max_ae:.6}");
+                assert!(max_ae < 2e-3, "dsa_paged_attention_mqa16 max_err={max_ae}");
             }
         }
     }
@@ -5476,11 +6015,14 @@ mod tests {
             p.commit_wait();
         }
 
-        // 1. Profile gemm_affine_q4_g64_m1 / sg8_ct2 / sg8 / sg32 across N=3072, 12288, and 262k!
+        // 1. Profile gemm_affine_q4_g64_m1 / sg8_ct2 / sg8 / sg32 across N=3072, 12288, shortlist 8k/16k, and 262k!
         for &(label, n, kk, iters) in &[
             ("q4_proj_3072x3072", 3072usize, 3072usize, 40usize),
             ("q4_ffn_12288x3072", 12288usize, 3072usize, 40usize),
-            ("q4_lmhead_262kx3072", 262144usize, 3072usize, 10usize),
+            ("q4_short_8kx4096", 8192usize, 4096usize, 40usize),
+            ("q4_short_16kx4096", 16384usize, 4096usize, 40usize),
+            ("q4_short_32kx4096", 32768usize, 4096usize, 20usize),
+            ("q4_lmhead_262kx4096", 262144usize, 4096usize, 10usize),
         ] {
             let bx = ctx.alloc_private(256 * kk * 2).unwrap();
             let bw = ctx.alloc_private(n * (kk / 8) * 4).unwrap();
@@ -5533,92 +6075,201 @@ mod tests {
             }
         }
 
-        // 2. Profile MXFP4 MoE (E=512, top_k=10, lat=768, hid=4096) naive M=1 vs coalesced M=4, 8, 64, 256
+        // 2. Profile MXFP4 MoE (E=512, top_k=10, lat=768, hid=4096) naive M=1 vs coalesced M=4, 8, 64, 256, 512
         let (num_e, top_k, lat, hid) = (512usize, 10usize, 768usize, 4096usize);
-        let b_lat = ctx.alloc_private(256 * lat * 2).unwrap();
+        let max_pm = 512usize;
+        let b_lat = ctx.alloc_private(max_pm * lat * 2).unwrap();
         let b_w1 = ctx.alloc_private(num_e * hid * (lat / 8) * 4).unwrap();
         let b_s1 = ctx.alloc_private(num_e * hid * (lat / 32)).unwrap();
         let b_w2 = ctx.alloc_private(num_e * lat * (hid / 8) * 4).unwrap();
         let b_s2 = ctx.alloc_private(num_e * lat * (hid / 32)).unwrap();
-        let b_ids = ctx.alloc_shared(256 * top_k * 4).unwrap();
-        let b_tw = ctx.alloc_shared(256 * top_k * 4).unwrap();
-        let b_buckets = ctx.alloc_private(256 * top_k * EXPERT_BUCKET_BYTES).unwrap();
-        let b_indirect = ctx.alloc_shared(2 * INDIRECT_ARGS_BYTES).unwrap();
-        let b_ehid = ctx.alloc_private(256 * top_k * hid * 2).unwrap();
-        let b_eout = ctx.alloc_private(256 * top_k * lat * 4).unwrap();
-        let b_out = ctx.alloc_private(256 * lat * 2).unwrap();
+        let b_ids = ctx.alloc_shared(max_pm * top_k * 4).unwrap();
+        let b_tw = ctx.alloc_shared(max_pm * top_k * 4).unwrap();
+        let b_buckets = ctx.alloc_private((max_pm * top_k).max(256) * EXPERT_BUCKET_BYTES).unwrap();
+        let b_indirect = ctx.alloc_shared(4 * INDIRECT_ARGS_BYTES).unwrap();
+        let b_ehid = ctx.alloc_private(max_pm * top_k * hid * 2).unwrap();
+        let b_eout = ctx.alloc_private(max_pm * top_k * lat * 4).unwrap();
+        let b_out = ctx.alloc_private(max_pm * lat * 2).unwrap();
         {
-            let ids = buf_as_mut_slice::<u32>(&b_ids, 256 * top_k);
-            let ws = buf_as_mut_slice::<f32>(&b_tw, 256 * top_k);
-            for r in 0..256 {
+            let ids = buf_as_mut_slice::<u32>(&b_ids, max_pm * top_k);
+            let ws = buf_as_mut_slice::<f32>(&b_tw, max_pm * top_k);
+            for r in 0..max_pm {
                 for j in 0..top_k {
-                    // Realistic ~40% expert overlap across adjacent tokens
-                    ids[r * top_k + j] = ((r * 3 + j * 17) % 128) as u32;
+                    // Realistic routing spread across 512 experts
+                    ids[r * top_k + j] = ((r * 13 + j * 47) % 512) as u32;
                     ws[r * top_k + j] = 0.316;
                 }
             }
         }
-        // M=1 parallel (4-row/SG w1 + 4-row/SG w2_parallel + reduce)
+        // M=1 shootout: old (RPS=4, uint4) vs RPS=2 fast vs RPS=2 lut256 vs RPS=2 shuf (and w1 vs w2 split!)
         {
             let w1p = MoeMxFp4Params { m: 1, top_k: top_k as u32, in_dim: lat as u32, out_dim: hid as u32, clamp_lim: 16.0 };
             let w2p = MoeMxFp4Params { m: 1, top_k: top_k as u32, in_dim: hid as u32, out_dim: lat as u32, clamp_lim: 16.0 };
             let rp = MoeReduceParams { m: 1, top_k: top_k as u32, latent_dim: lat as u32 };
-            let p = ctx.begin_serial().unwrap();
-            p.dispatch(&k.moe_mxfp4_w1_act, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_ids.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], Grid::Threadgroups { groups: (hid / 8, top_k, 1), tg: (32, 2, 1) }).unwrap();
-            p.dispatch(&k.moe_mxfp4_w2_parallel, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], Grid::Threadgroups { groups: (lat / 8, top_k, 1), tg: (32, 2, 1) }).unwrap();
-            p.dispatch(&k.moe_reduce_topk_sum, &[(b_eout.as_ref(), 0), (b_out.as_ref(), 0)], &[bytemuck::bytes_of(&rp)], Grid::Threads { grid: (lat, 1, 1), tg: (256, 1, 1) }).unwrap();
-            p.commit_wait();
-            let iters = 28usize;
-            let t0 = Instant::now();
-            let p = ctx.begin_serial().unwrap();
-            for _ in 0..iters {
-                p.dispatch(&k.moe_mxfp4_w1_act, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_ids.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], Grid::Threadgroups { groups: (hid / 8, top_k, 1), tg: (32, 2, 1) }).unwrap();
-                p.dispatch(&k.moe_mxfp4_w2_parallel, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], Grid::Threadgroups { groups: (lat / 8, top_k, 1), tg: (32, 2, 1) }).unwrap();
-                p.dispatch(&k.moe_reduce_topk_sum, &[(b_eout.as_ref(), 0), (b_out.as_ref(), 0)], &[bytemuck::bytes_of(&rp)], Grid::Threads { grid: (lat, 1, 1), tg: (256, 1, 1) }).unwrap();
+            let bytes_half = 28.0 * 10.0 * (hid * lat / 2 + hid * lat / 32) as f64;
+            let bytes28 = bytes_half * 2.0;
+
+            for &(label, w1_mode, w2_mode) in &[
+                ("old_rps4_u4", 0u8, 0u8),
+                ("rps2_fast  ", 0u8, 1u8),
+                ("8row+lut256", 0u8, 2u8),
+                ("rps2_lut256", 1u8, 2u8),
+            ] {
+                let (w1k, w1_gx) = if w1_mode == 0 { (&k.moe_mxfp4_w1_act, hid / 8) } else { (&k.moe_mxfp4_w1_act_rps2_lut, hid / 4) };
+                let (w2k, w2_gx) = match w2_mode {
+                    0 => (&k.moe_mxfp4_w2_parallel, lat / 8),
+                    1 => (&k.moe_mxfp4_w2_rps2_fast, lat / 4),
+                    2 => (&k.moe_mxfp4_w2_rps2_lut, lat / 4),
+                    _ => (&k.moe_mxfp4_w2_rps2_shuf, lat / 4),
+                };
+                // Warmup
+                let p = ctx.begin_serial().unwrap();
+                p.dispatch(w1k, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_ids.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], Grid::Threadgroups { groups: (w1_gx, top_k, 1), tg: (32, 2, 1) }).unwrap();
+                p.dispatch(w2k, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], Grid::Threadgroups { groups: (w2_gx, top_k, 1), tg: (32, 2, 1) }).unwrap();
+                p.commit_wait();
+
+                // Time w1 alone (28L)
+                let t0 = Instant::now();
+                let p = ctx.begin_serial().unwrap();
+                for _ in 0..28 {
+                    p.dispatch(w1k, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_ids.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], Grid::Threadgroups { groups: (w1_gx, top_k, 1), tg: (32, 2, 1) }).unwrap();
+                }
+                p.commit_wait();
+                let ms_w1 = t0.elapsed().as_secs_f64() * 1000.0;
+
+                // Time w2 alone (28L)
+                let t0 = Instant::now();
+                let p = ctx.begin_serial().unwrap();
+                for _ in 0..28 {
+                    p.dispatch(w2k, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], Grid::Threadgroups { groups: (w2_gx, top_k, 1), tg: (32, 2, 1) }).unwrap();
+                }
+                p.commit_wait();
+                let ms_w2 = t0.elapsed().as_secs_f64() * 1000.0;
+
+                // Combined 28L
+                let t0 = Instant::now();
+                let p = ctx.begin_serial().unwrap();
+                for _ in 0..28 {
+                    p.dispatch(w1k, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_ids.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], Grid::Threadgroups { groups: (w1_gx, top_k, 1), tg: (32, 2, 1) }).unwrap();
+                    p.dispatch(w2k, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], Grid::Threadgroups { groups: (w2_gx, top_k, 1), tg: (32, 2, 1) }).unwrap();
+                    p.dispatch(&k.moe_reduce_topk_sum, &[(b_eout.as_ref(), 0), (b_out.as_ref(), 0)], &[bytemuck::bytes_of(&rp)], Grid::Threads { grid: (lat, 1, 1), tg: (256, 1, 1) }).unwrap();
+                }
+                p.commit_wait();
+                let ms28 = t0.elapsed().as_secs_f64() * 1000.0;
+                eprintln!(
+                    "[PROFILE] moe_M1 {label}: total={ms28:6.3} ms ({:5.1} GB/s) | w1={ms_w1:5.3} ms ({:5.1} GB/s) | w2={ms_w2:5.3} ms ({:5.1} GB/s)",
+                    (bytes28 / 1e9) / (ms28 / 1000.0),
+                    (bytes_half / 1e9) / (ms_w1 / 1000.0),
+                    (bytes_half / 1e9) / (ms_w2 / 1000.0),
+                );
             }
-            p.commit_wait();
-            let ms28 = t0.elapsed().as_secs_f64() * 1000.0;
-            let bytes28 = 28.0 * 10.0 * (hid * lat / 2 + hid * lat / 32) as f64 * 2.0;
-            eprintln!("[PROFILE] moe_parallel_28L     M= 1: {ms28:7.3} ms ({:6.1} GB/s)", (bytes28 / 1e9) / (ms28 / 1000.0));
         }
-        // M=4, 8, 64, 256 coalesced
-        for &m in &[4usize, 8, 64, 256] {
-            let cp = CoalesceParams { m: m as u32, top_k: top_k as u32, max_buckets: (256 * top_k) as u32, w1_out_groups: (hid / 16) as u32, w2_out_groups: (lat / 16) as u32 };
+        // M=4, 8 decode shootout: old coalesced_decode vs new split c1/c2p {fast, lut, shuf}
+        for &m in &[4usize, 8] {
+            let cp = CoalesceParams { m: m as u32, top_k: top_k as u32, max_buckets: (max_pm * top_k) as u32, w1_out_groups: (hid / 16) as u32, w2_out_groups: (lat / 16) as u32 };
             let w1p = MoeMxFp4Params { m: m as u32, top_k: top_k as u32, in_dim: lat as u32, out_dim: hid as u32, clamp_lim: 16.0 };
             let w2p = MoeMxFp4Params { m: m as u32, top_k: top_k as u32, in_dim: hid as u32, out_dim: lat as u32, clamp_lim: 16.0 };
             let rp = MoeReduceParams { m: m as u32, top_k: top_k as u32, latent_dim: lat as u32 };
-            let (w1k, w2k) = if m <= 8 {
-                (&k.moe_mxfp4_w1_act_coalesced_decode, &k.moe_mxfp4_w2_coalesced_decode)
-            } else {
-                (&k.moe_mxfp4_w1_act_coalesced, &k.moe_mxfp4_w2_coalesced)
-            };
-            let run_once = |iters: usize| -> f64 {
+            let run_old = |iters: usize| -> f64 {
                 let t0 = Instant::now();
                 let p = ctx.begin_serial().unwrap();
                 for _ in 0..iters {
                     p.dispatch(&k.moe_coalesce_experts, &[(b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_buckets.as_ref(), 0), (b_indirect.as_ref(), 0)], &[bytemuck::bytes_of(&cp)], Grid::Threadgroups { groups: (1, 1, 1), tg: (256, 1, 1) }).unwrap();
-                    p.dispatch_indirect(w1k, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_buckets.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], b_indirect.as_ref(), 0, (32, 4, 1)).unwrap();
-                    p.dispatch_indirect(w2k, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_buckets.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], b_indirect.as_ref(), INDIRECT_ARGS_BYTES, (32, 4, 1)).unwrap();
+                    p.dispatch_indirect(&k.moe_mxfp4_w1_act_coalesced_decode, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_buckets.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], b_indirect.as_ref(), 0, (32, 4, 1)).unwrap();
+                    p.dispatch_indirect(&k.moe_mxfp4_w2_coalesced_decode, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_buckets.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], b_indirect.as_ref(), INDIRECT_ARGS_BYTES, (32, 4, 1)).unwrap();
                     p.dispatch(&k.moe_reduce_topk_sum, &[(b_eout.as_ref(), 0), (b_out.as_ref(), 0)], &[bytemuck::bytes_of(&rp)], Grid::Threads { grid: (lat, m, 1), tg: (256, 1, 1) }).unwrap();
                 }
                 p.commit_wait();
                 t0.elapsed().as_secs_f64() * 1000.0
             };
-            let _ = run_once(1);
-            let ind = buf_as_slice::<u32>(&b_indirect, 6);
-            let ms28 = run_once(28);
-            eprintln!("[PROFILE] moe_coalesced_28L    M={m:3} (buckets={:3}): {ms28:7.3} ms", ind[1]);
+            let _ = run_old(1);
+            let nb = buf_as_slice::<u32>(&b_indirect, 6)[1];
+            let ms_old = run_old(28);
+            let bytes_m = 28.0 * nb as f64 * (hid * lat / 2 + hid * lat / 32) as f64 * 2.0;
+            eprintln!("[PROFILE] moe_old_dec_28L  M={m:3} (bk={nb:3}): {ms_old:7.3} ms ({:5.1} GB/s)", (bytes_m / 1e9) / (ms_old / 1000.0));
+
+            let cdp = CoalesceDecodeParams {
+                m: m as u32, top_k: top_k as u32, c2p_offset: DECODE_C2P_OFFSET as u32,
+                max_buckets: (max_pm * top_k) as u32,
+                w1_c1_groups: (hid / 4) as u32, w2_c1_groups: (lat / 4) as u32,
+                w1_c2p_groups: (hid / 16) as u32, w2_c2p_groups: (lat / 16) as u32,
+            };
+            let c2p_off = DECODE_C2P_OFFSET * EXPERT_BUCKET_BYTES;
+            for &(label, c1_mode) in &[("split_fast", 0u8), ("split_lut ", 1u8), ("split_shuf", 2u8)] {
+                let (w1c1, w2c1) = match c1_mode {
+                    0 => (&k.moe_mxfp4_w1_c1_fast, &k.moe_mxfp4_w2_c1_fast),
+                    1 => (&k.moe_mxfp4_w1_c1_lut, &k.moe_mxfp4_w2_c1_lut),
+                    _ => (&k.moe_mxfp4_w1_c1_lut, &k.moe_mxfp4_w2_c1_shuf),
+                };
+                let run_split = |iters: usize| -> f64 {
+                    let t0 = Instant::now();
+                    let p = ctx.begin_concurrent().unwrap();
+                    for _ in 0..iters {
+                        p.dispatch(&k.moe_coalesce_experts_decode, &[(b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_buckets.as_ref(), 0), (b_indirect.as_ref(), 0)], &[bytemuck::bytes_of(&cdp)], Grid::Threadgroups { groups: (1, 1, 1), tg: (256, 1, 1) }).unwrap();
+                        p.barrier();
+                        p.dispatch_indirect(w1c1, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_buckets.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], b_indirect.as_ref(), 0, (32, 2, 1)).unwrap();
+                        p.dispatch_indirect(&k.moe_mxfp4_w1_c2p, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_buckets.as_ref(), c2p_off), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], b_indirect.as_ref(), 2 * INDIRECT_ARGS_BYTES, (32, 4, 1)).unwrap();
+                        p.barrier();
+                        p.dispatch_indirect(w2c1, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_buckets.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], b_indirect.as_ref(), INDIRECT_ARGS_BYTES, (32, 2, 1)).unwrap();
+                        p.dispatch_indirect(&k.moe_mxfp4_w2_c2p, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_buckets.as_ref(), c2p_off), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], b_indirect.as_ref(), 3 * INDIRECT_ARGS_BYTES, (32, 4, 1)).unwrap();
+                        p.barrier();
+                        p.dispatch(&k.moe_reduce_topk_sum, &[(b_eout.as_ref(), 0), (b_out.as_ref(), 0)], &[bytemuck::bytes_of(&rp)], Grid::Threads { grid: (lat, m, 1), tg: (256, 1, 1) }).unwrap();
+                        p.barrier();
+                    }
+                    p.commit_wait();
+                    t0.elapsed().as_secs_f64() * 1000.0
+                };
+                let _ = run_split(1);
+                let ind = buf_as_slice::<u32>(&b_indirect, 12);
+                let ms_s = run_split(28);
+                eprintln!("[PROFILE] moe_{label}_28L M={m:3} (c1={:2},c2p={:2}): {ms_s:7.3} ms ({:5.1} GB/s)", ind[1], ind[7], (bytes_m / 1e9) / (ms_s / 1000.0));
+            }
+        }
+        // M=64, 256, 512 prefill shootout: old coalesced (16 rows/TG) vs new prefill64 (64 rows/TG, cooperative SRAM)!
+        for &m in &[64usize, 256, 512] {
+            let w1p = MoeMxFp4Params { m: m as u32, top_k: top_k as u32, in_dim: lat as u32, out_dim: hid as u32, clamp_lim: 16.0 };
+            let w2p = MoeMxFp4Params { m: m as u32, top_k: top_k as u32, in_dim: hid as u32, out_dim: lat as u32, clamp_lim: 16.0 };
+            let rp = MoeReduceParams { m: m as u32, top_k: top_k as u32, latent_dim: lat as u32 };
+            for &(label, use_p64) in &[("old_coal16", false), ("prefill64 ", true)] {
+                let div = if use_p64 { 64 } else { 16 };
+                let cp = CoalesceParams { m: m as u32, top_k: top_k as u32, max_buckets: (max_pm * top_k) as u32, w1_out_groups: (hid / div) as u32, w2_out_groups: (lat / div) as u32 };
+                let (w1k, w2k) = if use_p64 {
+                    (&k.moe_mxfp4_w1_act_prefill64, &k.moe_mxfp4_w2_prefill64)
+                } else {
+                    (&k.moe_mxfp4_w1_act_coalesced, &k.moe_mxfp4_w2_coalesced)
+                };
+                let run_pf = |iters: usize| -> f64 {
+                    let t0 = Instant::now();
+                    let p = ctx.begin_concurrent().unwrap();
+                    for _ in 0..iters {
+                        p.dispatch(&k.moe_coalesce_experts, &[(b_ids.as_ref(), 0), (b_tw.as_ref(), 0), (b_buckets.as_ref(), 0), (b_indirect.as_ref(), 0)], &[bytemuck::bytes_of(&cp)], Grid::Threadgroups { groups: (1, 1, 1), tg: (256, 1, 1) }).unwrap();
+                        p.barrier();
+                        p.dispatch_indirect(w1k, &[(b_lat.as_ref(), 0), (b_w1.as_ref(), 0), (b_s1.as_ref(), 0), (b_buckets.as_ref(), 0), (b_ehid.as_ref(), 0)], &[bytemuck::bytes_of(&w1p)], b_indirect.as_ref(), 0, (32, 4, 1)).unwrap();
+                        p.barrier();
+                        p.dispatch_indirect(w2k, &[(b_ehid.as_ref(), 0), (b_w2.as_ref(), 0), (b_s2.as_ref(), 0), (b_buckets.as_ref(), 0), (b_eout.as_ref(), 0)], &[bytemuck::bytes_of(&w2p)], b_indirect.as_ref(), INDIRECT_ARGS_BYTES, (32, 4, 1)).unwrap();
+                        p.barrier();
+                        p.dispatch(&k.moe_reduce_topk_sum, &[(b_eout.as_ref(), 0), (b_out.as_ref(), 0)], &[bytemuck::bytes_of(&rp)], Grid::Threads { grid: (lat, m, 1), tg: (256, 1, 1) }).unwrap();
+                        p.barrier();
+                    }
+                    p.commit_wait();
+                    t0.elapsed().as_secs_f64() * 1000.0
+                };
+                let _ = run_pf(1);
+                let ind = buf_as_slice::<u32>(&b_indirect, 6);
+                let ms28 = run_pf(28);
+                eprintln!("[PROFILE] moe_{label}_28L M={m:3} (bk={:3}): {ms28:7.3} ms ({:.3} ms/tok)", ind[1], ms28 / m as f64);
+            }
         }
 
-        // 3. Profile GDP recurrent (32 layers) at M=1, 4, 8, 64
-        let b_mix = ctx.alloc_private(64 * 16896 * 2).unwrap();
-        let b_g = ctx.alloc_private(64 * 24 * 4).unwrap();
-        let b_beta = ctx.alloc_private(64 * 72 * 4).unwrap();
+        // 3. Profile GDP recurrent (32 layers) at M=1, 4, 8, 64, 256, 512
+        let b_mix = ctx.alloc_private(512 * 16896 * 2).unwrap();
+        let b_g = ctx.alloc_private(512 * 24 * 4).unwrap();
+        let b_beta = ctx.alloc_private(512 * 72 * 4).unwrap();
         let b_ssm = ctx.alloc_private(4 * 24 * 64 * 128 * 4).unwrap();
         let b_slots = ctx.alloc_shared(8 * 4).unwrap();
-        let b_gy = ctx.alloc_private(64 * 1536 * 2).unwrap();
+        let b_gy = ctx.alloc_private(512 * 1536 * 2).unwrap();
         let b_snaps = ctx.alloc_private(16 * 24 * 64 * 128 * 4).unwrap();
-        for &(b, t) in &[(1usize, 1usize), (4, 1), (1, 8), (1, 64)] {
+        for &(b, t) in &[(1usize, 1usize), (4, 1), (1, 8), (1, 64), (1, 256), (1, 512)] {
             let rec_p = GdpRecurrentParams { b: b as u32, t: t as u32, num_heads: 24, dk: 128, dv: 64, num_householder: 3, save_snaps: 0 };
             let p = ctx.begin_serial().unwrap();
             p.dispatch(&k.gdp_recurrent_h3_step, &[(b_mix.as_ref(), 0), (b_g.as_ref(), 0), (b_beta.as_ref(), 0), (b_ssm.as_ref(), 0), (b_slots.as_ref(), 0), (b_gy.as_ref(), 0), (b_snaps.as_ref(), 0)], &[bytemuck::bytes_of(&rec_p)], Grid::Threadgroups { groups: (1, 64usize.div_ceil(8), b * 24), tg: (32, 2, 1) }).unwrap();
@@ -5686,11 +6337,12 @@ mod tests {
             p.commit_wait();
             eprintln!("[PROFILE] dsa_topk_9L          M=256, L=3602: {:7.3} ms", t0.elapsed().as_secs_f64() * 1000.0);
 
-            for &(name, mode) in &[("attn_1h", 0u8), ("attn_mqa2", 1u8), ("attn_mqa4", 2u8)] {
+            for &(name, mode) in &[("attn_1h", 0u8), ("attn_mqa2", 1u8), ("attn_mqa4", 2u8), ("attn_mqa16", 3u8)] {
                 let (kern, grid) = match mode {
                     0 => (&k.dsa_paged_attention, Grid::Threadgroups { groups: (16, dm, 1), tg: (32, 1, 1) }),
                     1 => (&k.dsa_paged_attention_mqa2, Grid::Threadgroups { groups: (8, dm, 1), tg: (32, 1, 1) }),
-                    _ => (&k.dsa_paged_attention_mqa4, Grid::Threadgroups { groups: (4, dm, 1), tg: (32, 1, 1) }),
+                    2 => (&k.dsa_paged_attention_mqa4, Grid::Threadgroups { groups: (4, dm, 1), tg: (32, 1, 1) }),
+                    _ => (&k.dsa_paged_attention_mqa16, Grid::Threadgroups { groups: (1, dm, 1), tg: (32, 4, 1) }),
                 };
                 let p = ctx.begin_serial().unwrap();
                 p.dispatch(kern, &[(b_qa.as_ref(), 0), (b_kp.as_ref(), 0), (b_vp.as_ref(), 0), (b_sl.as_ref(), 0), (b_qp.as_ref(), 0), (b_pt.as_ref(), 0), (b_tk.as_ref(), 0), (b_ao.as_ref(), 0)], &[bytemuck::bytes_of(&ap)], grid).unwrap();

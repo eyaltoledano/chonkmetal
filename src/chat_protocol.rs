@@ -36,42 +36,23 @@ pub fn extract_text_content(val: Option<&Value>) -> String {
     }
 }
 
-/// Sanitize OpenAI conversation turns for Mistral v15:
-/// 1. Strip `reasoning_content` / `reasoning` from all prior turns.
-/// 2. Merge consecutive plain-text `user` turns with `"\n\n"` in O(N) amortized time.
-/// 3. Insert a minimal assistant `"\n"` bridge when a `user` turn follows tool results
-///    while the previous user turn was still open.
+/// Match mistral-common's text normalization. IDs order parallel results, but
+/// never appear on the v15 wire. Scope the lookup to the preceding call group.
 pub fn sanitize_mistral_turns(messages: &[RawChatMessage]) -> Vec<SanitizedMessage> {
-    let mut out: Vec<SanitizedMessage> = Vec::with_capacity(messages.len() + 2);
-    let mut open = false;
-
+    let mut out: Vec<SanitizedMessage> = Vec::with_capacity(messages.len());
     for msg in messages {
         let content = extract_text_content(msg.content.as_ref());
-        let tool_calls = msg.tool_calls.clone().unwrap_or_default();
-
-        if open && msg.role == "user" {
-            if let Some(prev) = out.last_mut().filter(|p| p.role == "user") {
+        let mut tool_calls = msg.tool_calls.clone().unwrap_or_default();
+        if let Some(prev) = out.last_mut() {
+            if prev.role == msg.role && matches!(msg.role.as_str(), "user" | "assistant") {
                 if !prev.content.is_empty() && !content.is_empty() {
                     prev.content.push_str("\n\n");
                 }
                 prev.content.push_str(&content);
+                prev.tool_calls.append(&mut tool_calls);
                 continue;
             }
-            out.push(SanitizedMessage {
-                role: "assistant".to_string(),
-                content: "\n".to_string(),
-                tool_calls: Vec::new(),
-                tool_call_id: None,
-                name: None,
-            });
         }
-
-        if msg.role == "user" {
-            open = true;
-        } else if msg.role == "assistant" && tool_calls.is_empty() {
-            open = false;
-        }
-
         out.push(SanitizedMessage {
             role: msg.role.clone(),
             content,
@@ -81,7 +62,69 @@ pub fn sanitize_mistral_turns(messages: &[RawChatMessage]) -> Vec<SanitizedMessa
         });
     }
 
+    let mut i = 0;
+    while i < out.len() {
+        if out[i].role != "tool" {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < out.len() && out[i].role == "tool" {
+            i += 1;
+        }
+        let (before, results) = out[..i].split_at_mut(start);
+        if let Some(turn) = before.last().filter(|m| m.role == "assistant") {
+            let order: std::collections::HashMap<_, _> = turn.tool_calls.iter().enumerate()
+                .filter_map(|(idx, call)| Some((call.get("id")?.as_str()?, idx)))
+                .collect();
+            results.sort_by_key(|m| m.tool_call_id.as_deref()
+                .and_then(|id| order.get(id).copied()).unwrap_or(usize::MAX));
+        }
+    }
     out
+}
+
+// Python json.dumps(ensure_ascii=False) uses one space after each structural
+// comma/colon. Preserve input object order, including nested parameter schemas.
+fn prompt_json(value: &Value) -> String {
+    match value {
+        Value::Array(items) => format!("[{}]", items.iter().map(prompt_json).collect::<Vec<_>>().join(", ")),
+        Value::Object(fields) => {
+            let entries = fields.iter().map(|(key, val)| {
+                format!("{}: {}", serde_json::to_string(key).unwrap(), prompt_json(val))
+            }).collect::<Vec<_>>();
+            format!("{{{}}}", entries.join(", "))
+        }
+        Value::Number(n) if n.is_f64() => {
+            let s = format!("{:?}", n.as_f64().unwrap());
+            if let Some((mantissa, exp)) = s.split_once('e') {
+                format!("{mantissa}e{:+03}", exp.parse::<i32>().unwrap())
+            } else { s }
+        }
+        _ => value.to_string(),
+    }
+}
+
+fn tool_schema(tool: &Value) -> Value {
+    let f = tool.get("function").unwrap_or(tool);
+    // Tool.model_dump excludes function.strict and fills an omitted description.
+    json!({"type":"function", "function":{
+        "name": f["name"],
+        "description": f["description"].as_str().unwrap_or(""),
+        "parameters": f.get("parameters").cloned().unwrap_or_else(|| json!({})),
+    }})
+}
+
+fn tool_arguments(args: &Value) -> String {
+    match args {
+        Value::Null => "{}".into(),
+        Value::String(s) if s.is_empty() => "{}".into(),
+        Value::String(s) => match serde_json::from_str::<Value>(s) {
+            Ok(parsed) => prompt_json(&parsed),
+            Err(_) => prompt_json(args),
+        },
+        _ => prompt_json(args),
+    }
 }
 
 /// Map `para_core::ReasoningEffort` to Mistral v15 native `model_settings.reasoning_effort`.
@@ -106,108 +149,76 @@ pub fn render_mistral_v15_prompt(
     effort: ReasoningEffort,
     add_generation_prompt: bool,
 ) -> Vec<u32> {
+    render_v15_with_format(tok, messages, tools, effort, add_generation_prompt, None)
+}
+
+pub(crate) fn render_v15_with_format(
+    tok: &TekkenTokenizer,
+    messages: &[RawChatMessage],
+    tools: Option<&[Value]>,
+    effort: ReasoningEffort,
+    add_generation_prompt: bool,
+    response_format: Option<&Value>,
+) -> Vec<u32> {
     let clean = sanitize_mistral_turns(messages);
-    let sp = tok.special;
-    let mut ids = Vec::with_capacity(512);
-    ids.push(sp.bos);
-
-    // Collect leading system messages (if any) into one `[SYSTEM_PROMPT]...[/SYSTEM_PROMPT]` block.
-    // Official Mistral v15 (`mistral_common`) places `[SYSTEM_PROMPT]` BEFORE `[MODEL_SETTINGS]`!
-    let mut idx = 0usize;
-    let mut sys_parts: Vec<&str> = Vec::new();
-    while idx < clean.len() && clean[idx].role == "system" {
-        if !clean[idx].content.is_empty() {
-            sys_parts.push(clean[idx].content.as_str());
-        }
-        idx += 1;
-    }
-    if !sys_parts.is_empty() {
-        ids.push(sp.system_prompt);
-        tok.encode_ordinary_into(&sys_parts.join("\n\n"), &mut ids);
-        ids.push(sp.system_prompt_end);
-    }
-
-    if let Some(level) = mistral_v15_effort_str(effort) {
-        ids.push(sp.model_settings);
-        let settings = format!("{{\"reasoning_effort\": \"{level}\"}}");
-        tok.encode_ordinary_into(&settings, &mut ids);
-        ids.push(sp.model_settings_end);
-    }
-
-    // Tools block emitted before the first user turn (matching Mistral v15 template).
-    let mut tools_emitted = false;
-    let active_tools = tools.filter(|t| !t.is_empty());
-
-    for msg in &clean[idx..] {
+    let sp = &tok.special;
+    let mut ids = vec![sp.bos];
+    let mut first_user = true;
+    for msg in &clean {
         match msg.role.as_str() {
             "system" => {
-                if !msg.content.is_empty() {
-                    ids.push(sp.system_prompt);
-                    tok.encode_ordinary_into(&msg.content, &mut ids);
-                    ids.push(sp.system_prompt_end);
-                }
-            }
-            "user" => {
-                if !tools_emitted {
-                    if let Some(t) = active_tools {
-                        ids.push(sp.available_tools);
-                        if let Ok(json_str) = serde_json::to_string(t) {
-                            tok.encode_ordinary_into(&json_str, &mut ids);
-                        }
-                        ids.push(sp.available_tools_end);
-                    }
-                    tools_emitted = true;
-                }
-                ids.push(sp.inst);
+                ids.push(sp.system_prompt);
                 tok.encode_ordinary_into(&msg.content, &mut ids);
-                ids.push(sp.inst_end);
+                ids.push(sp.system_prompt_end);
             }
             "assistant" => {
-                if !msg.content.is_empty() {
-                    tok.encode_ordinary_into(&msg.content, &mut ids);
+                tok.encode_ordinary_into(&msg.content, &mut ids);
+                for call in &msg.tool_calls {
+                    let f = call.get("function").unwrap_or(call);
+                    ids.push(sp.tool_calls);
+                    tok.encode_ordinary_into(f["name"].as_str().unwrap_or("unknown"), &mut ids);
+                    ids.push(sp.args);
+                    tok.encode_ordinary_into(&tool_arguments(&f["arguments"]), &mut ids);
                 }
-                if !msg.tool_calls.is_empty() {
-                    for tc in &msg.tool_calls {
-                        let func = tc.get("function").unwrap_or(tc);
-                        let name = func
-                            .get("name")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or("unknown");
-                        let args_str = match func.get("arguments") {
-                            Some(Value::String(s)) => s.clone(),
-                            Some(other) => other.to_string(),
-                            None => "{}".to_string(),
-                        };
-                        let call_id = tc.get("id").and_then(|v| v.as_str());
-                        ids.push(sp.tool_calls);
-                        tok.encode_ordinary_into(name, &mut ids);
-                        if let Some(cid) = call_id {
-                            if !cid.is_empty() {
-                                ids.push(sp.call_id);
-                                tok.encode_ordinary_into(cid, &mut ids);
-                            }
-                        }
-                        ids.push(sp.args);
-                        tok.encode_ordinary_into(&args_str, &mut ids);
-                    }
-                    ids.push(sp.eos);
-                } else {
-                    ids.push(sp.eos);
-                }
+                ids.push(sp.eos);
             }
             "tool" => {
                 ids.push(sp.tool_results);
-                if let Some(ref cid) = msg.tool_call_id {
-                    if !cid.is_empty() {
-                        ids.push(sp.call_id);
-                        tok.encode_ordinary_into(cid, &mut ids);
-                    }
-                }
-                ids.push(sp.tool_content);
                 tok.encode_ordinary_into(&msg.content, &mut ids);
                 ids.push(sp.tool_results_end);
             }
             _ => {
+                if first_user {
+                    first_user = false;
+                    if let Some(tools) = tools.filter(|t| !t.is_empty()) {
+                        let defs = Value::Array(tools.iter().map(tool_schema).collect());
+                        ids.push(sp.available_tools);
+                        tok.encode_ordinary_into(&prompt_json(&defs), &mut ids);
+                        ids.push(sp.available_tools_end);
+                    }
+                    // V15 sorts top-level settings only. Tools precede settings.
+                    let mut settings = json!({});
+                    if let Some(fmt) = response_format {
+                        match fmt["type"].as_str() {
+                            Some("json_object") => settings["json_schema"] =
+                                json!({"anyOf":[{"type":"object"},{"type":"array"}]}),
+                            Some("json_schema") => {
+                                if let Some(schema) = fmt.pointer("/json_schema/schema") {
+                                    settings["json_schema"] = schema.clone();
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(level) = mistral_v15_effort_str(effort) {
+                        settings["reasoning_effort"] = json!(level);
+                    }
+                    if settings != json!({}) {
+                        ids.push(sp.model_settings);
+                        tok.encode_ordinary_into(&prompt_json(&settings), &mut ids);
+                        ids.push(sp.model_settings_end);
+                    }
+                }
                 ids.push(sp.inst);
                 tok.encode_ordinary_into(&msg.content, &mut ids);
                 ids.push(sp.inst_end);
@@ -775,7 +786,7 @@ mod tests {
     }
 
     #[test]
-    fn mistral_v15_sanitization_merges_users_and_bridges_tool_results() {
+    fn mistral_v15_sanitization_merges_users_without_bridging_tool_results() {
         let msgs = vec![
             mk_msg("system", Some("sys"), false),
             mk_msg("user", Some("part A"), false),
@@ -785,13 +796,11 @@ mod tests {
             mk_msg("user", Some("now fix it"), false),
         ];
         let clean = sanitize_mistral_turns(&msgs);
-        assert_eq!(clean.len(), 6);
+        assert_eq!(clean.len(), 5);
         assert_eq!(clean[1].role, "user");
         assert_eq!(clean[1].content, "part A\n\npart B");
-        assert_eq!(clean[4].role, "assistant");
-        assert_eq!(clean[4].content, "\n");
-        assert_eq!(clean[5].role, "user");
-        assert_eq!(clean[5].content, "now fix it");
+        assert_eq!(clean[4].role, "user");
+        assert_eq!(clean[4].content, "now fix it");
     }
 
     #[test]
