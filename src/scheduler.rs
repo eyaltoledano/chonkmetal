@@ -394,6 +394,7 @@ struct ActiveLane {
     tree_accepted: usize,
     suffix_rounds: usize,
     suffix_accepted: usize,
+    suffix_burst_cap: usize,
     hybrid_rounds: usize,
     hybrid_accepted: usize,
     force_inject_think_end: bool,
@@ -1038,6 +1039,7 @@ fn run_live_engine_loop(
                         tree_accepted: 0,
                         suffix_rounds: 0,
                         suffix_accepted: 0,
+                        suffix_burst_cap: 16,
                         hybrid_rounds: 0,
                         hybrid_accepted: 0,
                         force_inject_think_end: false,
@@ -1150,8 +1152,8 @@ fn run_live_engine_loop(
             };
             let max_rem_suffix = max_rem.min(suffix_mtp_cap);
 
-            // A1: Unchained SuffixDrafter (up to 15 verbatim tokens inside MAX_VERIFY_T=16!) + Cross-Session Static Trie!
-            let max_live_suffix = MAX_SUFFIX_DRAFT.max(15).min(MAX_VERIFY_T - 1);
+            // A1: Unchained SuffixDrafter (AIMD BurstEdit up to 31 verbatim tokens inside MAX_VERIFY_T=32!) + Cross-Session Static Trie!
+            let max_live_suffix = active[0].suffix_burst_cap.clamp(8, MAX_SUFFIX_DRAFT.min(MAX_VERIFY_T - 1));
             if max_rem_suffix >= 3 {
                 let cap = max_live_suffix.min(max_rem_suffix);
                 let draft_opt = active[0]
@@ -1183,6 +1185,7 @@ fn run_live_engine_loop(
                     let _ = engine.forward_mtp_prime_one_from_last_h(lane.slot, lane.next_tok);
                 }
 
+                let base_pos = engine.state.mgr.trunk_seq[lane.slot].seq_len;
                 match engine.forward_trunk(
                     &verify_toks,
                     &[lane.slot as u32],
@@ -1228,13 +1231,6 @@ fn run_live_engine_loop(
                             }
                         }
                         let prev_next_tok = lane.next_tok;
-                        let _ = engine.rollback_mtp_verify(lane.slot, 0, 1, committed_acc, drafts.len());
-                        append_committed_history(
-                            &mut engine.state.mgr,
-                            lane.slot,
-                            prev_next_tok,
-                            &drafts[..committed_acc],
-                        );
                         let final_bonus = if lane.force_inject_think_end {
                             lane.force_inject_think_end = false;
                             tok.special.think_end
@@ -1245,19 +1241,42 @@ fn run_live_engine_loop(
                             done = lane.emit_token(&tok, final_bonus);
                             lane.next_tok = final_bonus;
                         }
-                        // Keep MTP KV 100% aligned with committed accepted suffix tokens (zero-wait async!)
-                        if !done
+                        // Fused 1-CB ReplaySSM commit + async MTP KV prime!
+                        let can_prime = !done
                             && engine.weights.mtp.is_some()
                             && committed_acc > 0
                             && engine.state.mgr.mtp_seq[lane.slot].seq_len + committed_acc
-                                <= max_context
-                        {
-                            let cur_rows: Vec<u32> = (0..committed_acc as u32).collect();
-                            let _ = engine.forward_mtp_prime_from_cur_async(
-                                lane.slot,
-                                &drafts[..committed_acc],
-                                &cur_rows,
-                            );
+                                <= max_context;
+                        let prime_rows: Vec<u32> = if can_prime {
+                            (0..committed_acc as u32).collect()
+                        } else {
+                            Vec::new()
+                        };
+                        let prime_toks: &[u32] = if can_prime {
+                            &drafts[..committed_acc]
+                        } else {
+                            &[]
+                        };
+                        let _ = engine.commit_and_prime_mtp_async(
+                            lane.slot,
+                            base_pos,
+                            committed_acc,
+                            drafts.len(),
+                            false,
+                            prime_toks,
+                            &prime_rows,
+                        );
+                        append_committed_history(
+                            &mut engine.state.mgr,
+                            lane.slot,
+                            prev_next_tok,
+                            &drafts[..committed_acc],
+                        );
+                        // AIMD BurstEdit window adaptation (8..=31): grow +8 on >=75% accept, halve on <40%!
+                        if committed_acc * 4 >= drafts.len() * 3 {
+                            lane.suffix_burst_cap = (lane.suffix_burst_cap + 8).min(MAX_SUFFIX_DRAFT);
+                        } else if committed_acc * 5 < drafts.len() * 2 {
+                            lane.suffix_burst_cap = (lane.suffix_burst_cap / 2).max(8);
                         }
                         lane.steps += 1;
                         lane.suffix_rounds += 1;
@@ -1430,42 +1449,57 @@ fn run_live_engine_loop(
                 if use_fused_1cb {
                     let eff_adp = lane.effective_adapters();
                     let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; 1 + chain_depth];
-                    match engine.forward_mtp_chain_and_verify(
+                    let base_pos = engine.state.mgr.trunk_seq[lane.slot].seq_len;
+                    let allow_const_b = lane.req.sample.is_greedy() && chain_depth == 3;
+                    match engine.forward_mtp_chain_and_verify_ex(
                         lane.slot,
                         lane.next_tok,
                         chain_depth,
+                        allow_const_b,
                         &row_adps,
                     ) {
-                        Ok((drafts, preds)) => {
-                            let (accepted, bonus) = if lane.req.sample.is_greedy() {
-                                let mut acc = 0usize;
-                                for (di, &dt) in drafts.iter().enumerate() {
-                                    if preds[di] == dt {
-                                        acc += 1;
-                                    } else {
-                                        break;
+                        Ok((drafts, preds, branch_b_active)) => {
+                            let mut branch_b_hit = false;
+                            let mut acc_toks: Vec<u32> = Vec::with_capacity(drafts.len());
+                            let bonus = if lane.req.sample.is_greedy() {
+                                if !drafts.is_empty() && preds[0] == drafts[0] {
+                                    let chain_limit = if branch_b_active { 2.min(drafts.len()) } else { drafts.len() };
+                                    for (di, &dt) in drafts[..chain_limit].iter().enumerate() {
+                                        if preds[di] == dt {
+                                            acc_toks.push(dt);
+                                        } else {
+                                            break;
+                                        }
                                     }
+                                    preds[acc_toks.len()]
+                                } else if branch_b_active && drafts.len() == 3 && preds[0] == drafts[2] {
+                                    branch_b_hit = true;
+                                    acc_toks.push(drafts[2]);
+                                    preds[3]
+                                } else {
+                                    preds[0]
                                 }
-                                (acc, preds[acc])
                             } else {
                                 let rows: Vec<&[f32]> = (0..=drafts.len())
                                     .map(|r| engine.logits_row_f32(r))
                                     .collect();
                                 let dummy_probs = vec![1.0f32; drafts.len()];
-                                verify_chain_stochastic(
+                                let (acc, b_tok) = verify_chain_stochastic(
                                     lane.next_tok,
                                     &drafts,
                                     &dummy_probs,
                                     &rows,
                                     &lane.req.sample,
                                     &mut lane.rng_state,
-                                )
+                                );
+                                acc_toks.extend_from_slice(&drafts[..acc]);
+                                b_tok
                             };
 
                             let prev_next_tok = lane.next_tok;
                             let mut done = false;
                             let mut committed_acc = 0usize;
-                            for &dt in &drafts[..accepted] {
+                            for &dt in &acc_toks {
                                 if lane.force_inject_think_end {
                                     break;
                                 }
@@ -1475,6 +1509,7 @@ fn run_live_engine_loop(
                                     break;
                                 }
                             }
+                            let committed_branch_b = branch_b_hit && committed_acc == 1;
                             let final_bonus = if lane.force_inject_think_end {
                                 lane.force_inject_think_end = false;
                                 tok.special.think_end
@@ -1486,36 +1521,40 @@ fn run_live_engine_loop(
                                 lane.next_tok = final_bonus;
                             }
 
-                            let _ = engine.rollback_mtp_verify(
-                                lane.slot,
-                                0,
-                                1,
-                                committed_acc,
-                                drafts.len(),
-                            );
-                            append_committed_history(
-                                &mut engine.state.mgr,
-                                lane.slot,
-                                prev_next_tok,
-                                &drafts[..committed_acc],
-                            );
                             if chain_depth > 1 {
                                 engine.state.mgr.mtp_seq[lane.slot]
                                     .trim_tail(&mut engine.state.mgr.pool, chain_depth - 1);
                                 engine.state.sync_page_tables(lane.slot);
                             }
-                            if !done
+                            let can_prime = !done
                                 && committed_acc > 0
                                 && engine.state.mgr.mtp_seq[lane.slot].seq_len + committed_acc
-                                    <= max_context
-                            {
-                                let cur_rows: Vec<u32> = (0..committed_acc as u32).collect();
-                                let _ = engine.forward_mtp_prime_from_cur_async(
-                                    lane.slot,
-                                    &drafts[..committed_acc],
-                                    &cur_rows,
-                                );
-                            }
+                                    <= max_context;
+                            let prime_rows: Vec<u32> = if can_prime {
+                                (0..committed_acc as u32).collect()
+                            } else {
+                                Vec::new()
+                            };
+                            let prime_toks: &[u32] = if can_prime {
+                                &acc_toks[..committed_acc]
+                            } else {
+                                &[]
+                            };
+                            let _ = engine.commit_and_prime_mtp_async(
+                                lane.slot,
+                                base_pos,
+                                committed_acc,
+                                drafts.len(),
+                                committed_branch_b,
+                                prime_toks,
+                                &prime_rows,
+                            );
+                            append_committed_history(
+                                &mut engine.state.mgr,
+                                lane.slot,
+                                prev_next_tok,
+                                &acc_toks[..committed_acc],
+                            );
 
                             let accept_rate = committed_acc as f32 / drafts.len().max(1) as f32;
                             lane.mtp_accept_ewma = 0.75 * lane.mtp_accept_ewma + 0.25 * accept_rate;
@@ -1757,7 +1796,7 @@ fn run_live_engine_loop(
         // ====================================================================
         // Path B: Multi-Lane (`B = 2..=4`) Lockstep Speculative Verification
         //   Drafts 1 token/lane (SuffixDrafter or batched depth-1 MTP -> M = 2*B <= 8)
-        //   verified in ONE lockstep trunk pass with per-lane rollback + 1 async batched MTP prime!
+        //   verified in ONE lockstep trunk pass + ONE fused async rollback+prime CB!
         // ====================================================================
         if (2..=4).contains(&cur_b)
             && eff_mtp >= 1
@@ -1832,6 +1871,7 @@ fn run_live_engine_loop(
                 match engine.forward_trunk(&verify_toks, &step_slots, 2, true, &adp_refs) {
                     Ok(preds) => {
                         let mut completed_indices = Vec::new();
+                        let mut commit_lanes: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_b);
                         let mut async_prime_items: Vec<(usize, u32, u32)> = Vec::with_capacity(cur_b);
                         for (bi, lane) in active.iter_mut().enumerate() {
                             let base_row = bi * 2;
@@ -1857,7 +1897,7 @@ fn run_live_engine_loop(
                             };
 
                             let prev_next_tok = lane.next_tok;
-                            let _ = engine.rollback_mtp_verify(lane.slot, bi, cur_b, accepted, 1);
+                            commit_lanes.push((lane.slot, bi, accepted));
                             append_committed_history(
                                 &mut engine.state.mgr,
                                 lane.slot,
@@ -1901,10 +1941,12 @@ fn run_live_engine_loop(
                                 completed_indices.push(bi);
                             }
                         }
-                        if !async_prime_items.is_empty() && completed_indices.is_empty() {
-                            let _ = engine.forward_mtp_prime_multi_from_cur_async(&async_prime_items);
-                        } else if !async_prime_items.is_empty() {
-                            let _ = engine.forward_mtp_prime_multi_from_cur_async(&async_prime_items);
+                        let _ = engine.commit_and_prime_multilane_mtp_async(
+                            &commit_lanes,
+                            cur_b,
+                            &async_prime_items,
+                        );
+                        if !completed_indices.is_empty() {
                             engine.wait_pending_async();
                         }
                         for &idx in completed_indices.iter().rev() {

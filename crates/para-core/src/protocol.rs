@@ -253,6 +253,9 @@ pub struct ChatCompletionRequest {
     pub think_lora_scale: Option<f32>,
     #[serde(default)]
     pub draft_hints: Option<Vec<String>>,
+    /// OpenAI Predicted Outputs (`{"type":"content","content":"..."}`) for BurstEdit suffix seeding.
+    #[serde(default)]
+    pub prediction: Option<Value>,
     #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
 }

@@ -20,7 +20,7 @@ use anyhow::{anyhow, bail, ensure, Result};
 
 use crate::config::NemoChonkConfig;
 use crate::metal::{buf_as_mut_slice, Buffer, MetalContext};
-use crate::speculate::MAX_VERIFY_T;
+use crate::speculate::{MAX_TREE_NODES, MAX_VERIFY_T};
 
 pub const PAGE_TOKENS: usize = 64;
 
@@ -500,6 +500,13 @@ pub struct GpuStatePool {
     /// Per GDP layer (`0..32`): verify/tree ssm snapshots `[snap_cap, H, Dv, Dk]` FP32.
     pub gdp_ssm_snaps: Vec<Buffer>,
     pub snap_cap: usize,
+    /// Per GDP layer (`0..32`): compact ReplaySSM verify buffers (11x less HBM traffic than full snaps!).
+    pub gdp_replay_conv_raw: Vec<Buffer>, // [replay_cap, conv_dim] BF16
+    pub gdp_replay_k: Vec<Buffer>,        // [replay_cap, d_k] FP32 (bit-exact Householder-3 replay!)
+    pub gdp_replay_v: Vec<Buffer>,        // [replay_cap, d_v] BF16
+    pub gdp_replay_g: Vec<Buffer>,        // [replay_cap, H]   FP32
+    pub gdp_replay_beta: Vec<Buffer>,     // [replay_cap, R*H] FP32
+    pub replay_cap: usize,
     /// Shared physical paged KV pool for all 8 trunk DSA + 1 MTP DSA layers (`FP16`).
     pub k_pool: Buffer,
     pub v_pool: Buffer,
@@ -527,23 +534,39 @@ impl GpuStatePool {
         ensure!(max_slots >= 1, "max_slots must be >= 1");
         let num_gdp = config.num_gdp_layers();
         let num_dsa_total = config.total_dsa_layers_with_mtp();
-        // Flat snapshot capacity covering solo 16-token suffix verify, 8-node tree verify,
-        // and B=2..3 depth-1 lockstep verify (<= 6 snapshots), keeping total snap VRAM <= 454 MB!
-        let snap_cap = MAX_VERIFY_T.max(max_slots * 2);
+        // Tree snapshots stay capped at MAX_TREE_NODES.max(max_slots * 2) (<= 454 MB), while compact
+        // ReplaySSM buffers cover wide BurstEdit verify up to MAX_VERIFY_T=32 (~82 MB across 32 layers)!
+        let snap_cap = MAX_TREE_NODES.max(max_slots * 2);
+        let replay_cap = MAX_VERIFY_T.max(max_slots * 2);
 
         let conv_slot_bytes = (config.gdp.conv_kernel_size - 1) * config.gdp.conv_dim() * 2;
         let ssm_slot_bytes =
             config.gdp.n_v_heads * config.gdp.v_head_dim * config.gdp.qk_head_dim * 4;
+        let replay_conv_row_bytes = config.gdp.conv_dim() * 2;
+        let replay_k_row_bytes = config.gdp.d_k() * 4;
+        let replay_v_row_bytes = config.gdp.d_v() * 2;
+        let replay_g_row_bytes = config.gdp.n_v_heads * 4;
+        let replay_beta_row_bytes = config.gdp.num_householder * config.gdp.n_v_heads * 4;
 
         let mut gdp_conv_states = Vec::with_capacity(num_gdp);
         let mut gdp_ssm_states = Vec::with_capacity(num_gdp);
         let mut gdp_conv_snaps = Vec::with_capacity(num_gdp);
         let mut gdp_ssm_snaps = Vec::with_capacity(num_gdp);
+        let mut gdp_replay_conv_raw = Vec::with_capacity(num_gdp);
+        let mut gdp_replay_k = Vec::with_capacity(num_gdp);
+        let mut gdp_replay_v = Vec::with_capacity(num_gdp);
+        let mut gdp_replay_g = Vec::with_capacity(num_gdp);
+        let mut gdp_replay_beta = Vec::with_capacity(num_gdp);
         for _ in 0..num_gdp {
             gdp_conv_states.push(ctx.alloc_private(max_slots * conv_slot_bytes)?);
             gdp_ssm_states.push(ctx.alloc_private(max_slots * ssm_slot_bytes)?);
             gdp_conv_snaps.push(ctx.alloc_private(snap_cap * conv_slot_bytes)?);
             gdp_ssm_snaps.push(ctx.alloc_private(snap_cap * ssm_slot_bytes)?);
+            gdp_replay_conv_raw.push(ctx.alloc_private(replay_cap * replay_conv_row_bytes)?);
+            gdp_replay_k.push(ctx.alloc_private(replay_cap * replay_k_row_bytes)?);
+            gdp_replay_v.push(ctx.alloc_private(replay_cap * replay_v_row_bytes)?);
+            gdp_replay_g.push(ctx.alloc_private(replay_cap * replay_g_row_bytes)?);
+            gdp_replay_beta.push(ctx.alloc_private(replay_cap * replay_beta_row_bytes)?);
         }
 
         let kv_page_bytes = num_dsa_total * PAGE_TOKENS * config.head_dim * 2;
@@ -567,6 +590,12 @@ impl GpuStatePool {
             gdp_conv_snaps,
             gdp_ssm_snaps,
             snap_cap,
+            gdp_replay_conv_raw,
+            gdp_replay_k,
+            gdp_replay_v,
+            gdp_replay_g,
+            gdp_replay_beta,
+            replay_cap,
             k_pool,
             v_pool,
             idx_pool,

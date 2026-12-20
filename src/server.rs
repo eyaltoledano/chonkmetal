@@ -364,7 +364,12 @@ impl ParaBackend for ChonkBackend {
                 .unwrap_or_else(|| self.current_think_lora_scale())
                 .clamp(0.0, 1.0);
 
-            let hints_text = normalize_draft_hints(req.draft_hints.as_deref(), None);
+            let mut hints_text = normalize_draft_hints(req.draft_hints.as_deref(), None);
+            if let Some(pred_text) = req.prediction.as_ref().and_then(extract_prediction_text) {
+                if !pred_text.is_empty() {
+                    hints_text.push(pred_text);
+                }
+            }
             let draft_hints: Vec<Vec<u32>> = hints_text
                 .iter()
                 .map(|h| self.scheduler.tokenizer.encode_ordinary(h))
@@ -696,5 +701,61 @@ pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
     match secret.filter(|s| !s.is_empty()) {
         Some(s) => text.replace(s, "[REDACTED]"),
         None => text.to_string(),
+    }
+}
+
+/// Extract OpenAI Predicted Outputs (`prediction`) text for BurstEdit suffix seeding.
+/// Accepts either a plain string, `{"type":"content","content":"..."}`, or
+/// `{"type":"content","content":[{"type":"text","text":"..."}]}`.
+pub fn extract_prediction_text(val: &Value) -> Option<String> {
+    if let Some(s) = val.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    let content = val.get("content")?;
+    if let Some(s) = content.as_str() {
+        return (!s.is_empty()).then(|| s.to_string());
+    }
+    if let Some(arr) = content.as_array() {
+        let mut out = String::new();
+        for part in arr {
+            if let Some(t) = part.get("text").and_then(|x| x.as_str()) {
+                out.push_str(t);
+            }
+        }
+        return (!out.is_empty()).then_some(out);
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn extract_prediction_text_supports_openai_shapes() {
+        assert_eq!(
+            extract_prediction_text(&json!("fn main() {}")).as_deref(),
+            Some("fn main() {}")
+        );
+        assert_eq!(
+            extract_prediction_text(&json!({
+                "type": "content",
+                "content": "let x = 42;"
+            }))
+            .as_deref(),
+            Some("let x = 42;")
+        );
+        assert_eq!(
+            extract_prediction_text(&json!({
+                "type": "content",
+                "content": [
+                    {"type": "text", "text": "hello "},
+                    {"type": "text", "text": "world"}
+                ]
+            }))
+            .as_deref(),
+            Some("hello world")
+        );
+        assert_eq!(extract_prediction_text(&json!({"type": "content", "content": ""})), None);
     }
 }

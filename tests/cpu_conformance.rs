@@ -655,8 +655,8 @@ async fn bearer_auth_enforcement_health_exemption_and_redaction() {
 #[tokio::test]
 async fn mtp_prompt_priming_12tok_suffix_tree_and_multilane_spec() {
     assert_eq!(PREFILL_CHUNK, 512);
-    assert_eq!(MAX_VERIFY_T, 16);
-    assert_eq!(MAX_SUFFIX_DRAFT, 12);
+    assert_eq!(MAX_VERIFY_T, 32);
+    assert_eq!(MAX_SUFFIX_DRAFT, 31);
     assert_eq!(MAX_TREE_NODES, 8);
 
     // Code block hint > 12 tokens so unchained SuffixDrafter proposes a full 12-token draft!

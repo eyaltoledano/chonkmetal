@@ -87,6 +87,9 @@ enum Commands {
         /// Disable automatic MTP vocabulary shortlist discovery.
         #[arg(long, default_value_t = false)]
         no_mtp_shortlist: bool,
+        /// Opt-in SafeHighK draft routing (`10/4/3/2` on draft rows, exact top-10 on anchor).
+        #[arg(long, default_value_t = false)]
+        turbo: bool,
     },
     /// Pure-CPU checkpoint inspection (config, shards, MXFP4 experts, MTP, Tekken) — ZERO GPU calls!
     Inspect {
@@ -115,6 +118,9 @@ enum Commands {
         /// Disable automatic MTP vocabulary shortlist discovery.
         #[arg(long, default_value_t = false)]
         no_mtp_shortlist: bool,
+        /// Opt-in SafeHighK draft routing (`10/4/3/2` on draft rows, exact top-10 on anchor).
+        #[arg(long, default_value_t = false)]
+        turbo: bool,
     },
     /// Benchmark prefill, single-lane SpecTree/MTP decode, multi-lane batch decode, and <1ms GPU prefix fork.
     Bench {
@@ -143,6 +149,9 @@ enum Commands {
         /// Disable automatic MTP vocabulary shortlist discovery.
         #[arg(long, default_value_t = false)]
         no_mtp_shortlist: bool,
+        /// Opt-in SafeHighK draft routing (`10/4/3/2` on draft rows, exact top-10 on anchor).
+        #[arg(long, default_value_t = false)]
+        turbo: bool,
     },
     /// Build a lossless CMSHORT1 coding-vocabulary shortlist from JSONL traces using native Tekken.
     BuildShortlist {
@@ -197,7 +206,12 @@ async fn main() -> Result<()> {
             suffix_trie,
             mtp_shortlist,
             no_mtp_shortlist,
+            turbo,
         } => {
+            if turbo && std::env::var_os("CHONKMETAL_SAFE_HIGH_K").is_none() {
+                std::env::set_var("CHONKMETAL_SAFE_HIGH_K", "10,4,3,2");
+                eprintln!("[chonkmetal] --turbo enabled: SafeHighK 10/4/3/2 on draft rows (anchor token exact)");
+            }
             cmd_serve(
                 model,
                 model_id,
@@ -229,7 +243,13 @@ async fn main() -> Result<()> {
             reasoning_effort,
             mtp_shortlist,
             no_mtp_shortlist,
-        } => cmd_generate(
+            turbo,
+        } => {
+            if turbo && std::env::var_os("CHONKMETAL_SAFE_HIGH_K").is_none() {
+                std::env::set_var("CHONKMETAL_SAFE_HIGH_K", "10,4,3,2");
+                eprintln!("[chonkmetal] --turbo enabled: SafeHighK 10/4/3/2 on draft rows (anchor token exact)");
+            }
+            cmd_generate(
             model,
             prompt,
             max_tokens,
@@ -238,7 +258,8 @@ async fn main() -> Result<()> {
             reasoning_effort,
             mtp_shortlist,
             no_mtp_shortlist,
-        ),
+        )
+        },
         Commands::Bench {
             model,
             prompt_tokens,
@@ -250,7 +271,13 @@ async fn main() -> Result<()> {
             all,
             mtp_shortlist,
             no_mtp_shortlist,
-        } => cmd_bench(
+            turbo,
+        } => {
+            if turbo && std::env::var_os("CHONKMETAL_SAFE_HIGH_K").is_none() {
+                std::env::set_var("CHONKMETAL_SAFE_HIGH_K", "10,4,3,2");
+                eprintln!("[chonkmetal] --turbo enabled: SafeHighK 10/4/3/2 on draft rows (anchor token exact)");
+            }
+            cmd_bench(
             model,
             prompt_tokens,
             gen_tokens,
@@ -261,7 +288,8 @@ async fn main() -> Result<()> {
             all,
             mtp_shortlist,
             no_mtp_shortlist,
-        ),
+        )
+        },
         Commands::BuildShortlist {
             model,
             corpus,
@@ -738,29 +766,64 @@ fn run_single_bench_case(
     } else if lanes == 1 && has_mtp && eff_mtp >= 1 {
         mode_label = "mtp_chain_fused";
         let mut next_tok = last_tok;
+        let mut cur_depth = 3.min(eff_mtp);
+        let mut miss_streak = 0u8;
         let adp: Vec<&[(usize, f32)]> = vec![&[]; 1 + eff_mtp];
         while total_gen < gen_tokens {
-            let (drafts, preds) = engine.forward_mtp_chain_and_verify(0, next_tok, eff_mtp, &adp)?;
-            let mut acc = 0usize;
-            for (di, &dt) in drafts.iter().enumerate() {
-                if preds[di] == dt {
-                    acc += 1;
-                } else {
-                    break;
+            let base_pos = engine.state.mgr.trunk_seq[0].seq_len;
+            let (drafts, preds, branch_b_active) = engine.forward_mtp_chain_and_verify_ex(
+                0,
+                next_tok,
+                cur_depth,
+                cur_depth == 3,
+                &adp[..1 + cur_depth],
+            )?;
+            let mut acc_toks: Vec<u32> = Vec::with_capacity(drafts.len());
+            let mut branch_b_hit = false;
+            let bonus = if !drafts.is_empty() && preds[0] == drafts[0] {
+                let lim = if branch_b_active { 2.min(drafts.len()) } else { drafts.len() };
+                for (di, &dt) in drafts[..lim].iter().enumerate() {
+                    if preds[di] == dt {
+                        acc_toks.push(dt);
+                    } else {
+                        break;
+                    }
                 }
-            }
-            engine.rollback_mtp_verify(0, 0, 1, acc, drafts.len())?;
+                preds[acc_toks.len()]
+            } else if branch_b_active && drafts.len() == 3 && preds[0] == drafts[2] {
+                branch_b_hit = true;
+                acc_toks.push(drafts[2]);
+                preds[3]
+            } else {
+                preds[0]
+            };
+            let acc = acc_toks.len();
             if drafts.len() > 1 {
                 engine.state.mgr.mtp_seq[0].trim_tail(&mut engine.state.mgr.pool, drafts.len() - 1);
                 engine.state.sync_page_tables(0);
             }
-            next_tok = preds[acc];
+            next_tok = bonus;
             total_gen += 1 + acc;
             rounds += 1;
-            if acc > 0 && total_gen < gen_tokens {
-                let cur_rows: Vec<u32> = (0..acc as u32).collect();
-                engine.forward_mtp_prime_from_cur_async(0, &drafts[..acc], &cur_rows)?;
-            }
+            let do_prime = acc > 0 && total_gen < gen_tokens;
+            let cur_rows: Vec<u32> = if do_prime { (0..acc as u32).collect() } else { Vec::new() };
+            let prime_toks: &[u32] = if do_prime { &acc_toks } else { &[] };
+            engine.commit_and_prime_mtp_async(
+                0,
+                base_pos,
+                acc,
+                drafts.len(),
+                branch_b_hit,
+                prime_toks,
+                &cur_rows,
+            )?;
+            cur_depth = chonkmetal::model::next_solo_mtp_depth(
+                cur_depth,
+                eff_mtp,
+                acc,
+                drafts.len(),
+                &mut miss_streak,
+            );
         }
         engine.wait_pending_async();
     } else {

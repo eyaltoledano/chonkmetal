@@ -12,13 +12,16 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 - **Exact NemoChonk-Nano-95B-A7B Architecture in Metal 3.2 (`MTLLanguageVersion3_2`, runtime-compiled, zero `xcrun` build dependency)**:
   - **40 trunk blocks** parsed from `hybrid_layer_pattern`: **32 GDP** (Gated DeltaNet with 3 Householder updates per token on compact `[24, 64, 128]` FP32 states, 50% smaller than padded square states) + **8 DSA** (NoPE MQA `16Q / 1KV, head_dim=256` with LayerNorm Lightning Indexer top-2048 sparse attention), **4 dense FFN** + **28 LatentMoE** layers (`top_k=10`, `NORMALIZED_SIGMOID` + `router_biases`, `routed_scale=3.16`, `squared_relu_tanh_clamp(16.0)`, latent dim `768`, hidden `4096`)
   - **3-stream Wide Residual hyper-connections** (`read_weight = sigmoid`, `write_weight = 2*sigmoid`, diagonal `retain_weight = 1 - max_forget * sigmoid(-x)`) with fused `wide_res_read_rmsnorm_dual`
-  - **Expert-Coalesced Native MXFP4 `switch_mlp` kernels** with GPU bucketing (`moe_coalesce_experts` + indirect dispatch) loading each unique MXFP4 expert matrix once from HBM across batched rows, register E2M1 LUT + UE8M0 scaling, and deterministic FP32 top-k reduction
-  - **SIMD-Tiled Q4/Q6/Q8 GEMMs**: `simdgroup_matrix` (`steel64x64` / `quad_steel64x64`) prefill kernels and SRAM-tiled `uint2` decode kernels
+  - **Expert-Coalesced Native MXFP4 `switch_mlp` kernels** with GPU bucketing (`moe_coalesce_experts` + indirect dispatch), zero-spill `template<CNT>` coalesced decode tiles (`M <= 12`, 0 B SRAM, 0 barriers, up to `494 GB/s`), register E2M1 LUT + UE8M0 scaling, and deterministic FP32 top-k reduction + RMSNorm
+  - **Fused GDP Megakernel + ReplaySSM + Mixer/MoE Overlap**: single-dispatch `gdp_fused_core_decode` (`17 KB` SMEM, zero intermediate device bounces, bit-exact `0.000000` layer parity), read-only `ReplaySSM` during verify (`-96` barriers and `11x` less snapshot HBM), and Shortcut LatentMoE overlapped directly with GDP and DSA mixers
+  - **SIMD-Tiled Q4/Q6/Q8 GEMMs**: `simdgroup_matrix` (`steel64x64` / `quad_steel64x64`) prefill kernels, `sg8` + `uint2` decode kernels, and `32x32` tiled Lightning Indexer + `mqa16_flash` online-softmax attention
   - **Full Speculative Acceptance Stack**:
-    - Native MTP prompt priming and lossless multi-step verification (greedy and stochastic)
+    - Native MTP prompt priming and lossless multi-step verification (greedy and stochastic) with fused 1-CB async commit + MTP KV prime (`2` Metal CBs/round, `commandBufferWithUnretainedReferences`)
+    - Constant-B adaptive 2-branch speculative tree (`M=4`, 1-pass `top2_margin_argmax` gate) recovering extra acceptance on uncertain step-1 drafts at zero extra verify width
     - Lossless coding-vocabulary shortlist option for SLC-hot MTP drafting while trunk verification runs full 262,144 vocabulary
-    - 8-node branching `SpecTree` + 12-token `SuffixDrafter` hybrid escalation
-    - Multi-lane lockstep speculative verification with per-lane partial rollback
+    - Wide `M=32` `BurstEdit` `SuffixDrafter` (up to `31` verbatim draft tokens, AIMD window adaptation, OpenAI `prediction` buffer support) + 8-node branching `SpecTree`
+    - Multi-lane `B=2..=4` lockstep speculative verification with 1-CB fused multi-lane commit + prime
+    - Optional `--turbo` (`CHONKMETAL_SAFE_HIGH_K=10,4,3,2`) distance-decaying draft MoE routing (exact top-10 on anchor token; clearly opt-in and separate from exact lossless default)
     - Hot-reloadable learned drafter (`--drafter`) and online acceptance trace recording (`--trace-out`)
 - **Instant `<1ms` Zero-Copy GPU Prefix Forking & Multi-Turn Prefix Caching**:
   - Atomic copy-on-write refcounted paged DSA KV + Lightning Indexer cache (`64` tokens/page, `11.25 KB/token` across all 9 attention layers) shares all full prefix pages with O(1) refcount retains (`0` bytes copied) + single COW tail page blit
@@ -35,18 +38,21 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 
 ## Benchmarks (Apple M4 Max, 128 GB, 546 GB/s)
 
-Measured on `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX` (`temperature=0`, `reasoning_effort=low`, native depth-3 MTP + lossless 16K shortlist + coding trie; `4/5` coding canary parity with stock `oMLX`):
+Measured on `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX` (`temperature=0`, `reasoning_effort=low`, native depth-3 MTP + lossless 16K shortlist + coding trie; `4/5` coding canary parity with stock `oMLX`, single authoritative lossless run in `research/live_m4max_mp7_final.json`):
 
-| Metric | `llama.cpp` (Q8_0 GGUF) | `oMLX` (Q4 MLX) | `chonkmetal` (Q4 MLX) |
-| --- | ---: | ---: | ---: |
-| Solo Coding Median (4-probe) | 57.4 tok/s | 81.4 tok/s | **113.2 tok/s** |
-| Solo Coding Peak | ~65 tok/s | 96.2 tok/s | **119.4 tok/s** |
-| Code Edit (`SuffixDrafter` + MTP-3) | n/a | n/a | **171.2 tok/s** (`7.16x` AL) |
-| 3.6K Prompt Prefill | ~310 tok/s | ~490 tok/s | **841 tok/s** (`4.28 s`) |
-| 4-Lane Shared Prefix Decode (`<1ms` GPU fork) | 63.2 tok/s | n/a | **136.0 tok/s** |
-| 4-Lane Steady Parallel | 76.8 tok/s | n/a | **193.0 tok/s** (`48.4/lane`) |
-| 8-Lane Steady Parallel | 100.4 tok/s | n/a | **289.0 tok/s** (`36.2/lane`) |
-| Multi-Turn Prefix Cache Hit (9.2K prompt) | n/a | n/a | **99.4% to 99.7%** (`14x` to `21x` faster TTFT) |
+| Metric | `llama.cpp` (Q8_0 GGUF) | `oMLX` (Q4 MLX) | `chonkmetal` (Exact Lossless) | `chonkmetal --turbo` (Opt-in) |
+| --- | ---: | ---: | ---: | ---: |
+| Solo Coding Median (4-probe) | 57.4 tok/s | 81.4 tok/s | **123.1 tok/s** (`2.47x` AL) | 138.8 tok/s (`2.44x` AL) |
+| Solo Coding Peak | ~65 tok/s | 96.2 tok/s | **139.5 tok/s** (`2.70x` AL) | 153.8 tok/s (`2.70x` AL) |
+| Code Edit (`BurstEdit M=32` + MTP-3) | n/a | n/a | **189.8 tok/s** (`8.77x` AL) | 210.9 tok/s (`8.46x` AL) |
+| 3.6K Prompt Prefill | ~310 tok/s | ~490 tok/s | **821 tok/s** (`4.39 s`) | 912 tok/s (`3.95 s`) |
+| 4-Lane Shared Prefix Decode (`0.38 ms` GPU fork) | 63.2 tok/s | n/a | **199.2 tok/s** | 197.6 tok/s |
+| 4-Lane Steady Parallel | 76.8 tok/s | n/a | **251.4 tok/s** (`63.5/lane`) | 246.7 tok/s (`62.4/lane`) |
+| 8-Lane Steady Parallel | 100.4 tok/s | n/a | **282.7 tok/s** (`35.4/lane`) | 308.4 tok/s (`38.6/lane`) |
+| Long-Context Recall (real code, 64K to 523K) | n/a | n/a | **12/12 exact** (`63.0 GB` RAM at 523K) | n/a |
+| Multi-Turn Prefix Cache Hit (9.2K prompt) | n/a | n/a | **99.4% to 99.7%** (`14x` to `21x` faster TTFT) | n/a |
+
+> **Exact Lossless vs `--turbo`:** Default `chonkmetal` is 100% exact lossless (`4/5` coding canary parity with stock `oMLX`, 32/32 token-identical greedy parity vs unfused serial M=1). Opt-in `--turbo` (`SafeHighK 10/4/3/2` on speculative draft rows while keeping anchor token `m=0` exact top-10) scored `3/5` on the 5-probe coding canary in `research/live_m4max_mp7_turbo.json` and is disabled by default.
 
 ## Source Layout
 

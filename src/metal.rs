@@ -318,7 +318,8 @@ impl MetalContext {
     pub fn begin_concurrent(&self) -> Result<ComputePass<'_>> {
         let cmd = self
             .queue
-            .commandBuffer()
+            .commandBufferWithUnretainedReferences()
+            .or_else(|| self.queue.commandBuffer())
             .ok_or_else(|| anyhow!("failed to create MTLCommandBuffer"))?;
         let desc = MTLComputePassDescriptor::computePassDescriptor();
         desc.setDispatchType(MTLDispatchType::Concurrent);
@@ -463,6 +464,50 @@ impl<'a> ComputePass<'a> {
         Ok(())
     }
 
+    /// Indirect dispatch when the caller ALREADY issued a `pass.barrier()` after writing `indirect_buf`.
+    pub fn dispatch_indirect_no_barrier(
+        &self,
+        kernel: &Kernel,
+        buffers: &[(&ProtocolObject<dyn MTLBuffer>, usize)],
+        params: &[&[u8]],
+        indirect_buf: &ProtocolObject<dyn MTLBuffer>,
+        indirect_offset: usize,
+        tg: (usize, usize, usize),
+    ) -> Result<()> {
+        ensure!(
+            params.len() <= MAX_PARAMS,
+            "too many params ({} > {MAX_PARAMS})",
+            params.len()
+        );
+        let enc = self.encoder.borrow();
+        enc.setComputePipelineState(&kernel.pipeline);
+        for (i, (buf, off)) in buffers.iter().enumerate() {
+            unsafe {
+                enc.setBuffer_offset_atIndex(Some(*buf), *off, i);
+            }
+        }
+        let base_idx = buffers.len();
+        for (i, bytes) in params.iter().enumerate() {
+            let ptr = NonNull::new(bytes.as_ptr() as *mut c_void)
+                .context("empty kernel param slice")?;
+            unsafe {
+                enc.setBytes_length_atIndex(ptr, bytes.len(), base_idx + i);
+            }
+        }
+        unsafe {
+            enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                indirect_buf,
+                indirect_offset,
+                MTLSize {
+                    width: tg.0,
+                    height: tg.1,
+                    depth: tg.2,
+                },
+            );
+        }
+        Ok(())
+    }
+
     pub fn barrier(&self) {
         if self.is_concurrent {
             self.encoder
@@ -546,6 +591,7 @@ pub struct ChonkKernels {
     pub embed_affine_init_3streams: Kernel,
     pub embed_affine_bf16: Kernel,
     pub copy_bf16_rows: Kernel,
+    pub copy_bf16_single_row: Kernel,
     pub wide_res_read_rmsnorm: Kernel,
     pub wide_res_read_rmsnorm_dual: Kernel,
     pub wide_res_write_mix: Kernel,
@@ -587,6 +633,10 @@ pub struct ChonkKernels {
     pub gdp_recurrent_h3_step: Kernel,
     pub gdp_recurrent_h3_tree: Kernel,
     pub gdp_gate_rmsnorm: Kernel,
+    pub gdp_fused_core_decode: Kernel,
+    pub gdp_replay_save_from_mixed: Kernel,
+    pub gdp_replay_commit_conv: Kernel,
+    pub gdp_replay_commit_ssm: Kernel,
     pub dsa_paged_kv_write: Kernel,
     pub dsa_indexer_scores: Kernel,
     pub dsa_indexer_scores_tiled: Kernel,
@@ -629,6 +679,10 @@ pub struct ChonkKernels {
     pub top2_logits_f32: Kernel,
     pub argmax_logits_f32_remap: Kernel,
     pub top2_logits_f32_remap: Kernel,
+    pub top2_margin_argmax_f32: Kernel,
+    pub top2_margin_argmax_f32_remap: Kernel,
+    pub argmax_logits_f32_branch_b: Kernel,
+    pub argmax_logits_f32_remap_branch_b: Kernel,
 }
 
 impl ChonkKernels {
@@ -638,6 +692,7 @@ impl ChonkKernels {
             embed_affine_init_3streams: k("embed_affine_init_3streams")?,
             embed_affine_bf16: k("embed_affine_bf16")?,
             copy_bf16_rows: k("copy_bf16_rows")?,
+            copy_bf16_single_row: k("copy_bf16_single_row")?,
             wide_res_read_rmsnorm: k("wide_res_read_rmsnorm")?,
             wide_res_read_rmsnorm_dual: k("wide_res_read_rmsnorm_dual")?,
             wide_res_write_mix: k("wide_res_write_mix")?,
@@ -679,6 +734,10 @@ impl ChonkKernels {
             gdp_recurrent_h3_step: k("gdp_recurrent_h3_step")?,
             gdp_recurrent_h3_tree: k("gdp_recurrent_h3_tree")?,
             gdp_gate_rmsnorm: k("gdp_gate_rmsnorm")?,
+            gdp_fused_core_decode: k("gdp_fused_core_decode")?,
+            gdp_replay_save_from_mixed: k("gdp_replay_save_from_mixed")?,
+            gdp_replay_commit_conv: k("gdp_replay_commit_conv")?,
+            gdp_replay_commit_ssm: k("gdp_replay_commit_ssm")?,
             dsa_paged_kv_write: k("dsa_paged_kv_write")?,
             dsa_indexer_scores: k("dsa_indexer_scores")?,
             dsa_indexer_scores_tiled: k("dsa_indexer_scores_tiled")?,
@@ -721,6 +780,10 @@ impl ChonkKernels {
             top2_logits_f32: k("top2_logits_f32")?,
             argmax_logits_f32_remap: k("argmax_logits_f32_remap")?,
             top2_logits_f32_remap: k("top2_logits_f32_remap")?,
+            top2_margin_argmax_f32: k("top2_margin_argmax_f32")?,
+            top2_margin_argmax_f32_remap: k("top2_margin_argmax_f32_remap")?,
+            argmax_logits_f32_branch_b: k("argmax_logits_f32_branch_b")?,
+            argmax_logits_f32_remap_branch_b: k("argmax_logits_f32_remap_branch_b")?,
         })
     }
 }
