@@ -26,8 +26,8 @@ use crate::config::NemoChonkConfig;
 use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
 use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
 use crate::model::{
-    adaptive_solo_mtp_depth, mtp_depth_for_concurrency, sample_from_logits, ChonkEngine,
-    SampleParams,
+    adaptive_solo_mtp_depth, mtp_depth_for_concurrency, next_solo_mtp_depth, prefill_chunk_size,
+    sample_from_logits, ChonkEngine, SampleParams,
 };
 use crate::speculate::{
     verify_chain_stochastic, verify_tree_greedy, verify_tree_stochastic, StaticCodingTrie,
@@ -388,6 +388,8 @@ struct ActiveLane {
     mtp_rounds: usize,
     mtp_accepted: usize,
     mtp_accept_ewma: f32,
+    mtp_cur_depth: usize,
+    mtp_miss_streak: u8,
     tree_rounds: usize,
     tree_accepted: usize,
     suffix_rounds: usize,
@@ -649,20 +651,50 @@ fn append_committed_history(
 
 // Each forward waits for its command buffer. Check before the first dispatch
 // and after every completed chunk, including the last, before publishing KV.
+#[cfg(test)]
 fn prefill_chunks(
+    pos: usize,
+    len: usize,
+    cancelled: impl Fn() -> bool,
+    forward: impl FnMut(usize, usize) -> Result<()>,
+) -> Result<()> {
+    prefill_chunks_with(pos, len, PREFILL_CHUNK, cancelled, forward)
+}
+
+fn prefill_chunks_with(
     mut pos: usize,
     len: usize,
+    chunk: usize,
     cancelled: impl Fn() -> bool,
     mut forward: impl FnMut(usize, usize) -> Result<()>,
 ) -> Result<()> {
+    let step = chunk.max(64);
     loop {
         anyhow::ensure!(!cancelled(), "prefill cancelled");
         if pos >= len {
             return Ok(());
         }
-        let end = (pos + PREFILL_CHUNK).min(len);
+        let end = (pos + step).min(len);
         forward(pos, end)?;
         pos = end;
+    }
+}
+
+fn push_session_suffix_segment(
+    segs: &mut Vec<Vec<u32>>,
+    total_tokens: &mut usize,
+    tokens: &[u32],
+) {
+    if tokens.len() < 16 {
+        return;
+    }
+    let keep = tokens.len().min(4096);
+    let slice = tokens[tokens.len() - keep..].to_vec();
+    *total_tokens += slice.len();
+    segs.push(slice);
+    while *total_tokens > 32_768 && segs.len() > 1 {
+        let removed = segs.remove(0);
+        *total_tokens = total_tokens.saturating_sub(removed.len());
     }
 }
 
@@ -682,7 +714,8 @@ fn prefill_with_mtp_prime(
     let prompt_len = prompt_tokens.len();
     let mut first_tok = 2u32;
 
-    prefill_chunks(start_pos, prompt_len, cancelled, |pos, end| {
+    let chunk = prefill_chunk_size();
+    prefill_chunks_with(start_pos, prompt_len, chunk, cancelled, |pos, end| {
         let chunk = &prompt_tokens[pos..end];
         let is_last = end == prompt_len;
         let row_adps: Vec<&[(usize, f32)]> = vec![adapters; chunk.len()];
@@ -731,6 +764,14 @@ fn run_live_engine_loop(
     let mut active: Vec<ActiveLane> = Vec::new();
     let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
     let mut last_prompt_cache_slot: Option<usize> = None;
+    let mut session_suffix_segs: Vec<Vec<u32>> = Vec::new();
+    let mut session_suffix_total: usize = 0;
+    let use_session_suffix = std::env::var("CHONKMETAL_NO_SESSION_SUFFIX")
+        .ok()
+        .map_or(true, |v| !(v == "1" || v.eq_ignore_ascii_case("true")));
+    let fixed_mtp = std::env::var("CHONKMETAL_FIXED_MTP")
+        .ok()
+        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
 
     loop {
         if active.is_empty() && pending.is_empty() {
@@ -960,6 +1001,11 @@ fn run_live_engine_loop(
                         .cached_tokens
                         .fetch_add(cached as u64, Ordering::Relaxed);
                     let mut suffix = SuffixDrafter::new();
+                    if use_session_suffix {
+                        for seg in &session_suffix_segs {
+                            suffix.push_segment(seg);
+                        }
+                    }
                     for hint in &req.draft_hints {
                         suffix.push_segment(hint);
                     }
@@ -986,6 +1032,8 @@ fn run_live_engine_loop(
                         mtp_rounds: 0,
                         mtp_accepted: 0,
                         mtp_accept_ewma: 0.65,
+                        mtp_cur_depth: 3.min(max_mtp_depth.max(1)),
+                        mtp_miss_streak: 0,
                         tree_rounds: 0,
                         tree_accepted: 0,
                         suffix_rounds: 0,
@@ -1065,7 +1113,7 @@ fn run_live_engine_loop(
 
         let b4_mtp_opt = std::env::var("CHONKMETAL_B4_MTP")
             .ok()
-            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+            .map_or(true, |v| v != "0" && !v.eq_ignore_ascii_case("false"));
         let eff_mtp = if cur_b == 4 && b4_mtp_opt && max_mtp_depth > 0 {
             1
         } else {
@@ -1102,28 +1150,27 @@ fn run_live_engine_loop(
             };
             let max_rem_suffix = max_rem.min(suffix_mtp_cap);
 
-            // A1: Unchained SuffixDrafter (up to 12 verbatim tokens!) + optional Cross-Session Static Trie!
-            // Uses AL-aware gating: only bypass neural SpecTree for long high-confidence matches (>= 4 tokens).
+            // A1: Unchained SuffixDrafter (up to 15 verbatim tokens inside MAX_VERIFY_T=16!) + Cross-Session Static Trie!
+            let max_live_suffix = MAX_SUFFIX_DRAFT.max(15).min(MAX_VERIFY_T - 1);
             if max_rem_suffix >= 3 {
+                let cap = max_live_suffix.min(max_rem_suffix);
                 let draft_opt = active[0]
                     .suffix
-                    .try_draft_gated(MAX_SUFFIX_DRAFT.min(max_rem_suffix), 4, 3)
+                    .try_draft_gated(cap, 4, 3)
+                    .or_else(|| active[0].suffix.try_draft_gated(cap, 3, 6))
                     .or_else(|| {
                         static_trie.as_ref().and_then(|tr| {
                             tr.try_draft(
                                 &active[0].recent_tail,
-                                MAX_SUFFIX_DRAFT.min(max_rem_suffix).min(8),
+                                cap.min(8),
                                 140, // >= 0.55 train confidence
-                                4,   // >= 4 consecutive tokens so short hits stay on 8-node SpecTree
+                                4,   // >= 4 consecutive tokens so short hits stay on MTP
                             )
                         })
                     });
                 if let Some(sd) = draft_opt {
                 let lane = &mut active[0];
-                let drafts: Vec<u32> = sd
-                    .into_iter()
-                    .take(MAX_SUFFIX_DRAFT.min(max_rem_suffix))
-                    .collect();
+                let drafts: Vec<u32> = sd.into_iter().take(cap).collect();
                 let draft_probs = vec![1.0f32; drafts.len()];
                 let mut verify_toks = Vec::with_capacity(1 + drafts.len());
                 verify_toks.push(lane.next_tok);
@@ -1333,6 +1380,16 @@ fn run_live_engine_loop(
                                 engine.wait_pending_async();
                                 let finished = active.remove(0);
                                 engine.state.mgr.active[finished.slot] = false;
+                                if use_session_suffix {
+                                    let hist = &engine.state.mgr.token_history[finished.slot];
+                                    if hist.len() > finished.prompt_tokens {
+                                        push_session_suffix_segment(
+                                            &mut session_suffix_segs,
+                                            &mut session_suffix_total,
+                                            &hist[finished.prompt_tokens..],
+                                        );
+                                    }
+                                }
                                 let reason = if finished.generated >= finished.req.max_tokens {
                                     "length"
                                 } else {
@@ -1353,11 +1410,15 @@ fn run_live_engine_loop(
                 }
             }
 
-            // A3: Chain MTP + Unchained Hybrid Suffix Escalation (up to 12 tokens!)
+            // A3: Chain MTP + Unchained Hybrid Suffix Escalation
             let chain_cap = max_rem.min(mtp_rem);
             if eff_mtp > 0 && engine.weights.mtp.is_some() && chain_cap >= 1 {
                 let lane = &mut active[0];
-                let adaptive_d = adaptive_solo_mtp_depth(eff_mtp, lane.mtp_accept_ewma);
+                let adaptive_d = if fixed_mtp {
+                    adaptive_solo_mtp_depth(eff_mtp, lane.mtp_accept_ewma)
+                } else {
+                    lane.mtp_cur_depth.clamp(1, eff_mtp)
+                };
                 let chain_depth = adaptive_d.min(chain_cap);
 
                 // Fast-path: 1-Command-Buffer Fused MTP Draft + Trunk Verify (lossless for BOTH T=0 & T>0)!
@@ -1458,6 +1519,13 @@ fn run_live_engine_loop(
 
                             let accept_rate = committed_acc as f32 / drafts.len().max(1) as f32;
                             lane.mtp_accept_ewma = 0.75 * lane.mtp_accept_ewma + 0.25 * accept_rate;
+                            lane.mtp_cur_depth = next_solo_mtp_depth(
+                                lane.mtp_cur_depth,
+                                eff_mtp,
+                                committed_acc,
+                                drafts.len(),
+                                &mut lane.mtp_miss_streak,
+                            );
                             lane.steps += 1;
                             lane.mtp_rounds += 1;
                             lane.mtp_accepted += committed_acc;
@@ -1472,6 +1540,16 @@ fn run_live_engine_loop(
                                 engine.wait_pending_async();
                                 let finished = active.remove(0);
                                 engine.state.mgr.active[finished.slot] = false;
+                                if use_session_suffix {
+                                    let hist = &engine.state.mgr.token_history[finished.slot];
+                                    if hist.len() > finished.prompt_tokens {
+                                        push_session_suffix_segment(
+                                            &mut session_suffix_segs,
+                                            &mut session_suffix_total,
+                                            &hist[finished.prompt_tokens..],
+                                        );
+                                    }
+                                }
                                 let reason = if finished.generated >= finished.req.max_tokens {
                                     "length"
                                 } else {
@@ -1595,6 +1673,13 @@ fn run_live_engine_loop(
                             );
                             let accept_rate = accepted as f32 / drafts.len().max(1) as f32;
                             lane.mtp_accept_ewma = 0.75 * lane.mtp_accept_ewma + 0.25 * accept_rate;
+                            lane.mtp_cur_depth = next_solo_mtp_depth(
+                                lane.mtp_cur_depth,
+                                eff_mtp,
+                                accepted,
+                                drafts.len(),
+                                &mut lane.mtp_miss_streak,
+                            );
                             // Keep only d=0 root MTP entry, then prime accepted drafts with exact trunk hiddens!
                             if chain_drafted > 1 {
                                 engine.state.mgr.mtp_seq[lane.slot]
@@ -1639,6 +1724,16 @@ fn run_live_engine_loop(
                                 engine.wait_pending_async();
                                 let finished = active.remove(0);
                                 engine.state.mgr.active[finished.slot] = false;
+                                if use_session_suffix {
+                                    let hist = &engine.state.mgr.token_history[finished.slot];
+                                    if hist.len() > finished.prompt_tokens {
+                                        push_session_suffix_segment(
+                                            &mut session_suffix_segs,
+                                            &mut session_suffix_total,
+                                            &hist[finished.prompt_tokens..],
+                                        );
+                                    }
+                                }
                                 let reason = if finished.generated >= finished.req.max_tokens {
                                     "length"
                                 } else {
@@ -1660,11 +1755,11 @@ fn run_live_engine_loop(
         }
 
         // ====================================================================
-        // Path B: Multi-Lane (`B = 2..=3`) Lockstep Speculative Verification
-        //   Drafts 1 token/lane (SuffixDrafter or batched depth-1 MTP -> M = 2*B <= 6)
-        //   verified in ONE lockstep trunk pass with per-lane rollback!
+        // Path B: Multi-Lane (`B = 2..=4`) Lockstep Speculative Verification
+        //   Drafts 1 token/lane (SuffixDrafter or batched depth-1 MTP -> M = 2*B <= 8)
+        //   verified in ONE lockstep trunk pass with per-lane rollback + 1 async batched MTP prime!
         // ====================================================================
-        if (2..=3).contains(&cur_b)
+        if (2..=4).contains(&cur_b)
             && eff_mtp >= 1
             && engine.weights.mtp.is_some()
             && active.iter().all(|l| {
@@ -1737,6 +1832,7 @@ fn run_live_engine_loop(
                 match engine.forward_trunk(&verify_toks, &step_slots, 2, true, &adp_refs) {
                     Ok(preds) => {
                         let mut completed_indices = Vec::new();
+                        let mut async_prime_items: Vec<(usize, u32, u32)> = Vec::with_capacity(cur_b);
                         for (bi, lane) in active.iter_mut().enumerate() {
                             let base_row = bi * 2;
                             let (accepted, bonus) = if lane.req.sample.is_greedy() {
@@ -1768,15 +1864,6 @@ fn run_live_engine_loop(
                                 prev_next_tok,
                                 &draft_toks[bi..bi + accepted],
                             );
-                            if accepted > 0
-                                && engine.state.mgr.mtp_seq[lane.slot].seq_len + 1 <= max_context
-                            {
-                                let _ = engine.forward_mtp_prime_from_cur(
-                                    lane.slot,
-                                    &[draft_toks[bi]],
-                                    &[base_row as u32],
-                                );
-                            }
 
                             let mut done = false;
                             if accepted == 1 && !lane.force_inject_think_end {
@@ -1791,6 +1878,12 @@ fn run_live_engine_loop(
                                 };
                                 done = lane.emit_token(&tok, fb);
                                 lane.next_tok = fb;
+                            }
+                            if !done
+                                && accepted > 0
+                                && engine.state.mgr.mtp_seq[lane.slot].seq_len + 1 <= max_context
+                            {
+                                async_prime_items.push((lane.slot, draft_toks[bi], base_row as u32));
                             }
                             lane.steps += 1;
                             lane.mtp_rounds += 1;
@@ -1807,6 +1900,12 @@ fn run_live_engine_loop(
                             if done {
                                 completed_indices.push(bi);
                             }
+                        }
+                        if !async_prime_items.is_empty() && completed_indices.is_empty() {
+                            let _ = engine.forward_mtp_prime_multi_from_cur_async(&async_prime_items);
+                        } else if !async_prime_items.is_empty() {
+                            let _ = engine.forward_mtp_prime_multi_from_cur_async(&async_prime_items);
+                            engine.wait_pending_async();
                         }
                         for &idx in completed_indices.iter().rev() {
                             let finished = active.remove(idx);
