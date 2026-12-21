@@ -11,6 +11,7 @@ use para_core::{RawChatMessage, ReasoningEffort};
 use serde_json::Value;
 
 use chonkmetal::chat_protocol::{render_mistral_v15_prompt, ThinkBudgetStream};
+use chonkmetal::dflash2::DFlash2Config;
 use chonkmetal::model::ChonkEngine;
 use chonkmetal::scheduler::{SchedulerHandle, PREFILL_CHUNK};
 use chonkmetal::server::{build_chonk_router, ChonkBackend};
@@ -453,6 +454,11 @@ async fn cmd_serve(
             engine.config().vocab_size
         );
     }
+    if let Some(ref dp) = drafter {
+        if DFlash2Config::is_dflash2_dir(dp) {
+            engine.load_dflash2(dp)?;
+        }
+    }
     let eff_mtp = if engine.weights.mtp.is_some() {
         mtp_depth.min(6)
     } else {
@@ -465,7 +471,7 @@ async fn cmd_serve(
         if engine.weights.mtp.is_some() {
             let _ = engine.forward_mtp_prime_one_from_last_h(0, 1);
         }
-        let _ = engine.state.reset_slot(&engine.ctx, 0);
+        let _ = engine.reset_slot_all(0);
     }
     eprintln!(
         "[chonkmetal] loaded {} in {:.2}s on {} (Apple{}) — {}",

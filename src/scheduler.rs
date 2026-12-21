@@ -23,6 +23,7 @@ use crate::chat_protocol::{
     render_v15_with_format, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
 };
 use crate::config::NemoChonkConfig;
+use crate::dflash2::DFlash2Config;
 use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
 use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
 use crate::model::{
@@ -398,6 +399,7 @@ struct ActiveLane {
     hybrid_rounds: usize,
     hybrid_accepted: usize,
     force_inject_think_end: bool,
+    df2_pending_absorb: Option<(usize, Vec<u32>)>,
 }
 
 impl ActiveLane {
@@ -628,7 +630,7 @@ fn evict_idle_cached_slots_for_pages(
         else {
             break;
         };
-        let _ = engine.state.reset_slot(&engine.ctx, v);
+        let _ = engine.reset_slot_all(v);
         batch_prime_slot.retain(|_, &mut s| s != v);
     }
 }
@@ -728,6 +730,9 @@ fn prefill_with_mtp_prime(
             is_last,
             &row_adps,
         )?;
+        if engine.has_dflash2() {
+            engine.dflash2_absorb_prefill_chunk(slot, pos, chunk.len(), prompt_len)?;
+        }
         if primed > 0 {
             metrics
                 .mtp_prompt_primed_tokens
@@ -812,7 +817,7 @@ fn run_live_engine_loop(
             if active[i].req.tx.is_closed() {
                 engine.wait_pending_async();
                 let lane = active.remove(i);
-                let _ = engine.state.reset_slot(&engine.ctx, lane.slot);
+                let _ = engine.reset_slot_all(lane.slot);
                 engine.state.mgr.active[lane.slot] = false;
                 batch_prime_slot.retain(|_, &mut s| s != lane.slot);
                 metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
@@ -899,7 +904,7 @@ fn run_live_engine_loop(
                             cached = matched;
                         } else {
                             let t_fork = Instant::now();
-                            engine.state.fork_slot(&engine.ctx, src, slot)?;
+                            engine.fork_slot_all(src, slot)?;
                             batch_prime_slot.retain(|_, &mut s| s != slot);
                             let fork_ms = t_fork.elapsed().as_secs_f64() * 1000.0;
                             *metrics.last_fork_ms.lock().unwrap() = fork_ms;
@@ -907,11 +912,11 @@ fn run_live_engine_loop(
                             cached = matched;
                         }
                     } else {
-                        engine.state.reset_slot(&engine.ctx, slot)?;
+                        engine.reset_slot_all(slot)?;
                         batch_prime_slot.retain(|_, &mut s| s != slot);
                     }
                 } else {
-                    engine.state.reset_slot(&engine.ctx, slot)?;
+                    engine.reset_slot_all(slot)?;
                     batch_prime_slot.retain(|_, &mut s| s != slot);
                 }
 
@@ -949,7 +954,7 @@ fn run_live_engine_loop(
                         slot,
                         last_prompt_cache_slot,
                     ) {
-                        if engine.state.fork_slot(&engine.ctx, slot, cache_slot).is_ok() {
+                        if engine.fork_slot_all(slot, cache_slot).is_ok() {
                             last_prompt_cache_slot = Some(cache_slot);
                         }
                     }
@@ -984,7 +989,7 @@ fn run_live_engine_loop(
                             slot,
                             last_prompt_cache_slot,
                         ) {
-                            if engine.state.fork_slot(&engine.ctx, slot, cache_slot).is_ok() {
+                            if engine.fork_slot_all(slot, cache_slot).is_ok() {
                                 last_prompt_cache_slot = Some(cache_slot);
                             }
                         }
@@ -1043,6 +1048,7 @@ fn run_live_engine_loop(
                         hybrid_rounds: 0,
                         hybrid_accepted: 0,
                         force_inject_think_end: false,
+                        df2_pending_absorb: None,
                     };
                     lane.recent_tail
                         .extend_from_slice(&lane.req.prompt_tokens[tail_start..]);
@@ -1059,7 +1065,7 @@ fn run_live_engine_loop(
                     }
                 }
                 Err(e) => {
-                    let _ = engine.state.reset_slot(&engine.ctx, slot);
+                    let _ = engine.reset_slot_all(slot);
                     engine.state.mgr.active[slot] = false;
                     if req.tx.is_closed() {
                         metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
@@ -1180,6 +1186,11 @@ fn run_live_engine_loop(
                 let eff_adp = lane.effective_adapters();
                 let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; verify_toks.len()];
 
+                // Flush any deferred DFlash2 taps before `forward_trunk` overwrites `df2.tap_buf`!
+                if let Some((abs_start, ref abs_rows)) = lane.df2_pending_absorb.take() {
+                    let _ = engine.dflash2_absorb_tree_rows(lane.slot, abs_rows, abs_start);
+                }
+
                 // Prime MTP with committed `(h(x_{N-1}), x_N)` BEFORE `forward_trunk` overwrites `mtp_last_hidden`!
                 if engine.weights.mtp.is_some() {
                     let _ = engine.forward_mtp_prime_one_from_last_h(lane.slot, lane.next_tok);
@@ -1272,6 +1283,12 @@ fn run_live_engine_loop(
                             prev_next_tok,
                             &drafts[..committed_acc],
                         );
+                        if !done && engine.has_dflash2() {
+                            lane.df2_pending_absorb = Some((
+                                base_pos,
+                                (0..=(committed_acc as u32)).collect(),
+                            ));
+                        }
                         // AIMD BurstEdit window adaptation (8..=31): grow +8 on >=75% accept, halve on <40%!
                         if committed_acc * 4 >= drafts.len() * 3 {
                             lane.suffix_burst_cap = (lane.suffix_burst_cap + 8).min(MAX_SUFFIX_DRAFT);
@@ -1310,6 +1327,139 @@ fn run_live_engine_loop(
                 }
                 continue;
             }
+            }
+
+            // A2-DF2: Native 5-layer NemoChonk DFlash2 + Tree-DFlash2 block-diffusion drafter!
+            // 100% lossless via single-pass `forward_trunk_tree` (up to 16 nodes = anchor + 15 tree nodes).
+            if engine.has_dflash2() && max_rem >= 2 && trunk_rem >= MAX_TREE_NODES {
+                let lane = &mut active[0];
+                let anchor_pos = engine.state.mgr.trunk_seq[lane.slot].seq_len;
+                let df2_ready = if let Some((abs_start, ref abs_rows)) = lane.df2_pending_absorb {
+                    abs_start + abs_rows.len() == anchor_pos
+                        && engine
+                            .dflash2
+                            .as_ref()
+                            .is_some_and(|d| d.slot_caches[lane.slot].end == abs_start)
+                } else {
+                    engine.dflash2_slot_aligned(lane.slot)
+                };
+                if df2_ready {
+                    let env_nodes: usize = std::env::var("CHONKMETAL_DF2_MAX_NODES")
+                        .ok()
+                        .and_then(|s| s.parse::<usize>().ok())
+                        .unwrap_or(7)
+                        .clamp(3, MAX_TREE_NODES - 1);
+                    let max_draft = env_nodes.min(max_rem).min(trunk_rem.saturating_sub(1));
+                    let (abs_start, abs_rows) = match lane.df2_pending_absorb.take() {
+                        Some((s, r)) => (s, Some(r)),
+                        None => (anchor_pos, None),
+                    };
+                    if let Ok(tree) = engine.dflash2_absorb_and_draft_tree(
+                        lane.slot,
+                        abs_rows.as_deref(),
+                        abs_start,
+                        lane.next_tok,
+                        anchor_pos,
+                        max_draft,
+                        tree_spec_active,
+                        lane.req.sample.temperature,
+                    ) {
+                        let eff_adp = lane.effective_adapters();
+                        let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; tree.num_nodes()];
+                        match engine.forward_trunk_tree(lane.slot, &tree, &row_adps) {
+                            Ok((base_pos, argmax_ids)) => {
+                                let outcome = if lane.req.sample.is_greedy() {
+                                    verify_tree_greedy(&tree, &argmax_ids)
+                                } else {
+                                    let rows: Vec<&[f32]> = (0..tree.num_nodes())
+                                        .map(|r| engine.logits_row_f32(r))
+                                        .collect();
+                                    verify_tree_stochastic(
+                                        &tree,
+                                        &rows,
+                                        &lane.req.sample,
+                                        &mut lane.rng_state,
+                                    )
+                                };
+                                let prev_next_tok = lane.next_tok;
+                                let _ = engine.commit_tree_verify(lane.slot, base_pos, &outcome);
+                                append_committed_history(
+                                    &mut engine.state.mgr,
+                                    lane.slot,
+                                    prev_next_tok,
+                                    &outcome.accepted_tokens,
+                                );
+
+                                let accepted = outcome.accepted_tokens.len();
+                                let mut done = false;
+                                for &dt in &outcome.accepted_tokens {
+                                    if lane.force_inject_think_end {
+                                        break;
+                                    }
+                                    if lane.emit_token(&tok, dt) {
+                                        done = true;
+                                        break;
+                                    }
+                                }
+                                let final_bonus = if lane.force_inject_think_end {
+                                    lane.force_inject_think_end = false;
+                                    tok.special.think_end
+                                } else {
+                                    outcome.bonus_token
+                                };
+                                if !done {
+                                    done = lane.emit_token(&tok, final_bonus);
+                                    lane.next_tok = final_bonus;
+                                    lane.df2_pending_absorb = Some((
+                                        base_pos,
+                                        outcome.winning_path.iter().map(|&n| n as u32).collect(),
+                                    ));
+                                }
+
+                                lane.steps += 1;
+                                lane.tree_rounds += 1;
+                                lane.tree_accepted += accepted;
+                                metrics.tree_rounds.fetch_add(1, Ordering::Relaxed);
+                                metrics
+                                    .tree_proposed
+                                    .fetch_add((tree.num_nodes() - 1) as u64, Ordering::Relaxed);
+                                metrics
+                                    .tree_accepted
+                                    .fetch_add(accepted as u64, Ordering::Relaxed);
+
+                                if done {
+                                    engine.wait_pending_async();
+                                    let finished = active.remove(0);
+                                    engine.state.mgr.active[finished.slot] = false;
+                                    if use_session_suffix {
+                                        let hist = &engine.state.mgr.token_history[finished.slot];
+                                        if hist.len() > finished.prompt_tokens {
+                                            push_session_suffix_segment(
+                                                &mut session_suffix_segs,
+                                                &mut session_suffix_total,
+                                                &hist[finished.prompt_tokens..],
+                                            );
+                                        }
+                                    }
+                                    let reason = if finished.generated >= finished.req.max_tokens {
+                                        "length"
+                                    } else {
+                                        "stop"
+                                    };
+                                    finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                                }
+                                continue;
+                            }
+                            Err(e) => {
+                                let finished = active.remove(0);
+                                let _ = engine.reset_slot_all(finished.slot);
+                                engine.state.mgr.active[finished.slot] = false;
+                                let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                                continue;
+                            }
+                        }
+                    }
+                }
             }
 
             // A2: 8-Node Branching MTP SpecTree verified in ONE `M=8` trunk pass!
@@ -1806,6 +1956,8 @@ fn run_live_engine_loop(
                     && l.req.max_tokens.saturating_sub(l.generated) >= 2
                     && engine.state.mgr.trunk_seq[l.slot].seq_len + 2 <= max_context
                     && engine.state.mgr.mtp_seq[l.slot].seq_len + 2 <= max_context
+                    && engine.state.mgr.mtp_seq[l.slot].seq_len + 1
+                        == engine.state.mgr.trunk_seq[l.slot].seq_len
                     && (!l.stream.is_in_think()
                         || l.req
                             .reasoning_budget
@@ -2107,16 +2259,16 @@ fn handle_live_cmd(
                         if src == slot {
                             cached = matched;
                         } else {
-                            engine.state.fork_slot(&engine.ctx, src, slot)?;
+                            engine.fork_slot_all(src, slot)?;
                             batch_prime_slot.retain(|_, &mut s| s != slot);
                             cached = matched;
                         }
                     } else {
-                        engine.state.reset_slot(&engine.ctx, slot)?;
+                        engine.reset_slot_all(slot)?;
                         batch_prime_slot.retain(|_, &mut s| s != slot);
                     }
                 } else {
-                    engine.state.reset_slot(&engine.ctx, slot)?;
+                    engine.reset_slot_all(slot)?;
                     batch_prime_slot.retain(|_, &mut s| s != slot);
                 }
                 let _ = prefill_with_mtp_prime(
@@ -2148,7 +2300,22 @@ fn handle_live_cmd(
             let _ = reply.send(res);
         }
         SchedulerCmd::ReloadDrafter { path, reply } => {
-            let res = drafter.lock().unwrap().reload(path.as_deref());
+            let res = (|| -> Result<Value> {
+                match path.as_deref() {
+                    Some(p) if DFlash2Config::is_dflash2_dir(p) => {
+                        engine.load_dflash2(p)?;
+                        drafter.lock().unwrap().reload(Some(p))
+                    }
+                    Some(p) => {
+                        engine.unload_dflash2();
+                        drafter.lock().unwrap().reload(Some(p))
+                    }
+                    None => {
+                        engine.unload_dflash2();
+                        drafter.lock().unwrap().reload(None)
+                    }
+                }
+            })();
             let _ = reply.send(res);
         }
         SchedulerCmd::ListPrefixes { reply } => {
@@ -2177,7 +2344,7 @@ fn handle_live_cmd(
             for s in 0..max_slots {
                 if !active.iter().any(|l| l.slot == s) && engine.state.mgr.trunk_seq[s].seq_len > 0
                 {
-                    let _ = engine.state.reset_slot(&engine.ctx, s);
+                    let _ = engine.reset_slot_all(s);
                     cleared += 1;
                 }
             }

@@ -117,7 +117,10 @@ impl LearnedDrafterState {
             .or_else(|| {
                 cfg_val
                     .as_ref()
-                    .and_then(|v| v.get("block_size"))
+                    .and_then(|v| {
+                        v.get("block_size")
+                            .or_else(|| v.get("dflash_config").and_then(|d| d.get("block_size")))
+                    })
                     .and_then(|x| x.as_u64())
                     .map(|n| n as usize)
             })
@@ -130,7 +133,11 @@ impl LearnedDrafterState {
             .or_else(|| {
                 cfg_val
                     .as_ref()
-                    .and_then(|v| v.get("r").or_else(|| v.get("rank")))
+                    .and_then(|v| {
+                        v.get("r")
+                            .or_else(|| v.get("rank"))
+                            .or_else(|| v.get("dflash_config").and_then(|d| d.get("selector_rank")))
+                    })
                     .and_then(|x| x.as_u64())
                     .map(|n| n as usize)
             })

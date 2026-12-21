@@ -657,7 +657,7 @@ async fn mtp_prompt_priming_12tok_suffix_tree_and_multilane_spec() {
     assert_eq!(PREFILL_CHUNK, 512);
     assert_eq!(MAX_VERIFY_T, 32);
     assert_eq!(MAX_SUFFIX_DRAFT, 31);
-    assert_eq!(MAX_TREE_NODES, 8);
+    assert_eq!(MAX_TREE_NODES, 16);
 
     // Code block hint > 12 tokens so unchained SuffixDrafter proposes a full 12-token draft!
     let code_block = "fn forward_trunk_tree(slot: usize, tree: &SpecTree) -> Result<Vec<u32>> { Ok(vec![0, 1, 2, 3, 4, 5, 6, 7]) }";

@@ -334,6 +334,21 @@ impl MetalContext {
             is_concurrent: true,
         })
     }
+
+    pub fn begin_concurrent_on(&self, cmd: CommandBuf) -> Result<ComputePass<'_>> {
+        let desc = MTLComputePassDescriptor::computePassDescriptor();
+        desc.setDispatchType(MTLDispatchType::Concurrent);
+        let encoder = cmd
+            .computeCommandEncoderWithDescriptor(&desc)
+            .ok_or_else(|| anyhow!("failed to create concurrent compute encoder"))?;
+        Ok(ComputePass {
+            _ctx: std::marker::PhantomData,
+            cmd,
+            encoder: RefCell::new(encoder),
+            ended: Cell::new(false),
+            is_concurrent: true,
+        })
+    }
 }
 
 pub struct ComputePass<'a> {
@@ -545,6 +560,12 @@ impl<'a> ComputePass<'a> {
         self.cmd.clone()
     }
 
+    pub fn end_and_into_cb(self) -> CommandBuf {
+        self.encoder.borrow().endEncoding();
+        self.ended.set(true);
+        self.cmd.clone()
+    }
+
     pub fn commit_wait(self) {
         self.encoder.borrow().endEncoding();
         self.ended.set(true);
@@ -631,6 +652,7 @@ pub struct ChonkKernels {
     pub gdp_conv1d_tree: Kernel,
     pub gdp_l2norm_decay_beta: Kernel,
     pub gdp_recurrent_h3_step: Kernel,
+    pub gdp_wy_prefill_h3: Kernel,
     pub gdp_recurrent_h3_tree: Kernel,
     pub gdp_gate_rmsnorm: Kernel,
     pub gdp_fused_core_decode: Kernel,
@@ -646,6 +668,7 @@ pub struct ChonkKernels {
     pub dsa_paged_attention_mqa4: Kernel,
     pub dsa_paged_attention_mqa16: Kernel,
     pub dsa_paged_attention_mqa16_flash: Kernel,
+    pub dsa_paged_attention_mqa16_bk32: Kernel,
     pub dsa_paged_attention_tree: Kernel,
     pub dsa_compact_tree_kv: Kernel,
     pub moe_router_sigmoid_bias_topk: Kernel,
@@ -657,6 +680,7 @@ pub struct ChonkKernels {
     pub moe_mxfp4_w2_rps2_shuf: Kernel,
     pub moe_mxfp4_w2_weighted_reduce: Kernel,
     pub moe_coalesce_experts: Kernel,
+    pub moe_coalesce_experts_prefill32: Kernel,
     pub moe_coalesce_experts_decode: Kernel,
     pub moe_mxfp4_w1_c1_lut: Kernel,
     pub moe_mxfp4_w1_c1_fast: Kernel,
@@ -667,6 +691,8 @@ pub struct ChonkKernels {
     pub moe_mxfp4_w2_c2p: Kernel,
     pub moe_mxfp4_w1_act_prefill64: Kernel,
     pub moe_mxfp4_w2_prefill64: Kernel,
+    pub moe_mxfp4_w1_act_prefill64_b32: Kernel,
+    pub moe_mxfp4_w2_prefill64_b32: Kernel,
     pub moe_mxfp4_w1_act_coalesced: Kernel,
     pub moe_mxfp4_w2_coalesced: Kernel,
     pub moe_mxfp4_w1_act_coalesced_decode: Kernel,
@@ -732,6 +758,7 @@ impl ChonkKernels {
             gdp_conv1d_tree: k("gdp_conv1d_tree")?,
             gdp_l2norm_decay_beta: k("gdp_l2norm_decay_beta")?,
             gdp_recurrent_h3_step: k("gdp_recurrent_h3_step")?,
+            gdp_wy_prefill_h3: k("gdp_wy_prefill_h3")?,
             gdp_recurrent_h3_tree: k("gdp_recurrent_h3_tree")?,
             gdp_gate_rmsnorm: k("gdp_gate_rmsnorm")?,
             gdp_fused_core_decode: k("gdp_fused_core_decode")?,
@@ -747,6 +774,7 @@ impl ChonkKernels {
             dsa_paged_attention_mqa4: k("dsa_paged_attention_mqa4")?,
             dsa_paged_attention_mqa16: k("dsa_paged_attention_mqa16")?,
             dsa_paged_attention_mqa16_flash: k("dsa_paged_attention_mqa16_flash")?,
+            dsa_paged_attention_mqa16_bk32: k("dsa_paged_attention_mqa16_bk32")?,
             dsa_paged_attention_tree: k("dsa_paged_attention_tree")?,
             dsa_compact_tree_kv: k("dsa_compact_tree_kv")?,
             moe_router_sigmoid_bias_topk: k("moe_router_sigmoid_bias_topk")?,
@@ -758,6 +786,7 @@ impl ChonkKernels {
             moe_mxfp4_w2_rps2_shuf: k("moe_mxfp4_w2_rps2_shuf")?,
             moe_mxfp4_w2_weighted_reduce: k("moe_mxfp4_w2_weighted_reduce")?,
             moe_coalesce_experts: k("moe_coalesce_experts")?,
+            moe_coalesce_experts_prefill32: k("moe_coalesce_experts_prefill32")?,
             moe_coalesce_experts_decode: k("moe_coalesce_experts_decode")?,
             moe_mxfp4_w1_c1_lut: k("moe_mxfp4_w1_c1_lut")?,
             moe_mxfp4_w1_c1_fast: k("moe_mxfp4_w1_c1_fast")?,
@@ -768,6 +797,8 @@ impl ChonkKernels {
             moe_mxfp4_w2_c2p: k("moe_mxfp4_w2_c2p")?,
             moe_mxfp4_w1_act_prefill64: k("moe_mxfp4_w1_act_prefill64")?,
             moe_mxfp4_w2_prefill64: k("moe_mxfp4_w2_prefill64")?,
+            moe_mxfp4_w1_act_prefill64_b32: k("moe_mxfp4_w1_act_prefill64_b32")?,
+            moe_mxfp4_w2_prefill64_b32: k("moe_mxfp4_w2_prefill64_b32")?,
             moe_mxfp4_w1_act_coalesced: k("moe_mxfp4_w1_act_coalesced")?,
             moe_mxfp4_w2_coalesced: k("moe_mxfp4_w2_coalesced")?,
             moe_mxfp4_w1_act_coalesced_decode: k("moe_mxfp4_w1_act_coalesced_decode")?,

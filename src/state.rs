@@ -17,6 +17,7 @@
 //! 3. One batched `MTLBlitCommandEncoder` copying all 32 GDP states (`~0.07 ms` GPU DMA)
 
 use anyhow::{anyhow, bail, ensure, Result};
+use objc2_metal::MTLCommandBuffer;
 
 use crate::config::NemoChonkConfig;
 use crate::metal::{buf_as_mut_slice, Buffer, MetalContext};
@@ -794,7 +795,7 @@ impl GpuStatePool {
         Ok(())
     }
 
-    /// Commit the winning leaf of an 8-node speculative tree verify:
+    /// Commit the winning leaf of a speculative tree verify:
     /// copies ONLY `snap[winning_leaf]` -> `slot` across all 32 GDP layers in ONE blit encoder!
     pub fn commit_tree_leaf_gdp(
         &mut self,
@@ -802,6 +803,20 @@ impl GpuStatePool {
         slot: usize,
         winning_leaf: usize,
     ) -> Result<()> {
+        if let Some(cb) = self.commit_tree_leaf_gdp_async(ctx, slot, winning_leaf)? {
+            cb.waitUntilCompleted();
+        }
+        Ok(())
+    }
+
+    /// Async variant of `commit_tree_leaf_gdp`: submits the 32-layer GDP state blit onto the
+    /// FIFO `MTLCommandQueue` WITHOUT blocking the CPU, eliminating ~0.35ms sync stall per round!
+    pub fn commit_tree_leaf_gdp_async(
+        &mut self,
+        ctx: &MetalContext,
+        slot: usize,
+        winning_leaf: usize,
+    ) -> Result<Option<crate::metal::CommandBuf>> {
         ensure!(
             winning_leaf < self.snap_cap,
             "winning_leaf {winning_leaf} exceeds snap_cap {}",
@@ -825,7 +840,7 @@ impl GpuStatePool {
                 self.ssm_slot_bytes,
             ));
         }
-        ctx.blit_copy_regions(&copies)
+        ctx.blit_copy_regions_async(&copies)
     }
 
     /// Trim unused KV slots after `dsa_compact_tree_kv` packed `path_len` tokens into `base_pos..base_pos+path_len`.

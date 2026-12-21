@@ -12,7 +12,7 @@ use crate::model::{
 };
 use crate::weights::dequant_mxfp4_block;
 
-pub const MAX_TREE_NODES: usize = 8;
+pub const MAX_TREE_NODES: usize = 16;
 pub const MAX_VERIFY_T: usize = 32;
 pub const MAX_SUFFIX_DRAFT: usize = 31;
 
