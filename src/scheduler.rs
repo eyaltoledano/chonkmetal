@@ -578,6 +578,7 @@ fn pick_free_slot(
     pinned_slots: &HashMap<String, usize>,
     mgr: &SlotPageManager,
     preferred_src: Option<usize>,
+    protected_cache_slot: Option<usize>,
 ) -> Option<usize> {
     let is_busy = |s: usize| active.iter().any(|l| l.slot == s);
     let is_pinned = |s: usize| pinned_slots.values().any(|&p| p == s);
@@ -590,10 +591,15 @@ fn pick_free_slot(
     }) {
         return Some(s);
     }
-    // 2. Next prefer the shortest idle non-pinned slot other than `preferred_src`
-    //    so long warm prefix checkpoints stay intact.
+    // 2. Next prefer the shortest idle non-pinned slot other than `preferred_src` and
+    //    `protected_cache_slot` so long multi-turn checkpoints survive parallel review batches.
     if let Some(s) = (0..max_slots)
-        .filter(|&s| !is_busy(s) && !is_pinned(s) && Some(s) != preferred_src)
+        .filter(|&s| {
+            !is_busy(s)
+                && !is_pinned(s)
+                && Some(s) != preferred_src
+                && Some(s) != protected_cache_slot
+        })
         .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
     {
         return Some(s);
@@ -604,7 +610,13 @@ fn pick_free_slot(
             return Some(src);
         }
     }
-    // 4. Fallback: any idle slot (even if previously pinned to an older batch).
+    // 4. Only evict `protected_cache_slot` when all other unpinned slots are busy.
+    if let Some(prot) = protected_cache_slot {
+        if prot < max_slots && !is_busy(prot) && !is_pinned(prot) {
+            return Some(prot);
+        }
+    }
+    // 5. Fallback: any idle slot (even if previously pinned to an older batch).
     (0..max_slots)
         .filter(|&s| !is_busy(s))
         .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
@@ -837,6 +849,7 @@ fn run_live_engine_loop(
                     &mut pending,
                     &active,
                     &mut batch_prime_slot,
+                    last_prompt_cache_slot,
                     &metrics,
                     &catalog,
                     &drafter,
@@ -852,6 +865,7 @@ fn run_live_engine_loop(
                 &mut pending,
                 &active,
                 &mut batch_prime_slot,
+                last_prompt_cache_slot,
                 &metrics,
                 &catalog,
                 &drafter,
@@ -898,14 +912,38 @@ fn run_live_engine_loop(
                     })
                     .or_else(|| engine.state.mgr.find_best_prefix_slot(&req_ref.prompt_tokens))
             };
-            let Some(slot) = pick_free_slot(
-                max_slots,
-                &active,
-                &batch_prime_slot,
-                &engine.state.mgr,
-                fork_src.map(|(s, _)| s),
-            ) else {
-                break;
+            // If this is the final pending lane of a primed fork_batch (with at least one
+            // sibling already admitted, so all lanes have drained from `cmd_rx`), release the
+            // batch prime pin and reuse `prime_slot` in-place (zero-copy) instead of evicting
+            // a warm main-chat prefix checkpoint!
+            let reuse_prime_slot = pending[0].batch_id.as_deref().and_then(|bid| {
+                let prime_slot = batch_prime_slot.get(bid).copied()?;
+                let src_matches = fork_src.is_some_and(|(s, _)| s == prime_slot);
+                let has_active_sibling = active
+                    .iter()
+                    .any(|l| l.req.batch_id.as_deref() == Some(bid));
+                let has_more_pending = pending[1..]
+                    .iter()
+                    .any(|r| r.batch_id.as_deref() == Some(bid));
+                let prime_idle = !active.iter().any(|l| l.slot == prime_slot);
+                (src_matches && has_active_sibling && !has_more_pending && prime_idle)
+                    .then_some((bid.to_string(), prime_slot))
+            });
+            let slot = if let Some((bid, prime_slot)) = reuse_prime_slot {
+                batch_prime_slot.remove(&bid);
+                prime_slot
+            } else {
+                let Some(s) = pick_free_slot(
+                    max_slots,
+                    &active,
+                    &batch_prime_slot,
+                    &engine.state.mgr,
+                    fork_src.map(|(s, _)| s),
+                    last_prompt_cache_slot,
+                ) else {
+                    break;
+                };
+                s
             };
             let mut req = pending.remove(0);
             if req.tx.is_closed() {
@@ -1701,8 +1739,15 @@ fn run_live_engine_loop(
             }
 
             // A3: Chain MTP + Unchained Hybrid Suffix Escalation
+            // When DFlash2 is active and `max_rem < 2` (e.g. final token before reasoning budget or
+            // `max_tokens`), skip MTP-1 and fall cleanly into Path C so DFlash2 tap state and
+            // `.df2span` replay continuity stay intact across the boundary.
             let chain_cap = max_rem.min(mtp_rem);
-            if eff_mtp > 0 && engine.weights.mtp.is_some() && chain_cap >= 1 {
+            if eff_mtp > 0
+                && engine.weights.mtp.is_some()
+                && chain_cap >= 1
+                && !(engine.has_dflash2() && max_rem < 2)
+            {
                 let lane = &mut active[0];
                 let adaptive_d = if fixed_mtp {
                     adaptive_solo_mtp_depth(eff_mtp, lane.mtp_accept_ewma)
@@ -2249,6 +2294,14 @@ fn run_live_engine_loop(
         // ====================================================================
         // Path C: Standard Batched Lockstep Decode (`B = 4..=8` or `eff_mtp == 0`)
         // ====================================================================
+        // If solo lane falls through here (e.g. `force_inject_think_end` or `max_rem == 1`),
+        // flush any deferred DFlash2 taps before `forward_trunk` overwrites `df2.tap_buf` so
+        // DFlash2 stays synchronized across `[/THINK]` transitions and replay keeps full ctx.
+        if cur_b == 1 && engine.has_dflash2() {
+            if let Some((abs_start, abs_rows)) = active[0].df2_pending_absorb.take() {
+                let _ = engine.dflash2_absorb_tree_rows(active[0].slot, &abs_rows, abs_start);
+            }
+        }
         let mut step_toks = Vec::with_capacity(cur_b);
         let mut step_slots = Vec::with_capacity(cur_b);
         let mut eff_adps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(cur_b);
@@ -2262,10 +2315,42 @@ fn run_live_engine_loop(
             step_slots.push(lane.slot as u32);
             eff_adps.push(lane.effective_adapters());
         }
+        let solo_base_pos = if cur_b == 1 {
+            Some(engine.state.mgr.trunk_seq[active[0].slot].seq_len)
+        } else {
+            None
+        };
+        let solo_thinking_before = if cur_b == 1 {
+            active[0].stream.is_in_think()
+        } else {
+            false
+        };
         let adp_refs: Vec<&[(usize, f32)]> = eff_adps.iter().map(|v| v.as_slice()).collect();
 
         match engine.forward_trunk(&step_toks, &step_slots, 1, false, &adp_refs) {
             Ok(argmax_ids) => {
+                if let Some(base_pos) = solo_base_pos {
+                    if engine.has_dflash2() && is_recording_enabled() {
+                        if let Ok(rows_bf16) = engine.read_dflash2_tap_slice(0, 1) {
+                            let lane = &mut active[0];
+                            let tr = lane.replay_trace.get_or_insert_with(|| {
+                                ActiveReplayTrace::new(
+                                    lane.req.req_id.clone(),
+                                    lane.req.adapter_label.clone(),
+                                    base_pos as u64,
+                                    engine.dflash2_tap_width(),
+                                )
+                            });
+                            tr.observe_decode_round(
+                                base_pos,
+                                &[step_toks[0]],
+                                &rows_bf16,
+                                solo_thinking_before,
+                                false,
+                            );
+                        }
+                    }
+                }
                 let mut completed_indices = Vec::new();
                 for (bi, lane) in active.iter_mut().enumerate() {
                     let chosen = if lane.req.sample.is_greedy() {
@@ -2287,6 +2372,11 @@ fn run_live_engine_loop(
                         || engine.state.mgr.trunk_seq[lane.slot].seq_len >= max_context
                     {
                         completed_indices.push(bi);
+                    }
+                }
+                if let Some(base_pos) = solo_base_pos {
+                    if engine.has_dflash2() && !completed_indices.contains(&0) {
+                        active[0].df2_pending_absorb = Some((base_pos, vec![0]));
                     }
                 }
                 for &idx in completed_indices.iter().rev() {
@@ -2319,6 +2409,7 @@ fn handle_live_cmd(
     pending: &mut Vec<ScheduledRequest>,
     active: &[ActiveLane],
     batch_prime_slot: &mut HashMap<String, usize>,
+    last_prompt_cache_slot: Option<usize>,
     metrics: &SchedulerMetrics,
     catalog: &Mutex<AdapterCatalog>,
     drafter: &Mutex<LearnedDrafterState>,
@@ -2354,6 +2445,7 @@ fn handle_live_cmd(
                     batch_prime_slot,
                     &engine.state.mgr,
                     best_src.map(|(s, _)| s),
+                    last_prompt_cache_slot,
                 )
                 .ok_or_else(|| anyhow!("no free slot available to prime fork_batch prefix"))?;
                 let mut keep = vec![slot];
@@ -2672,6 +2764,7 @@ fn run_mock_cpu_loop(
                         &batch_prime_slot,
                         &mgr,
                         preferred_src,
+                        last_prompt_cache_slot,
                     )
                     .unwrap_or(0);
                     if let Some(src) = batch_src {
@@ -3036,5 +3129,26 @@ mod prefill_tests {
             Ok(())
         }).unwrap();
         assert_eq!(ranges, [(7, end), (end, end + 2)]);
+    }
+
+    #[test]
+    fn pick_free_slot_protects_main_chat_checkpoint_until_last_resort() {
+        let mut mgr = SlotPageManager::new(4, 1024, 64);
+        mgr.trunk_seq[0].seq_len = 22_000; // Protected main-chat prompt checkpoint
+        mgr.trunk_seq[1].seq_len = 22_500; // Previous finished turn tail (longer, disposable)
+        mgr.trunk_seq[2].seq_len = 2_000;  // Pinned fork_batch prime slot
+        mgr.trunk_seq[3].seq_len = 2_100;  // Active lane 0
+
+        let mut pinned = HashMap::new();
+        pinned.insert("batch-1".to_string(), 2usize);
+
+        // Without active lanes blocking slot 1, slot 1 is chosen over protected slot 0
+        // even though slot 0 is slightly shorter.
+        let picked = pick_free_slot(4, &[], &pinned, &mgr, Some(2), Some(0));
+        // Slot 3 (2100) is shortest non-pinned non-protected, so test with slot 3 occupied via seq_len=30000:
+        assert_eq!(picked, Some(3));
+        mgr.trunk_seq[3].seq_len = 30_000;
+        let picked2 = pick_free_slot(4, &[], &pinned, &mgr, Some(2), Some(0));
+        assert_eq!(picked2, Some(1));
     }
 }

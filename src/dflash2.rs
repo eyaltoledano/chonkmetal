@@ -2020,11 +2020,7 @@ impl DFlash2Drafter {
         pass.barrier();
 
         // 5. CandidateSelector walk (best-first Tree-DFlash2 OR linear chain)
-        let inv_t = if temperature > 1e-4 {
-            1.0f32 / temperature.max(1e-4)
-        } else {
-            1.0f32
-        };
+        let inv_t = tree_walk_inv_t(temperature);
         if tree_mode {
             let twa = Df2TreeWalkArgs {
                 slots: active_slots as u32,
@@ -2167,6 +2163,21 @@ pub fn build_spec_tree_from_walk(
     SpecTree::new(topo, &tokens, &dprobs)
 }
 
+/// Inverse temperature used by `df2_tree_walk` to allocate the 16-node draft tree.
+///
+/// `verify_tree_stochastic` is 100% lossless for any deterministic tree topology because it samples
+/// directly from target logits at `temperature` and matches against `tree.children`. Clamping
+/// `inv_t <= 1.0` ensures low nonzero temperatures (e.g. `T = 0.35` in coding agents) keep the
+/// full multi-branch tree instead of over-sharpening into a single linear chain.
+#[inline]
+pub(crate) fn tree_walk_inv_t(temperature: f32) -> f32 {
+    if temperature > 1.0 {
+        1.0 / temperature
+    } else {
+        1.0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2219,6 +2230,11 @@ mod tests {
         assert_eq!(cfg.tap_slot_of(19), Some(2));
         assert_eq!(cfg.tap_slot_of(39), Some(4));
         assert_eq!(cfg.tap_slot_of(18), None);
+
+        assert_eq!(tree_walk_inv_t(0.0), 1.0);
+        assert_eq!(tree_walk_inv_t(0.35), 1.0);
+        assert_eq!(tree_walk_inv_t(1.0), 1.0);
+        assert!((tree_walk_inv_t(2.0) - 0.5).abs() < 1e-6);
 
         let mut bad_target = target;
         bad_target.hidden_size = 2048;
