@@ -39,24 +39,24 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 
 ## Benchmarks (Apple M4 Max, 128 GB, 546 GB/s)
 
-Measured head-to-head on the exact same `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX` checkpoint (`temperature=0`, `reasoning_effort=low`, `--no-cache` cold prefill) against `oMLX v0.8.8` (with PR #6729 + Lightning MTP) in `research/live_m4max_omlx088_baseline.json`, `research/live_m4max_mp8_final.json`, and `research/live_m4max_mp8_dflash2.json`:
+Measured head-to-head on the exact same `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX` checkpoint (`temperature=0`, `reasoning_effort=low`, `--no-cache` cold prefill) against `oMLX v0.8.8` (with PR #6729 + Lightning MTP):
 
-| Metric | `llama.cpp` (Q8_0 GGUF) | `oMLX v0.8.8` (Q4 MLX) | `chonkmetal` MP8 (Default Lossless) | `chonkmetal` MP8 + `DFlash2` (`--drafter`) |
+| Metric | `llama.cpp` (Q8_0 GGUF) | `oMLX v0.8.8` (Q4 MLX) | `chonkmetal` (Exact Lossless) | `chonkmetal --turbo` (Opt-in) |
 | --- | ---: | ---: | ---: | ---: |
-| Solo Coding Median (4-probe) | 57.4 tok/s | 100.7 tok/s | **122.6 tok/s** (`2.47x` AL, `+22%`) | 105.6 tok/s (`2.61x` AL; `124.5` Rust LRU at `3.10x` AL) |
-| Solo Coding Median (5-probe) | n/a | 104.0 tok/s | **116.3 tok/s** (`2.46x` AL, `+12%`) | 103.0 tok/s (`2.61x` AL, `4/5` pass) |
-| Code Edit (`BurstEdit M=32` + MTP-3) | n/a | 129.7 tok/s (`9.46 s`) | **205.9 tok/s** (`4.17 s`, `8.86x` AL, `+59%`) | 177.2 tok/s (`4.85 s`, `8.26x` AL) |
-| 4-Lane Shared Prefix Fork (`3.6K`) | 63.2 tok/s | n/a | **193.1 tok/s** decode (`0.32 ms` GPU fork) | 137.2 tok/s decode (`1.95 ms` fork) |
-| 4-Lane Steady Parallel (`1,024` tok) | 76.8 tok/s | 118.6 tok/s (`32.1/lane`) | **259.3 tok/s** (`65.8/lane`, `2.19x` oMLX) | 242.6 tok/s (`61.6/lane`, `2.05x` oMLX) |
-| 8-Lane Steady Parallel (`2,048` tok) | 100.4 tok/s | 171.2 tok/s (`23.5/lane`) | **290.4 tok/s** (`36.3/lane`, `1.70x` oMLX) | **294.0 tok/s** (`36.8/lane`, `1.72x` oMLX) |
-| Cold Prefill (`3.6K` tok) | ~310 tok/s | 622.0 tok/s (`5.85 s`) | **1,038.3 tok/s** (`3.57 s`, `+67%`) | **1,081.6 tok/s** (`3.42 s`, `+74%`) |
-| Cold Prefill (`8K` tok) | n/a | 672.6 tok/s (`12.92 s`) | **1,052.1 tok/s** (`8.37 s`, `+56%`) | 1,025.6 tok/s (`8.58 s`, `+52%`) |
-| Cold Prefill (`16K` tok) | n/a | 683.2 tok/s (`25.40 s`) | **1,076.6 tok/s** (`16.31 s`, `+58%`) | 1,044.0 tok/s (`16.82 s`, `+53%`) |
-| Cold Prefill (`28K` / `30.7K` tok) | n/a | 670.1 tok/s (`45.29 s`) | **1,087.2 tok/s** (`28.24 s`, `+62%`) | 1,035.3 tok/s (`29.65 s`, `+55%`) |
+| Solo Coding Median (4-probe) | 57.4 tok/s | 100.7 tok/s | **122.6 tok/s** (`135.6` peak, `+22%`) | 138.8 tok/s (`153.8` peak) |
+| Solo Coding Median (5-probe) | n/a | 104.0 tok/s | **116.3 tok/s** (`+12%`) | n/a |
+| Code Edit (`BurstEdit M=32` + MTP-3) | n/a | 129.7 tok/s (`9.46 s`) | **205.9 tok/s** (`4.17 s`, `8.86x` AL, `+59%`) | 210.9 tok/s (`8.46x` AL) |
+| 4-Lane Shared Prefix Fork (`3.6K`) | 63.2 tok/s | n/a | **193.1 tok/s** decode (`0.32 ms` GPU fork) | 197.6 tok/s |
+| 4-Lane Steady Parallel (`1,024` tok) | 76.8 tok/s | 118.6 tok/s (`32.1/lane`) | **259.3 tok/s** (`65.8/lane`, `2.19x` oMLX) | 246.7 tok/s (`62.4/lane`) |
+| 8-Lane Steady Parallel (`2,048` tok) | 100.4 tok/s | 171.2 tok/s (`23.5/lane`) | **290.4 tok/s** (`36.3/lane`, `1.70x` oMLX) | 308.4 tok/s (`38.6/lane`) |
+| Cold Prefill (`3.6K` tok) | ~310 tok/s | 622.0 tok/s (`5.85 s`) | **1,038.3 tok/s** (`3.57 s`, `+67%`) | n/a |
+| Cold Prefill (`8K` tok) | n/a | 672.6 tok/s (`12.92 s`) | **1,052.1 tok/s** (`8.37 s`, `+56%`) | n/a |
+| Cold Prefill (`16K` tok) | n/a | 683.2 tok/s (`25.40 s`) | **1,076.6 tok/s** (`16.31 s`, `+58%`) | n/a |
+| Cold Prefill (`28K` / `30.7K` tok) | n/a | 670.1 tok/s (`45.29 s`) | **1,087.2 tok/s** (`28.24 s`, `+62%`) | n/a |
 | Long-Context Recall (real code, 64K to 523K) | n/a | n/a | **12/12 exact** (`63.0 GB` RAM at 523K) | n/a |
 | Multi-Turn Prefix Cache Hit (9.2K prompt) | n/a | n/a | **99.4% to 99.7%** (`14x` to `21x` faster TTFT) | n/a |
 
-> **Default MTP-3 vs `--drafter` (Tree-DFlash2) vs `--turbo`:** Default `chonkmetal` (native MTP-3 + 16K coding shortlist + BurstEdit + ANE prefill) is 100% exact lossless and the fastest general-purpose profile across solo coding, code edits, multi-lane batches, and 3.6K to 30.7K prefill. Passing `--drafter /path/to/NemoChonk-Nano-95B-A7B-DFlash2` enables the 5-layer Tree-DFlash2 drafter (`0` greedy parity mismatches vs M=1 AR; reaches `3.10x` AL and `124.5 tok/s` on structured Rust code, while M=4 native MTP-3 stays faster when thinking-heavy prose lowers acceptance below `2.8x` AL due to 512-expert MoE verify fanout at M=8). Opt-in `--turbo` (`SafeHighK 10/4/3/2` on speculative draft rows, exact top-10 on anchor token `m=0`) reaches `138.8` med / `153.8` peak solo and `210.9` code edit (`3/5` canary in `research/live_m4max_mp7_turbo.json`) and is disabled by default.
+> **Exact Lossless vs `--turbo`:** Default `chonkmetal` (native MTP-3 + lossless 16K coding shortlist + BurstEdit + Apple Neural Engine prefill) is 100% exact lossless (token-identical greedy parity vs unfused serial M=1) and is the fastest general-purpose configuration. Opt-in `--turbo` (`SafeHighK 10/4/3/2` on speculative draft rows while keeping anchor token `m=0` exact top-10) trades slight draft approximation for higher solo throughput and is disabled by default. External DFlash2 drafters (`--drafter <DIR>`) are also supported natively for custom-trained high-acceptance drafters.
 
 ## Source Layout
 
