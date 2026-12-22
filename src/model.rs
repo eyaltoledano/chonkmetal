@@ -1196,6 +1196,23 @@ impl ChonkEngine {
         Ok(())
     }
 
+    /// Fold a KV-invariant LoRA `.safetensors` patch in-place into the loaded DFlash2 drafter
+    /// (`W_eff = W_base + scale * B @ A`), or pass `None` to revert cleanly to base weights.
+    pub fn apply_dflash2_lora(
+        &mut self,
+        lora_path: Option<&Path>,
+    ) -> Result<Option<para_core::DrafterAdapterInfo>> {
+        self.wait_pending_async();
+        let Some(ref mut df2) = self.dflash2 else {
+            anyhow::bail!("DFlash2 drafter is not loaded; start chonkmetal with --drafter <dir> first");
+        };
+        df2.apply_lora(&self.ctx, lora_path)
+    }
+
+    pub fn dflash2_adapter_info(&self) -> Option<para_core::DrafterAdapterInfo> {
+        self.dflash2.as_ref().and_then(|d| d.active_lora.clone())
+    }
+
     pub fn unload_dflash2(&mut self) {
         self.dflash2 = None;
     }
@@ -1203,6 +1220,55 @@ impl ChonkEngine {
     #[inline]
     pub fn has_dflash2(&self) -> bool {
         self.dflash2.is_some()
+    }
+
+    #[inline]
+    pub fn dflash2_tap_width(&self) -> usize {
+        self.dflash2.as_ref().map_or(0, |d| d.config.tap_width())
+    }
+
+    /// Read `rows` contiguous BF16 tap rows from `df2.tap_buf[row_off .. row_off + rows)` via GPU blit.
+    /// Only called when `.df2span` replay recording is enabled.
+    pub fn read_dflash2_tap_slice(&mut self, row_off: usize, rows: usize) -> Result<Vec<u16>> {
+        if rows == 0 || self.dflash2.is_none() {
+            return Ok(Vec::new());
+        }
+        self.wait_pending_async();
+        let tap_w = self.dflash2.as_ref().unwrap().config.tap_width();
+        let row_bytes = tap_w * 2;
+        let total_bytes = rows * row_bytes;
+        let ctx = &self.ctx;
+        let df2 = self.dflash2.as_mut().unwrap();
+        ensure!(
+            row_off + rows <= df2.tap_max_m,
+            "tap slice out of bounds: {row_off} + {rows} > {}",
+            df2.tap_max_m
+        );
+        let stage = df2.ensure_replay_stage(ctx, rows)?.clone();
+        ctx.blit_copy_regions(&[(&df2.tap_buf, row_off * row_bytes, &stage, 0, total_bytes)])?;
+        Ok(buf_as_slice::<u16>(&stage, rows * tap_w).to_vec())
+    }
+
+    /// Read non-contiguous BF16 tap rows (e.g. `winning_path` from tree verify) via one GPU blit.
+    /// Only called when `.df2span` replay recording is enabled.
+    pub fn read_dflash2_tap_rows(&mut self, rows: &[u32]) -> Result<Vec<u16>> {
+        if rows.is_empty() || self.dflash2.is_none() {
+            return Ok(Vec::new());
+        }
+        self.wait_pending_async();
+        let tap_w = self.dflash2.as_ref().unwrap().config.tap_width();
+        let row_bytes = tap_w * 2;
+        let ctx = &self.ctx;
+        let df2 = self.dflash2.as_mut().unwrap();
+        let stage = df2.ensure_replay_stage(ctx, rows.len())?.clone();
+        let mut copies: Vec<(&Buffer, usize, &Buffer, usize, usize)> = Vec::with_capacity(rows.len());
+        for (dst_i, &src_row) in rows.iter().enumerate() {
+            let sr = src_row as usize;
+            ensure!(sr < df2.tap_max_m, "tap row {sr} >= {}", df2.tap_max_m);
+            copies.push((&df2.tap_buf, sr * row_bytes, &stage, dst_i * row_bytes, row_bytes));
+        }
+        ctx.blit_copy_regions(&copies)?;
+        Ok(buf_as_slice::<u16>(&stage, rows.len() * tap_w).to_vec())
     }
 
     #[inline]

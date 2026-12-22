@@ -17,9 +17,9 @@ use axum::routing::get;
 use axum::{Json, Router};
 use para_core::{
     build_router, normalize_draft_hints, resolve_reasoning_effort, unix_ts, BackendError,
-    BoxFuture, ChatCompletionRequest, DrafterReloadPayload, EffortPayload, ForkBatchRequest,
-    ForkLaneSpec, LaneHandle, ParaBackend, RawChatMessage, ReasoningEffort, StreamEvent,
-    ThinkLoraScalePayload,
+    BoxFuture, ChatCompletionRequest, DFlashRecordPayload, DrafterReloadPayload, EffortPayload,
+    ForkBatchRequest, ForkLaneSpec, LaneHandle, ParaBackend, RawChatMessage, ReasoningEffort,
+    StreamEvent, ThinkLoraScalePayload,
 };
 use serde_json::{json, Value};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
@@ -167,6 +167,8 @@ impl ParaBackend for ChonkBackend {
         let adapter_names = cat.names();
         let has_adapters = !adapter_names.is_empty();
         let dr = self.scheduler.drafter.lock().unwrap();
+        let drafter_adapter = self.scheduler.metrics.drafter_adapter.lock().unwrap().clone();
+        let dflash_replay = self.scheduler.replay_writer.stats();
         let cfg = &self.scheduler.config;
         json!({
             "status": "ok",
@@ -190,6 +192,8 @@ impl ParaBackend for ChonkBackend {
             "mtp_prompt_priming": true,
             "drafter_active": dr.drafter_active(),
             "drafter_kind": dr.kind.as_str(),
+            "drafter_adapter": drafter_adapter,
+            "dflash_replay": dflash_replay,
             "tree_spec_active": self.scheduler.tree_spec_active && self.scheduler.max_mtp_depth >= 2,
             "tree_nodes": MAX_TREE_NODES,
             "max_suffix_draft": MAX_SUFFIX_DRAFT,
@@ -220,7 +224,14 @@ impl ParaBackend for ChonkBackend {
     }
 
     fn metrics(&self) -> Value {
-        self.scheduler.metrics.to_json(self.scheduler.max_slots)
+        let mut v = self.scheduler.metrics.to_json(self.scheduler.max_slots);
+        if let Some(obj) = v.as_object_mut() {
+            obj.insert(
+                "dflash_replay".to_string(),
+                json!(self.scheduler.replay_writer.stats()),
+            );
+        }
+        v
     }
 
     fn kv_cache(&self) -> Value {
@@ -272,7 +283,11 @@ impl ParaBackend for ChonkBackend {
         let path = payload
             .and_then(|p| p.path)
             .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
+            .filter(|s| {
+                !s.is_empty()
+                    && !s.eq_ignore_ascii_case("none")
+                    && !s.eq_ignore_ascii_case("base")
+            })
             .map(std::path::PathBuf::from);
         Box::pin(async move {
             let (tx, rx) = oneshot::channel();
@@ -284,6 +299,12 @@ impl ParaBackend for ChonkBackend {
                 .map_err(|_| BackendError::unavailable("scheduler dropped drafter reload reply"))?
                 .map_err(|e| BackendError::bad_request(self.redact(&e.to_string())))
         })
+    }
+
+    fn set_dflash_record(&self, payload: DFlashRecordPayload) -> Value {
+        crate::dflash2_replay::set_recording_enabled(payload.enabled);
+        let stats = self.scheduler.replay_writer.stats();
+        json!({ "ok": true, "dflash_replay": stats })
     }
 
     fn set_effort(&self, payload: EffortPayload) -> Value {

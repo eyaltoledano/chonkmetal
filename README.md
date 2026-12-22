@@ -70,7 +70,9 @@ Measured head-to-head on the exact same `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4
 | `src/chat_protocol.rs` | Mistral v15 turn sanitizer, prompt renderer, `[THINK]` budget state machine, `[TOOL_CALLS]` parser |
 | `src/speculate.rs` | 16-node `SpecTree`, lossless greedy + `T > 0` tree/chain/Leviathan verifiers, CPU reference Tree-GDP / Tree-DSA / Coalesced MXFP4 MoE |
 | `src/drafter.rs` | Hot-reloadable learned drafter state + `TraceRecorder` ring buffer & JSONL logger |
-| `src/dflash2.rs` / `src/dflash2.metal` | Native pure-Rust Metal 3.2 5-layer `DFlash2` + `Tree-DFlash2` drafter (`CandidateSelector` tree walk, hybrid sliding/global KV rings, target tap absorption) |
+| `src/dflash2.rs` / `src/dflash2.metal` | Native pure-Rust Metal 3.2 5-layer `DFlash2` + `Tree-DFlash2` drafter (`CandidateSelector` tree walk, hybrid sliding/global KV rings, target tap absorption, in-place KV-invariant LoRA folding) |
+| `src/dflash2_replay.rs` | Opt-in bounded circular `.df2span` tap replay recorder (`--replay-dir` / `POST /config/dflash-record`) for local drafter LoRA adaptation |
+| `tools/train_dflash2_lora.py` | Zero-95B-RAM local Apple Silicon MLX rank-16 KV-invariant LoRA trainer (~3.6 GB RSS, <60s) with whole-span holdout promotion gate & live `/v1/drafter/reload` |
 | `build.rs` / `src/ane.rs` / `src/chonk_ane_bridge.{h,m}` | Native Apple Neural Engine (`_ANEClient` + `IOSurface` + `MTLSharedEvent`) 1-Phase Shortcut-MoE prefill bridge |
 | `src/kernels.metal` | Complete Metal 3.2 MSL shader library |
 | `src/metal.rs` | `objc2-metal` 3.2 runtime, compute passes + indirect dispatch, hardware blit encoders, pipeline cache |
@@ -109,6 +111,22 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
 ```
 
 Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. For the coding-specialized lossless DFlash2 drafter, add `--drafter /path/to/NemoChonk-Nano-95B-A7B-DFlash2-Code` (omit `--no-tree-spec` to enable default `TREE_6` tree drafting).
+
+## Online Local-Repo DFlash2 LoRA Adaptation
+
+`chonkmetal` supports zero-95B-RAM local drafter specialization (matching `paracode`'s drafter Dreaming contract):
+
+1. Capture bounded `.df2span` tap spans live with `--replay-dir ~/.cache/chonkmetal/dflash_replay` (or toggle live via `POST /config/dflash-record {"enabled": true}`). Disabled by default with zero runtime overhead.
+2. Train a rank-16 KV-invariant LoRA (~9.3 MB BF16, 25 modules across 5 layers, leaving `fc`/`k_proj`/`v_proj` untouched) locally on Apple Silicon MLX (~3.6 GB peak RSS while `chonkmetal` stays live):
+   ```bash
+   python tools/train_dflash2_lora.py \
+     --replay-dir ~/.cache/chonkmetal/dflash_replay \
+     --model-dir /path/to/NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4-MTP-MLX \
+     --dflash-dir /path/to/NemoChonk-Nano-95B-A7B-DFlash2-Code \
+     --out ~/.chonkmetal/drafter/active.safetensors \
+     --promote-url http://127.0.0.1:8080
+   ```
+3. Hot-reload via `POST /v1/drafter/reload {"path": "..."}` (~350 ms in-place fold into `Q4_G64` Metal buffers, `0.00 ms` runtime overhead, `kv_modified=false` preserves active KV rings) or revert cleanly to base weights with `{"path": "base"}` (~220 ms). Pass `--drafter-lora <PATH>` on startup to fold immediately.
 
 ## License
 

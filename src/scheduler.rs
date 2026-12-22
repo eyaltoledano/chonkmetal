@@ -4,7 +4,7 @@
 //! hot-reloadable `LearnedDrafter`, online `TraceRecorder`, and 4-way blended LoRA routing.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -12,8 +12,8 @@ use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use para_core::{
-    DraftSourceMetrics, LastMetrics, LiveSchedulerMetrics, LiveSlotMetric, SpeculativeBreakdown,
-    StreamEvent, SuffixDrafter,
+    DraftSourceMetrics, DrafterAdapterInfo, LastMetrics, LiveSchedulerMetrics, LiveSlotMetric,
+    SpeculativeBreakdown, StreamEvent, SuffixDrafter,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -23,7 +23,11 @@ use crate::chat_protocol::{
     render_v15_with_format, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
 };
 use crate::config::NemoChonkConfig;
-use crate::dflash2::DFlash2Config;
+use crate::dflash2::{is_dflash2_lora_file, DFlash2Config, DrafterLoraPatch};
+use crate::dflash2_replay::{
+    configured_max_disk_bytes, init_recording, is_recording_enabled, ActiveReplayTrace,
+    ReplayWriter, MAX_PROMPT_CTX_CAPTURE,
+};
 use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
 use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
 use crate::model::{
@@ -126,6 +130,7 @@ pub struct SchedulerMetrics {
     pub last: Mutex<LastMetrics>,
     pub last_fork_ms: Mutex<f64>,
     pub last_live: Mutex<LiveSchedulerMetrics>,
+    pub drafter_adapter: Mutex<Option<DrafterAdapterInfo>>,
 }
 
 impl SchedulerMetrics {
@@ -187,6 +192,7 @@ impl SchedulerMetrics {
             "max_slots": max_slots,
             "last": last,
             "live": live,
+            "drafter_adapter": self.drafter_adapter.lock().unwrap().clone(),
             "speculative": {
                 "neural": neural,
                 "tree": tree,
@@ -206,6 +212,7 @@ pub struct SchedulerHandle {
     pub catalog: Arc<Mutex<AdapterCatalog>>,
     pub drafter: Arc<Mutex<LearnedDrafterState>>,
     pub traces: Arc<TraceRecorder>,
+    pub replay_writer: Arc<ReplayWriter>,
     pub max_slots: usize,
     pub max_context: usize,
     pub max_mtp_depth: usize,
@@ -226,10 +233,12 @@ impl SchedulerHandle {
         tree_spec_active: bool,
         initial_drafter: Option<PathBuf>,
         trace_out: Option<PathBuf>,
+        replay_dir: Option<PathBuf>,
         static_trie: Option<Arc<StaticCodingTrie>>,
     ) -> Self {
         let config = engine.config().clone();
         let mtp_shortlist_vocab = engine.shortlist_vocab_size();
+        let initial_adapter_info = engine.dflash2_adapter_info();
         let catalog = Arc::new(Mutex::new(engine.loras.catalog.clone()));
         let mut drafter_state = LearnedDrafterState::native(tree_spec_active && max_mtp_depth >= 2);
         if let Some(ref p) = initial_drafter {
@@ -237,7 +246,19 @@ impl SchedulerHandle {
         }
         let drafter = Arc::new(Mutex::new(drafter_state));
         let traces = Arc::new(TraceRecorder::new(512, trace_out));
+        let (resolved_replay_dir, replay_enabled) = init_recording(replay_dir.as_deref());
+        let replay_writer = Arc::new(ReplayWriter::new(
+            resolved_replay_dir.clone(),
+            configured_max_disk_bytes(),
+        ));
+        if replay_enabled {
+            eprintln!(
+                "[chonkmetal] DFlash2 .df2span replay recording enabled -> {}",
+                resolved_replay_dir.display()
+            );
+        }
         let metrics = Arc::new(SchedulerMetrics::default());
+        *metrics.drafter_adapter.lock().unwrap() = initial_adapter_info;
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
 
         let worker_tok = tokenizer.clone();
@@ -245,6 +266,7 @@ impl SchedulerHandle {
         let worker_cat = catalog.clone();
         let worker_drafter = drafter.clone();
         let worker_traces = traces.clone();
+        let worker_replay = replay_writer.clone();
 
         thread::Builder::new()
             .name("chonkmetal-engine".into())
@@ -257,6 +279,7 @@ impl SchedulerHandle {
                     worker_cat,
                     worker_drafter,
                     worker_traces,
+                    worker_replay,
                     max_slots,
                     max_mtp_depth,
                     tree_spec_active,
@@ -273,6 +296,7 @@ impl SchedulerHandle {
             catalog,
             drafter,
             traces,
+            replay_writer,
             max_slots,
             max_context,
             max_mtp_depth,
@@ -323,6 +347,10 @@ impl SchedulerHandle {
             tree_spec_active && max_mtp_depth >= 2,
         )));
         let traces = Arc::new(TraceRecorder::new(512, trace_out));
+        let replay_writer = Arc::new(ReplayWriter::new(
+            crate::dflash2_replay::default_replay_dir(),
+            configured_max_disk_bytes(),
+        ));
         let metrics = Arc::new(SchedulerMetrics::default());
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
 
@@ -359,6 +387,7 @@ impl SchedulerHandle {
             catalog: cat_arc,
             drafter,
             traces,
+            replay_writer,
             max_slots,
             max_context,
             max_mtp_depth,
@@ -400,6 +429,7 @@ struct ActiveLane {
     hybrid_accepted: usize,
     force_inject_think_end: bool,
     df2_pending_absorb: Option<(usize, Vec<u32>)>,
+    replay_trace: Option<ActiveReplayTrace>,
 }
 
 impl ActiveLane {
@@ -458,6 +488,7 @@ impl ActiveLane {
         metrics: &SchedulerMetrics,
         drafter: &Mutex<LearnedDrafterState>,
         traces: &TraceRecorder,
+        replay_writer: &ReplayWriter,
     ) {
         let decode_ms = self.decode_start.elapsed().as_secs_f64() * 1000.0;
         let (full_text, reasoning_text, tool_calls) = self.stream.finish();
@@ -518,6 +549,12 @@ impl ActiveLane {
             drafter_kind,
             adapter: self.req.adapter_label.clone(),
         });
+
+        if let Some(tr) = self.replay_trace.take() {
+            if tr.is_worth_saving() {
+                replay_writer.submit(tr.into_span(mean_accept));
+            }
+        }
 
         let _ = self.req.tx.send(StreamEvent::Done {
             finish_reason: reason.to_string(),
@@ -712,6 +749,7 @@ fn prefill_with_mtp_prime(
     adapters: &[(usize, f32)],
     sample: &SampleParams,
     metrics: &SchedulerMetrics,
+    mut replay_trace: Option<&mut ActiveReplayTrace>,
     cancelled: impl Fn() -> bool,
 ) -> Result<u32> {
     let prompt_len = prompt_tokens.len();
@@ -732,6 +770,16 @@ fn prefill_with_mtp_prime(
         )?;
         if engine.has_dflash2() {
             engine.dflash2_absorb_prefill_chunk(slot, pos, chunk.len(), prompt_len)?;
+            if let Some(tr) = replay_trace.as_deref_mut() {
+                let keep_from = prompt_len.saturating_sub(MAX_PROMPT_CTX_CAPTURE);
+                if end > keep_from {
+                    let skip = keep_from.saturating_sub(pos);
+                    let take = end - (pos + skip);
+                    if let Ok(rows_bf16) = engine.read_dflash2_tap_slice(skip, take) {
+                        tr.observe_prefill_tail(pos + skip, &chunk[skip..], &rows_bf16);
+                    }
+                }
+            }
         }
         if primed > 0 {
             metrics
@@ -761,6 +809,7 @@ fn run_live_engine_loop(
     catalog: Arc<Mutex<AdapterCatalog>>,
     drafter: Arc<Mutex<LearnedDrafterState>>,
     traces: Arc<TraceRecorder>,
+    replay_writer: Arc<ReplayWriter>,
     max_slots: usize,
     max_mtp_depth: usize,
     tree_spec_active: bool,
@@ -880,7 +929,7 @@ fn run_live_engine_loop(
             let mut cached = 0usize;
 
             engine.wait_pending_async();
-            let prep_res = (|| -> Result<u32> {
+            let prep_res = (|| -> Result<(u32, Option<ActiveReplayTrace>)> {
                 let mut keep = vec![slot];
                 if let Some((src, _)) = fork_src {
                     keep.push(src);
@@ -933,6 +982,17 @@ fn run_live_engine_loop(
                     && checkpoint_len >= PAGE_TOKENS
                     && checkpoint_len > cached;
 
+                let mut replay_trace = if engine.has_dflash2() && is_recording_enabled() {
+                    Some(ActiveReplayTrace::new(
+                        req.req_id.clone(),
+                        req.adapter_label.clone(),
+                        cached as u64,
+                        engine.dflash2_tap_width(),
+                    ))
+                } else {
+                    None
+                };
+
                 let first_tok = if want_checkpoint && checkpoint_len < prompt_len {
                     let _ = prefill_with_mtp_prime(
                         &mut engine,
@@ -942,6 +1002,7 @@ fn run_live_engine_loop(
                         &req.adapters,
                         &req.sample,
                         &metrics,
+                        replay_trace.as_mut(),
                         || req.tx.is_closed(),
                     )?;
                     engine.state.mgr.token_history[slot] =
@@ -966,6 +1027,7 @@ fn run_live_engine_loop(
                         &req.adapters,
                         &req.sample,
                         &metrics,
+                        replay_trace.as_mut(),
                         || req.tx.is_closed(),
                     )?
                 } else {
@@ -977,6 +1039,7 @@ fn run_live_engine_loop(
                         &req.adapters,
                         &req.sample,
                         &metrics,
+                        replay_trace.as_mut(),
                         || req.tx.is_closed(),
                     )?;
                     engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
@@ -998,11 +1061,11 @@ fn run_live_engine_loop(
                 };
                 engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                 engine.state.mgr.active[slot] = true;
-                Ok(first_tok)
+                Ok((first_tok, replay_trace))
             })();
 
             match prep_res {
-                Ok(first_tok) => {
+                Ok((first_tok, replay_trace)) => {
                     metrics
                         .cached_tokens
                         .fetch_add(cached as u64, Ordering::Relaxed);
@@ -1049,6 +1112,7 @@ fn run_live_engine_loop(
                         hybrid_accepted: 0,
                         force_inject_think_end: false,
                         df2_pending_absorb: None,
+                        replay_trace,
                     };
                     lane.recent_tail
                         .extend_from_slice(&lane.req.prompt_tokens[tail_start..]);
@@ -1059,7 +1123,7 @@ fn run_live_engine_loop(
                         } else {
                             "stop"
                         };
-                        lane.finish_and_send(reason, &metrics, &drafter, &traces);
+                        lane.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                     } else {
                         active.push(lane);
                     }
@@ -1086,7 +1150,7 @@ fn run_live_engine_loop(
                 engine.wait_pending_async();
                 let finished = active.remove(idx);
                 engine.state.mgr.active[finished.slot] = false;
-                finished.finish_and_send("length", &metrics, &drafter, &traces);
+                finished.finish_and_send("length", &metrics, &drafter, &traces, &replay_writer);
             } else {
                 idx += 1;
             }
@@ -1229,6 +1293,7 @@ fn run_live_engine_loop(
                             )
                         };
 
+                        let thinking_before = lane.stream.is_in_think();
                         let mut done = false;
                         let mut committed_acc = 0usize;
                         for &dt in &drafts[..accepted] {
@@ -1242,6 +1307,26 @@ fn run_live_engine_loop(
                             }
                         }
                         let prev_next_tok = lane.next_tok;
+                        if engine.has_dflash2() && is_recording_enabled() {
+                            let win_len = 1 + committed_acc;
+                            if let Ok(rows_bf16) = engine.read_dflash2_tap_slice(0, win_len) {
+                                let tr = lane.replay_trace.get_or_insert_with(|| {
+                                    ActiveReplayTrace::new(
+                                        lane.req.req_id.clone(),
+                                        lane.req.adapter_label.clone(),
+                                        base_pos as u64,
+                                        engine.dflash2_tap_width(),
+                                    )
+                                });
+                                tr.observe_decode_round(
+                                    base_pos,
+                                    &verify_toks[..win_len],
+                                    &rows_bf16,
+                                    thinking_before,
+                                    false,
+                                );
+                            }
+                        }
                         let final_bonus = if lane.force_inject_think_end {
                             lane.force_inject_think_end = false;
                             tok.special.think_end
@@ -1315,7 +1400,7 @@ fn run_live_engine_loop(
                             } else {
                                 "stop"
                             };
-                            finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                            finished.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                         }
                     }
                     Err(e) => {
@@ -1368,7 +1453,7 @@ fn run_live_engine_loop(
                         let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; tree.num_nodes()];
                         match engine.forward_trunk_tree(lane.slot, &tree, &row_adps) {
                             Ok((base_pos, argmax_ids)) => {
-                                let outcome = if lane.req.sample.is_greedy() {
+                                let mut outcome = if lane.req.sample.is_greedy() {
                                     verify_tree_greedy(&tree, &argmax_ids)
                                 } else {
                                     let rows: Vec<&[f32]> = (0..tree.num_nodes())
@@ -1382,6 +1467,52 @@ fn run_live_engine_loop(
                                     )
                                 };
                                 let prev_next_tok = lane.next_tok;
+                                let thinking_before = lane.stream.is_in_think();
+                                let mut done = false;
+                                let mut committed_acc = 0usize;
+                                for &dt in &outcome.accepted_tokens {
+                                    if lane.force_inject_think_end {
+                                        break;
+                                    }
+                                    committed_acc += 1;
+                                    if lane.emit_token(&tok, dt) {
+                                        done = true;
+                                        break;
+                                    }
+                                }
+                                if committed_acc < outcome.accepted_tokens.len() {
+                                    outcome.accepted_tokens.truncate(committed_acc);
+                                    outcome.winning_path.truncate(1 + committed_acc);
+                                    outcome.winning_leaf = *outcome.winning_path.last().unwrap_or(&0);
+                                }
+                                if is_recording_enabled() {
+                                    let win_rows: Vec<u32> = outcome
+                                        .winning_path
+                                        .iter()
+                                        .map(|&n| n as u32)
+                                        .collect();
+                                    if let Ok(rows_bf16) = engine.read_dflash2_tap_rows(&win_rows) {
+                                        let mut committed =
+                                            Vec::with_capacity(1 + outcome.accepted_tokens.len());
+                                        committed.push(prev_next_tok);
+                                        committed.extend_from_slice(&outcome.accepted_tokens);
+                                        let tr = lane.replay_trace.get_or_insert_with(|| {
+                                            ActiveReplayTrace::new(
+                                                lane.req.req_id.clone(),
+                                                lane.req.adapter_label.clone(),
+                                                base_pos as u64,
+                                                engine.dflash2_tap_width(),
+                                            )
+                                        });
+                                        tr.observe_decode_round(
+                                            base_pos,
+                                            &committed,
+                                            &rows_bf16,
+                                            thinking_before,
+                                            true,
+                                        );
+                                    }
+                                }
                                 let _ = engine.commit_tree_verify(lane.slot, base_pos, &outcome);
                                 append_committed_history(
                                     &mut engine.state.mgr,
@@ -1391,16 +1522,6 @@ fn run_live_engine_loop(
                                 );
 
                                 let accepted = outcome.accepted_tokens.len();
-                                let mut done = false;
-                                for &dt in &outcome.accepted_tokens {
-                                    if lane.force_inject_think_end {
-                                        break;
-                                    }
-                                    if lane.emit_token(&tok, dt) {
-                                        done = true;
-                                        break;
-                                    }
-                                }
                                 let final_bonus = if lane.force_inject_think_end {
                                     lane.force_inject_think_end = false;
                                     tok.special.think_end
@@ -1446,7 +1567,7 @@ fn run_live_engine_loop(
                                     } else {
                                         "stop"
                                     };
-                                    finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                                    finished.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                                 }
                                 continue;
                             }
@@ -1564,7 +1685,7 @@ fn run_live_engine_loop(
                                 } else {
                                     "stop"
                                 };
-                                finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                                finished.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                             }
                             continue;
                         }
@@ -1744,7 +1865,7 @@ fn run_live_engine_loop(
                                 } else {
                                     "stop"
                                 };
-                                finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                                finished.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                             }
                         }
                         Err(e) => {
@@ -1928,7 +2049,7 @@ fn run_live_engine_loop(
                                 } else {
                                     "stop"
                                 };
-                                finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                                finished.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                             }
                         }
                         Err(e) => {
@@ -2109,7 +2230,7 @@ fn run_live_engine_loop(
                             } else {
                                 "stop"
                             };
-                            finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                            finished.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                         }
                         continue;
                     }
@@ -2177,7 +2298,7 @@ fn run_live_engine_loop(
                     } else {
                         "stop"
                     };
-                    finished.finish_and_send(reason, &metrics, &drafter, &traces);
+                    finished.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
                 }
             }
             Err(e) => {
@@ -2279,6 +2400,7 @@ fn handle_live_cmd(
                     &[],
                     &SampleParams::default(),
                     metrics,
+                    None,
                     || reply.is_closed(),
                 )
                 .inspect_err(|_| {
@@ -2304,15 +2426,46 @@ fn handle_live_cmd(
                 match path.as_deref() {
                     Some(p) if DFlash2Config::is_dflash2_dir(p) => {
                         engine.load_dflash2(p)?;
-                        drafter.lock().unwrap().reload(Some(p))
+                        *metrics.drafter_adapter.lock().unwrap() = None;
+                        let mut v = drafter.lock().unwrap().reload(Some(p))?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("drafter_adapter".to_string(), Value::Null);
+                        }
+                        Ok(v)
+                    }
+                    Some(p) if is_dflash2_lora_file(p) => {
+                        let info = engine.apply_dflash2_lora(Some(p))?;
+                        *metrics.drafter_adapter.lock().unwrap() = info.clone();
+                        Ok(json!({
+                            "ok": true,
+                            "drafter_active": true,
+                            "drafter_kind": "dflash2_nano",
+                            "drafter_adapter": info,
+                        }))
                     }
                     Some(p) => {
                         engine.unload_dflash2();
+                        *metrics.drafter_adapter.lock().unwrap() = None;
                         drafter.lock().unwrap().reload(Some(p))
+                    }
+                    None if engine.has_dflash2() => {
+                        let info = engine.apply_dflash2_lora(None)?;
+                        *metrics.drafter_adapter.lock().unwrap() = info.clone();
+                        Ok(json!({
+                            "ok": true,
+                            "drafter_active": true,
+                            "drafter_kind": "dflash2_nano",
+                            "drafter_adapter": info,
+                        }))
                     }
                     None => {
                         engine.unload_dflash2();
-                        drafter.lock().unwrap().reload(None)
+                        *metrics.drafter_adapter.lock().unwrap() = None;
+                        let mut v = drafter.lock().unwrap().reload(None)?;
+                        if let Some(obj) = v.as_object_mut() {
+                            obj.insert("drafter_adapter".to_string(), Value::Null);
+                        }
+                        Ok(v)
                     }
                 }
             })();
@@ -2350,6 +2503,37 @@ fn handle_live_cmd(
             }
             batch_prime_slot.retain(|_, &mut s| active.iter().any(|l| l.slot == s));
             let _ = reply.send(cleared);
+        }
+    }
+}
+
+fn mock_reload_drafter(
+    path: Option<&Path>,
+    drafter: &Mutex<LearnedDrafterState>,
+    metrics: &SchedulerMetrics,
+) -> Result<Value> {
+    match path {
+        Some(p) if is_dflash2_lora_file(p) => {
+            let patch = DrafterLoraPatch::load(p)?;
+            *metrics.drafter_adapter.lock().unwrap() = Some(patch.info.clone());
+            Ok(json!({
+                "ok": true,
+                "drafter_active": true,
+                "drafter_kind": "dflash2_nano",
+                "drafter_adapter": patch.info,
+            }))
+        }
+        Some(p) => {
+            *metrics.drafter_adapter.lock().unwrap() = None;
+            drafter.lock().unwrap().reload(Some(p))
+        }
+        None => {
+            *metrics.drafter_adapter.lock().unwrap() = None;
+            let mut v = drafter.lock().unwrap().reload(None)?;
+            if let Some(obj) = v.as_object_mut() {
+                obj.insert("drafter_adapter".to_string(), Value::Null);
+            }
+            Ok(v)
         }
     }
 }
@@ -2429,7 +2613,11 @@ fn run_mock_cpu_loop(
                                     let _ = reply.send(Ok(catalog.lock().unwrap().adapters.clone()));
                                 }
                                 SchedulerCmd::ReloadDrafter { path, reply } => {
-                                    let _ = reply.send(drafter.lock().unwrap().reload(path.as_deref()));
+                                    let _ = reply.send(mock_reload_drafter(
+                                        path.as_deref(),
+                                        &drafter,
+                                        &metrics,
+                                    ));
                                 }
                                 SchedulerCmd::ListPrefixes { reply } => {
                                     let _ = reply.send(Vec::new());
@@ -2739,7 +2927,7 @@ fn run_mock_cpu_loop(
                 let _ = reply.send(Ok(summaries));
             }
             SchedulerCmd::ReloadDrafter { path, reply } => {
-                let res = drafter.lock().unwrap().reload(path.as_deref());
+                let res = mock_reload_drafter(path.as_deref(), &drafter, &metrics);
                 let _ = reply.send(res);
             }
             SchedulerCmd::ListPrefixes { reply } => {

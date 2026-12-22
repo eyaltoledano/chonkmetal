@@ -7,7 +7,8 @@
 
 # Local research artifacts, traces, benchmarks, and model weights
 /research/
-/tools/
+/tools/*
+!/tools/train_dflash2_lora.py
 *.gguf
 *.safetensors
 *.bin

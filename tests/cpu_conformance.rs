@@ -1306,3 +1306,129 @@ async fn rejected_prefix_extensions_do_not_evict_the_original_handle() {
     assert_eq!(retry.status(), StatusCode::OK);
     assert_eq!(retry.headers()["x-q4-prefix"], id.as_str());
 }
+
+#[tokio::test]
+async fn dflash_record_toggle_and_lora_reload_contract_work_end_to_end() {
+    let app = build_mock_app(None, None);
+
+    // 1. Toggle .df2span replay recording live via POST /config/dflash-record.
+    let rec_on = app
+        .clone()
+        .oneshot(
+            Request::post("/config/dflash-record")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":true}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _, body) = read_json(rec_on).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["dflash_replay"]["enabled"], true);
+
+    let health_on = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (hst, _, hbody) = read_json(health_on).await;
+    assert_eq!(hst, StatusCode::OK);
+    assert_eq!(hbody["dflash_replay"]["enabled"], true);
+    assert!(hbody["drafter_adapter"].is_null());
+
+    // Turn recording back off cleanly.
+    let rec_off = app
+        .clone()
+        .oneshot(
+            Request::post("/config/dflash-record")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"enabled":false}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (_, _, off_body) = read_json(rec_off).await;
+    assert_eq!(off_body["dflash_replay"]["enabled"], false);
+
+    // 2. Write a synthetic KV-invariant rank-4 LoRA .safetensors and hot-reload it.
+    let tmp = std::env::temp_dir().join(format!(
+        "chonkmetal-http-lora-{}.safetensors",
+        std::process::id()
+    ));
+    let a_bytes = vec![0u8; 4 * 8 * 2]; // BF16 [4, 8]
+    let b_bytes = vec![0u8; 16 * 4 * 2]; // BF16 [16, 4]
+    let hdr = json!({
+        "__metadata__": {
+            "name": "repo-dream-lora",
+            "rank": "4",
+            "alpha": "8.0",
+            "scale": "2.0",
+            "base_al": "2.95",
+            "adapted_al": "3.45"
+        },
+        "layers.0.self_attn.q_proj.lora_a": {
+            "dtype": "BF16",
+            "shape": [4, 8],
+            "data_offsets": [0, a_bytes.len()]
+        },
+        "layers.0.self_attn.q_proj.lora_b": {
+            "dtype": "BF16",
+            "shape": [16, 4],
+            "data_offsets": [a_bytes.len(), a_bytes.len() + b_bytes.len()]
+        }
+    });
+    let hdr_bytes = serde_json::to_vec(&hdr).unwrap();
+    let mut raw = Vec::new();
+    raw.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+    raw.extend_from_slice(&hdr_bytes);
+    raw.extend_from_slice(&a_bytes);
+    raw.extend_from_slice(&b_bytes);
+    std::fs::write(&tmp, &raw).unwrap();
+
+    let rel_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/drafter/reload")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(json!({"path": tmp.display().to_string()}).to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (rst, _, rbody) = read_json(rel_resp).await;
+    assert_eq!(rst, StatusCode::OK, "reload failed: {rbody}");
+    assert_eq!(rbody["ok"], true);
+    assert_eq!(rbody["drafter_adapter"]["name"], "repo-dream-lora");
+    assert_eq!(rbody["drafter_adapter"]["rank"], 4);
+    assert_eq!(rbody["drafter_adapter"]["tensors_applied"], 1);
+    assert_eq!(rbody["drafter_adapter"]["kv_modified"], false);
+
+    // Health and metrics must both reflect the active drafter_adapter.
+    let health_lora = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (_, _, hlbody) = read_json(health_lora).await;
+    assert_eq!(hlbody["drafter_adapter"]["name"], "repo-dream-lora");
+    assert_eq!(hlbody["drafter_adapter"]["kv_modified"], false);
+
+    // 3. Revert to base cleanly with {"path": "base"}.
+    let rev_resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/drafter/reload")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(r#"{"path":"base"}"#))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (rvst, _, rvbody) = read_json(rev_resp).await;
+    assert_eq!(rvst, StatusCode::OK);
+    assert_eq!(rvbody["ok"], true);
+    assert!(rvbody["drafter_adapter"].is_null());
+
+    let _ = std::fs::remove_file(&tmp);
+}

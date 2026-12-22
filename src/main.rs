@@ -11,7 +11,7 @@ use para_core::{RawChatMessage, ReasoningEffort};
 use serde_json::Value;
 
 use chonkmetal::chat_protocol::{render_mistral_v15_prompt, ThinkBudgetStream};
-use chonkmetal::dflash2::DFlash2Config;
+use chonkmetal::dflash2::{default_drafter_adapter_path, DFlash2Config};
 use chonkmetal::model::ChonkEngine;
 use chonkmetal::scheduler::{SchedulerHandle, PREFILL_CHUNK};
 use chonkmetal::server::{build_chonk_router, ChonkBackend};
@@ -73,9 +73,15 @@ enum Commands {
         /// Optional learned DFlash2-Nano block drafter path (file or directory).
         #[arg(long)]
         drafter: Option<PathBuf>,
+        /// Optional KV-invariant DFlash2 LoRA `.safetensors` patch folded in-place on load.
+        #[arg(long)]
+        drafter_lora: Option<PathBuf>,
         /// Optional JSONL path for online speculative acceptance trace capture (Para Dreaming).
         #[arg(long)]
         trace_out: Option<PathBuf>,
+        /// Optional directory for `.df2span` tap replay capture (enables recording immediately).
+        #[arg(long)]
+        replay_dir: Option<PathBuf>,
         /// Disable 8-node branching tree speculation (fall back to linear MTP chain).
         #[arg(long, default_value_t = false)]
         no_tree_spec: bool,
@@ -202,7 +208,9 @@ async fn main() -> Result<()> {
             reasoning_effort,
             api_key,
             drafter,
+            drafter_lora,
             trace_out,
+            replay_dir,
             no_tree_spec,
             suffix_trie,
             mtp_shortlist,
@@ -227,7 +235,9 @@ async fn main() -> Result<()> {
                 reasoning_effort,
                 api_key.or_else(|| std::env::var("CHONKMETAL_API_KEY").ok()),
                 drafter,
+                drafter_lora,
                 trace_out,
+                replay_dir,
                 !no_tree_spec,
                 suffix_trie,
                 mtp_shortlist,
@@ -414,7 +424,9 @@ async fn cmd_serve(
     reasoning_effort: String,
     api_key: Option<String>,
     drafter: Option<PathBuf>,
+    drafter_lora: Option<PathBuf>,
     trace_out: Option<PathBuf>,
+    replay_dir: Option<PathBuf>,
     tree_spec_active: bool,
     suffix_trie: Option<PathBuf>,
     mtp_shortlist: Option<PathBuf>,
@@ -457,6 +469,10 @@ async fn cmd_serve(
     if let Some(ref dp) = drafter {
         if DFlash2Config::is_dflash2_dir(dp) {
             engine.load_dflash2(dp)?;
+            let auto_lora = drafter_lora.or_else(default_drafter_adapter_path);
+            if let Some(ref lp) = auto_lora {
+                engine.apply_dflash2_lora(Some(lp))?;
+            }
         }
     }
     let eff_mtp = if engine.weights.mtp.is_some() {
@@ -492,6 +508,7 @@ async fn cmd_serve(
         tree_spec_active,
         drafter,
         trace_out,
+        replay_dir,
         static_trie,
     ));
     let backend = Arc::new(ChonkBackend::new(

@@ -5,6 +5,7 @@ pub mod ane;
 pub mod chat_protocol;
 pub mod config;
 pub mod dflash2;
+pub mod dflash2_replay;
 pub mod drafter;
 pub mod lora;
 pub mod metal;

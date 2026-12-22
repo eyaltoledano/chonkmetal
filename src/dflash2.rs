@@ -9,12 +9,14 @@
 //! - GPU `CandidateSelector` (`rank=256`, `top_k=32`) best-first tree builder (`<= 15` draft nodes + root = 16!)
 //! - 100% lossless verification against exact target trunk (`forward_trunk_tree`).
 
-use std::path::Path;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use bytemuck::{Pod, Zeroable};
-use half::bf16;
+use half::{bf16, f16};
+use para_core::DrafterAdapterInfo;
 use serde_json::Value;
 
 use crate::config::NemoChonkConfig;
@@ -513,6 +515,246 @@ fn copy_bf16_shared(
     ctx.alloc_shared_bytes(raw)
 }
 
+// ----------------------------------------------------------------------------
+// KV-Invariant Online LoRA Patch (`W_eff = W_base + scale * B @ A`)
+// ----------------------------------------------------------------------------
+
+/// One rank-`r` LoRA weight pair (`A: [r, in_dim]`, `B: [out_dim, r]`) folded in-place
+/// into base BF16 weights before Q4_G64 / Q8_G64 / BF16 upload (`0.00 ms` runtime overhead).
+#[derive(Debug, Clone)]
+pub struct DrafterLoraPair {
+    pub a: Vec<f32>,
+    pub b: Vec<f32>,
+    pub rank: usize,
+    pub out_dim: usize,
+    pub in_dim: usize,
+    pub scale: f32,
+}
+
+/// Parsed DFlash2 LoRA adapter safetensors patch matching the `q4metal` / `paracode` contract.
+#[derive(Debug, Clone)]
+pub struct DrafterLoraPatch {
+    pub pairs: HashMap<String, DrafterLoraPair>,
+    pub info: DrafterAdapterInfo,
+}
+
+fn normalize_drafter_stem(weight_key: &str) -> String {
+    let s = weight_key.strip_prefix("model.").unwrap_or(weight_key);
+    s.strip_suffix(".weight").unwrap_or(s).to_string()
+}
+
+fn decode_tensor_f32(raw: &[u8], dtype: DType, count: usize) -> Result<Vec<f32>> {
+    ensure!(
+        raw.len() == count * dtype.elem_size(),
+        "LoRA tensor byte length mismatch: got {}, expected {}",
+        raw.len(),
+        count * dtype.elem_size()
+    );
+    let mut out = Vec::with_capacity(count);
+    match dtype {
+        DType::F32 => {
+            for ch in raw.chunks_exact(4) {
+                out.push(f32::from_le_bytes([ch[0], ch[1], ch[2], ch[3]]));
+            }
+        }
+        DType::BF16 => {
+            for ch in raw.chunks_exact(2) {
+                let bits = u16::from_le_bytes([ch[0], ch[1]]);
+                out.push(f32::from_bits((bits as u32) << 16));
+            }
+        }
+        DType::F16 => {
+            for ch in raw.chunks_exact(2) {
+                let bits = u16::from_le_bytes([ch[0], ch[1]]);
+                out.push(f16::from_bits(bits).to_f32());
+            }
+        }
+        other => bail!("unsupported DFlash2 LoRA dtype {other:?} (expected F32/F16/BF16)"),
+    }
+    Ok(out)
+}
+
+impl DrafterLoraPatch {
+    pub fn load(path: &Path) -> Result<Self> {
+        let sf = SafetensorsFile::open(path)
+            .with_context(|| format!("failed to open DFlash2 LoRA {}", path.display()))?;
+        ensure!(
+            !sf.tensors.is_empty(),
+            "DFlash2 LoRA {} contains zero tensors",
+            path.display()
+        );
+
+        let meta_str = |k: &str| -> Option<String> { sf.metadata.get(k).cloned() };
+        let explicit_scale = meta_str("scale")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let meta_alpha = meta_str("alpha")
+            .and_then(|s| s.parse::<f32>().ok())
+            .filter(|v| v.is_finite() && *v > 0.0);
+        let base_al = meta_str("base_al").and_then(|s| s.parse::<f64>().ok());
+        let adapted_al = meta_str("adapted_al").and_then(|s| s.parse::<f64>().ok());
+        let name = meta_str("name").unwrap_or_else(|| {
+            path.file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("dflash2-lora")
+                .to_string()
+        });
+
+        let mut raw_a: HashMap<String, (Vec<f32>, usize, usize)> = HashMap::new();
+        let mut raw_b: HashMap<String, (Vec<f32>, usize, usize)> = HashMap::new();
+        for (k, info) in &sf.tensors {
+            if info.shape.len() != 2 {
+                continue;
+            }
+            let d0 = info.shape[0];
+            let d1 = info.shape[1];
+            let norm_k = k.strip_prefix("model.").unwrap_or(k);
+            if let Some(stem) = norm_k.strip_suffix(".lora_a") {
+                let (_, raw) = sf.bytes(k)?;
+                let vals = decode_tensor_f32(raw, info.dtype, d0 * d1)?;
+                raw_a.insert(stem.to_string(), (vals, d0, d1));
+            } else if let Some(stem) = norm_k.strip_suffix(".lora_b") {
+                let (_, raw) = sf.bytes(k)?;
+                let vals = decode_tensor_f32(raw, info.dtype, d0 * d1)?;
+                raw_b.insert(stem.to_string(), (vals, d0, d1));
+            }
+        }
+
+        let mut rank = 0usize;
+        for &(_, r_a, _) in raw_a.values() {
+            if rank == 0 {
+                rank = r_a;
+            }
+        }
+        let scale = explicit_scale
+            .or_else(|| meta_alpha.map(|a| if rank > 0 { a / rank as f32 } else { a }))
+            .unwrap_or(1.0);
+
+        let mut pairs = HashMap::new();
+        let mut kv_modified = false;
+        for (stem, (a, r_a, in_dim)) in raw_a {
+            let Some((b, out_dim, r_b)) = raw_b.remove(&stem) else {
+                bail!("DFlash2 LoRA missing lora_b for '{stem}'");
+            };
+            ensure!(
+                r_a == r_b && r_a > 0 && out_dim > 0 && in_dim > 0,
+                "DFlash2 LoRA shape/rank mismatch for '{stem}': A=[{r_a}, {in_dim}], B=[{out_dim}, {r_b}]"
+            );
+            if stem == "fc" || stem.ends_with(".k_proj") || stem.ends_with(".v_proj") {
+                kv_modified = true;
+            }
+            pairs.insert(
+                stem,
+                DrafterLoraPair {
+                    a,
+                    b,
+                    rank: r_a,
+                    out_dim,
+                    in_dim,
+                    scale,
+                },
+            );
+        }
+        ensure!(
+            !pairs.is_empty(),
+            "DFlash2 LoRA {} contains no lora_a/lora_b pairs",
+            path.display()
+        );
+
+        let info = DrafterAdapterInfo {
+            path: path.display().to_string(),
+            name,
+            rank,
+            scale,
+            tensors_applied: pairs.len(),
+            kv_modified,
+            base_al,
+            adapted_al,
+        };
+        Ok(Self { pairs, info })
+    }
+
+    #[inline]
+    pub fn get_for_weight(&self, weight_key: &str) -> Option<&DrafterLoraPair> {
+        let stem = normalize_drafter_stem(weight_key);
+        self.pairs.get(&stem)
+    }
+}
+
+/// Returns true if `path` is a DFlash2 LoRA `.safetensors` patch (contains `.lora_a`/`.lora_b`,
+/// not a full `DFlash2DraftModel` checkpoint containing `fc.weight`).
+pub fn is_dflash2_lora_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(sf) = SafetensorsFile::open(path) else {
+        return false;
+    };
+    let has_full = sf
+        .tensors
+        .keys()
+        .any(|k| k == "fc.weight" || k == "model.fc.weight");
+    if has_full {
+        return false;
+    }
+    let has_a = sf.tensors.keys().any(|k| k.ends_with(".lora_a"));
+    let has_b = sf.tensors.keys().any(|k| k.ends_with(".lora_b"));
+    has_a && has_b
+}
+
+/// Default auto-discovered DFlash2 LoRA adapter path (`CHONKMETAL_DRAFTER_ADAPTER` or
+/// `~/.chonkmetal/drafter/active.safetensors`). Returns `None` if explicitly disabled (`none`/`base`/`0`).
+pub fn default_drafter_adapter_path() -> Option<PathBuf> {
+    if let Ok(env_val) = std::env::var("CHONKMETAL_DRAFTER_ADAPTER") {
+        let trimmed = env_val.trim();
+        if trimmed.is_empty()
+            || trimmed.eq_ignore_ascii_case("none")
+            || trimmed.eq_ignore_ascii_case("base")
+            || trimmed == "0"
+        {
+            return None;
+        }
+        let p = PathBuf::from(trimmed);
+        return p.is_file().then_some(p);
+    }
+    let home = std::env::var("HOME").ok()?;
+    let candidate = PathBuf::from(home)
+        .join(".chonkmetal")
+        .join("drafter")
+        .join("active.safetensors");
+    candidate.is_file().then_some(candidate)
+}
+
+/// Pure-CPU row fold: decodes a BF16 weight row and optionally adds `scale * (B[row] @ A)` in FP32.
+pub fn fold_bf16_row_with_lora(
+    base_bf16_row: &[u8],
+    lora: Option<(&DrafterLoraPair, usize)>,
+    out_f32: &mut [f32],
+) {
+    let in_dim = out_f32.len();
+    debug_assert_eq!(base_bf16_row.len(), in_dim * 2);
+    for (j, dst) in out_f32.iter_mut().enumerate() {
+        let off = j * 2;
+        let bits16 = u16::from_le_bytes([base_bf16_row[off], base_bf16_row[off + 1]]);
+        *dst = f32::from_bits((bits16 as u32) << 16);
+    }
+    if let Some((pair, local_row)) = lora {
+        let r = pair.rank;
+        let b_row = &pair.b[local_row * r..(local_row + 1) * r];
+        let scale = pair.scale;
+        for (k, &bk) in b_row.iter().enumerate() {
+            let coef = scale * bk;
+            if coef == 0.0 {
+                continue;
+            }
+            let a_row = &pair.a[k * in_dim..(k + 1) * in_dim];
+            for (dst, &aj) in out_f32.iter_mut().zip(a_row.iter()) {
+                *dst += coef * aj;
+            }
+        }
+    }
+}
+
 fn build_qlinear_from_bf16(
     ctx: &MetalContext,
     sf: &SafetensorsFile,
@@ -520,7 +762,18 @@ fn build_qlinear_from_bf16(
     in_dim: usize,
     bits: u8,
 ) -> Result<QLinear> {
-    let mut slices: Vec<&[u8]> = Vec::with_capacity(bases.len());
+    build_qlinear_from_bf16_with_lora(ctx, sf, bases, in_dim, bits, None)
+}
+
+fn build_qlinear_from_bf16_with_lora(
+    ctx: &MetalContext,
+    sf: &SafetensorsFile,
+    bases: &[&str],
+    in_dim: usize,
+    bits: u8,
+    lora: Option<&DrafterLoraPatch>,
+) -> Result<QLinear> {
+    let mut slices: Vec<(&[u8], Option<&DrafterLoraPair>)> = Vec::with_capacity(bases.len());
     let mut out_dim = 0usize;
     for b in bases {
         let key = lookup_name(sf, b)?;
@@ -530,14 +783,45 @@ fn build_qlinear_from_bf16(
             "DFlash2 linear {key:?} bad shape {:?} (expected [*, {in_dim}])",
             info.shape
         );
+        let pair = lora.and_then(|p| p.get_for_weight(b));
+        if let Some(p) = pair {
+            ensure!(
+                p.out_dim == info.shape[0] && p.in_dim == in_dim,
+                "DFlash2 LoRA shape mismatch for {b:?}: LoRA=[{}, {}] vs base=[{}, {in_dim}]",
+                p.out_dim,
+                p.in_dim,
+                info.shape[0]
+            );
+        }
         out_dim += info.shape[0];
-        slices.push(raw);
+        slices.push((raw, pair));
     }
 
+    let row_bytes = in_dim * 2;
+    let has_any_lora = slices.iter().any(|(_, p)| p.is_some());
+
     if bits == 16 {
-        let mut all = Vec::with_capacity(out_dim * in_dim * 2);
-        for s in &slices {
-            all.extend_from_slice(s);
+        let mut all = Vec::with_capacity(out_dim * row_bytes);
+        if !has_any_lora {
+            for (s, _) in &slices {
+                all.extend_from_slice(s);
+            }
+        } else {
+            let mut row_buf = vec![0.0f32; in_dim];
+            for &(s, pair) in &slices {
+                let n_rows = s.len() / row_bytes;
+                for r in 0..n_rows {
+                    let src = &s[r * row_bytes..(r + 1) * row_bytes];
+                    if let Some(p) = pair {
+                        fold_bf16_row_with_lora(src, Some((p, r)), &mut row_buf);
+                        for &v in &row_buf {
+                            all.extend_from_slice(&bf16::from_f32(v).to_le_bytes());
+                        }
+                    } else {
+                        all.extend_from_slice(src);
+                    }
+                }
+            }
         }
         let stage = ctx.alloc_shared_bytes(&all)?;
         let priv_buf = ctx.alloc_private(all.len())?;
@@ -560,12 +844,18 @@ fn build_qlinear_from_bf16(
 
     ensure!(in_dim % 64 == 0, "DFlash2 quantized linear in_dim {in_dim} not divisible by 64");
     let groups = in_dim / 64;
-    let row_bytes = in_dim * 2;
-    let mut row_ptrs: Vec<(usize, usize)> = Vec::with_capacity(out_dim);
-    for &sl in &slices {
+    // `(src_ptr, src_len, pair_ptr_or_null, local_row)`
+    let mut row_ptrs: Vec<(usize, usize, usize, usize)> = Vec::with_capacity(out_dim);
+    for &(sl, pair) in &slices {
         let n_rows = sl.len() / row_bytes;
+        let pair_addr = pair.map_or(0usize, |p| p as *const DrafterLoraPair as usize);
         for r in 0..n_rows {
-            row_ptrs.push((unsafe { sl.as_ptr().add(r * row_bytes) } as usize, row_bytes));
+            row_ptrs.push((
+                unsafe { sl.as_ptr().add(r * row_bytes) } as usize,
+                row_bytes,
+                pair_addr,
+                r,
+            ));
         }
     }
 
@@ -577,7 +867,7 @@ fn build_qlinear_from_bf16(
 
     let n_threads = 8usize.min(out_dim.max(1));
     let chunk_rows = out_dim.div_ceil(n_threads);
-    let row_ptrs_ref: &[(usize, usize)] = &row_ptrs;
+    let row_ptrs_ref: &[(usize, usize, usize, usize)] = &row_ptrs;
     let q_max: f32 = if bits == 4 { 15.0 } else { 255.0 };
 
     std::thread::scope(|scope| {
@@ -590,9 +880,22 @@ fn build_qlinear_from_bf16(
             let r0 = ti * chunk_rows;
             let nr = wc.len() / words_per_row;
             scope.spawn(move || {
+                let mut folded = if has_any_lora {
+                    vec![0.0f32; in_dim]
+                } else {
+                    Vec::new()
+                };
                 for lr in 0..nr {
-                    let (addr, len) = row_ptrs_ref[r0 + lr];
+                    let (addr, len, pair_addr, local_row) = row_ptrs_ref[r0 + lr];
                     let src = unsafe { core::slice::from_raw_parts(addr as *const u8, len) };
+                    let pair_opt = if pair_addr != 0 {
+                        Some((unsafe { &*(pair_addr as *const DrafterLoraPair) }, local_row))
+                    } else {
+                        None
+                    };
+                    if pair_opt.is_some() {
+                        fold_bf16_row_with_lora(src, pair_opt, &mut folded);
+                    }
                     let w_row = &mut wc[lr * words_per_row..(lr + 1) * words_per_row];
                     let s_row = &mut sc[lr * groups..(lr + 1) * groups];
                     let b_row = &mut bc[lr * groups..(lr + 1) * groups];
@@ -601,16 +904,29 @@ fn build_qlinear_from_bf16(
                         let mut vals = [0.0f32; 64];
                         let mut mn = f32::INFINITY;
                         let mut mx = f32::NEG_INFINITY;
-                        for (j, slot) in vals.iter_mut().enumerate() {
-                            let off = (base + j) * 2;
-                            let bits16 = u16::from_le_bytes([src[off], src[off + 1]]);
-                            let v = f32::from_bits((bits16 as u32) << 16);
-                            *slot = v;
-                            if v < mn {
-                                mn = v;
+                        if pair_opt.is_some() {
+                            for (j, slot) in vals.iter_mut().enumerate() {
+                                let v = folded[base + j];
+                                *slot = v;
+                                if v < mn {
+                                    mn = v;
+                                }
+                                if v > mx {
+                                    mx = v;
+                                }
                             }
-                            if v > mx {
-                                mx = v;
+                        } else {
+                            for (j, slot) in vals.iter_mut().enumerate() {
+                                let off = (base + j) * 2;
+                                let bits16 = u16::from_le_bytes([src[off], src[off + 1]]);
+                                let v = f32::from_bits((bits16 as u32) << 16);
+                                *slot = v;
+                                if v < mn {
+                                    mn = v;
+                                }
+                                if v > mx {
+                                    mx = v;
+                                }
                             }
                         }
                         let scale = ((mx - mn) / q_max).max(1e-12f32);
@@ -773,7 +1089,11 @@ impl Df2SlotCache {
 
 pub struct DFlash2Drafter {
     pub config: DFlash2Config,
+    pub base_st_path: PathBuf,
     pub quant_bits: u8,
+    pub fc_bits: u8,
+    pub active_lora: Option<DrafterAdapterInfo>,
+    pub conv_lora_active: bool,
     pub kernels: Df2Kernels,
     pub fc: QLinear,
     pub hidden_norm: Buffer,
@@ -786,6 +1106,8 @@ pub struct DFlash2Drafter {
     // Target tap capture buffer: [max_m, taps * hidden] BF16 (GPU-private)
     pub tap_buf: Buffer,
     pub tap_max_m: usize,
+    // Lazily-allocated shared readback buffer for `.df2span` replay capture (zero RAM when off!)
+    pub replay_stage: Option<(Buffer, usize)>,
     // Gather scratch for non-contiguous tree winning path rows
     pub gather_rows: Buffer, // Shared U32 [MAX_TREE_NODES]
     pub tap_gather: Buffer,  // Private BF16 [MAX_TREE_NODES, tap_width]
@@ -1008,7 +1330,12 @@ impl DFlash2Drafter {
             probs: ctx.alloc_shared(slots * 4)?,
             tree_parents: ctx.alloc_shared(n * 4)?,
             config: cfg,
+            base_st_path: st_path,
             quant_bits: bits,
+            fc_bits,
+            active_lora: None,
+            conv_lora_active: false,
+            replay_stage: None,
             kernels,
             fc,
             hidden_norm,
@@ -1019,6 +1346,154 @@ impl DFlash2Drafter {
             layers,
             slot_caches,
         })
+    }
+
+    /// Lazily allocate or grow the shared tap readback staging buffer (`rows * tap_width * 2` bytes).
+    pub fn ensure_replay_stage(&mut self, ctx: &MetalContext, min_rows: usize) -> Result<&Buffer> {
+        let need_rows = min_rows.max(256);
+        let needs_alloc = self
+            .replay_stage
+            .as_ref()
+            .is_none_or(|(_, cap)| *cap < need_rows);
+        if needs_alloc {
+            let bytes = need_rows * self.config.tap_width() * 2;
+            let buf = ctx.alloc_shared_uninit(bytes)?;
+            self.replay_stage = Some((buf, need_rows));
+        }
+        Ok(&self.replay_stage.as_ref().unwrap().0)
+    }
+
+    /// Fold a KV-invariant LoRA `.safetensors` patch in-place into base DFlash2 Metal buffers
+    /// (`W_eff = W_base + scale * B @ A`), or pass `None` to revert cleanly to base weights.
+    ///
+    /// Always re-reads unmodified base weights from `self.base_st_path` so repeated hot-reloads
+    /// accumulate zero quantization drift. When `kv_modified == false` (`fc`/`k_proj`/`v_proj`
+    /// untouched), all active `slot_caches` stay 100% valid across the reload!
+    pub fn apply_lora(
+        &mut self,
+        ctx: &MetalContext,
+        lora_path: Option<&Path>,
+    ) -> Result<Option<DrafterAdapterInfo>> {
+        let t0 = Instant::now();
+        let patch = match lora_path {
+            Some(p) => Some(DrafterLoraPatch::load(p)?),
+            None => None,
+        };
+        let sf = SafetensorsFile::open(&self.base_st_path).with_context(|| {
+            format!(
+                "failed to reopen base DFlash2 weights {}",
+                self.base_st_path.display()
+            )
+        })?;
+
+        let prev_kv_mod = self.active_lora.as_ref().is_some_and(|i| i.kv_modified);
+        let new_kv_mod = patch.as_ref().is_some_and(|p| p.info.kv_modified);
+        let prev_conv = self.conv_lora_active;
+        let new_conv = patch.as_ref().is_some_and(|p| {
+            p.pairs
+                .keys()
+                .any(|k| k.contains("attention_conv") || k.contains("mlp_conv"))
+        });
+
+        let h = self.config.hidden_size;
+        let qw = self.config.q_width();
+        let kvw = self.config.kv_width();
+        let bits = self.quant_bits;
+
+        if prev_kv_mod || new_kv_mod {
+            self.fc = build_qlinear_from_bf16_with_lora(
+                ctx,
+                &sf,
+                &["fc.weight"],
+                self.config.tap_width(),
+                self.fc_bits,
+                patch.as_ref(),
+            )?;
+        }
+
+        for i in 0..self.config.num_layers {
+            let p = format!("layers.{i}");
+            let q_k = format!("{p}.self_attn.q_proj.weight");
+            let k_k = format!("{p}.self_attn.k_proj.weight");
+            let v_k = format!("{p}.self_attn.v_proj.weight");
+            let o_k = format!("{p}.self_attn.o_proj.weight");
+            let g_k = format!("{p}.mlp.gate_proj.weight");
+            let u_k = format!("{p}.mlp.up_proj.weight");
+            let d_k = format!("{p}.mlp.down_proj.weight");
+
+            let qkv_fused = build_qlinear_from_bf16_with_lora(
+                ctx,
+                &sf,
+                &[&q_k, &k_k, &v_k],
+                h,
+                bits,
+                patch.as_ref(),
+            )?;
+            let kv_fused = slice_qlinear_rows(&qkv_fused, qw, 2 * kvw)?;
+
+            let layer = &mut self.layers[i];
+            layer.qkv_fused = qkv_fused;
+            layer.kv_fused = kv_fused;
+            layer.o_proj =
+                build_qlinear_from_bf16_with_lora(ctx, &sf, &[&o_k], qw, bits, patch.as_ref())?;
+            layer.gate_up_fused = build_qlinear_from_bf16_with_lora(
+                ctx,
+                &sf,
+                &[&g_k, &u_k],
+                h,
+                bits,
+                patch.as_ref(),
+            )?;
+            layer.down_proj = build_qlinear_from_bf16_with_lora(
+                ctx,
+                &sf,
+                &[&d_k],
+                self.config.intermediate_size,
+                bits,
+                patch.as_ref(),
+            )?;
+
+            if prev_conv || new_conv {
+                let ac_k = format!("{p}.attention_conv.kernel_projection.weight");
+                let mc_k = format!("{p}.mlp_conv.kernel_projection.weight");
+                layer.attn_conv_proj =
+                    build_qlinear_from_bf16_with_lora(ctx, &sf, &[&ac_k], h, bits, patch.as_ref())?;
+                layer.mlp_conv_proj =
+                    build_qlinear_from_bf16_with_lora(ctx, &sf, &[&mc_k], h, bits, patch.as_ref())?;
+            }
+        }
+
+        if prev_kv_mod || new_kv_mod {
+            for sc in &mut self.slot_caches {
+                sc.clear();
+            }
+        }
+
+        self.conv_lora_active = new_conv;
+        self.active_lora = patch.map(|p| p.info);
+
+        match &self.active_lora {
+            Some(info) => {
+                eprintln!(
+                    "[chonkmetal-dflash2] folded LoRA '{}' ({} tensors, rank={}, scale={:.2}, kv_modified={}) in {:.2}s",
+                    info.name,
+                    info.tensors_applied,
+                    info.rank,
+                    info.scale,
+                    info.kv_modified,
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+            None => {
+                eprintln!(
+                    "[chonkmetal-dflash2] reverted to base weights ({}) in {:.2}s",
+                    self.base_st_path.display(),
+                    t0.elapsed().as_secs_f64()
+                );
+            }
+        }
+
+        Ok(self.active_lora.clone())
     }
 
     pub fn reset_slot(&mut self, slot: usize) {
@@ -1783,5 +2258,126 @@ mod tests {
         assert_eq!(tree.topology.parent_idx[7], 6);
         assert_eq!(tree.topology.parent_idx[8], 7);
         assert_eq!(tree.topology.depths[8], 5);
+    }
+
+    fn write_test_safetensors(
+        path: &Path,
+        meta: &[(&str, &str)],
+        tensors: &[(&str, &str, &[usize], &[u8])],
+    ) {
+        let mut hdr = serde_json::Map::new();
+        let mut m = serde_json::Map::new();
+        for &(k, v) in meta {
+            m.insert(k.to_string(), Value::String(v.to_string()));
+        }
+        hdr.insert("__metadata__".to_string(), Value::Object(m));
+        let mut offset = 0usize;
+        for &(name, dtype, shape, raw) in tensors {
+            let end = offset + raw.len();
+            hdr.insert(
+                name.to_string(),
+                serde_json::json!({
+                    "dtype": dtype,
+                    "shape": shape,
+                    "data_offsets": [offset, end],
+                }),
+            );
+            offset = end;
+        }
+        let hdr_bytes = serde_json::to_vec(&Value::Object(hdr)).unwrap();
+        let mut out = Vec::with_capacity(8 + hdr_bytes.len() + offset);
+        out.extend_from_slice(&(hdr_bytes.len() as u64).to_le_bytes());
+        out.extend_from_slice(&hdr_bytes);
+        for &(_, _, _, raw) in tensors {
+            out.extend_from_slice(raw);
+        }
+        std::fs::write(path, out).unwrap();
+    }
+
+    #[test]
+    fn drafter_lora_patch_parses_kv_invariant_and_folds_exact_delta() {
+        let tmp = std::env::temp_dir().join(format!(
+            "chonkmetal-df2-lora-test-{}.safetensors",
+            std::process::id()
+        ));
+        // rank=2, in_dim=4, out_dim=3, scale=2.0
+        let a_f32: [f32; 8] = [
+            1.0, -2.0, 0.5, 4.0, // row 0
+            -1.0, 3.0, 2.0, 0.25, // row 1
+        ];
+        let b_f32: [f32; 6] = [
+            0.5, -0.25, // out 0
+            1.0, 2.0, // out 1
+            0.0, 0.0, // out 2
+        ];
+        let a_bf16: Vec<u8> = a_f32
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let b_bf16: Vec<u8> = b_f32
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+
+        write_test_safetensors(
+            &tmp,
+            &[
+                ("name", "repo-speed-lora"),
+                ("rank", "2"),
+                ("alpha", "4.0"),
+                ("scale", "2.0"),
+                ("base_al", "2.95"),
+                ("adapted_al", "3.42"),
+            ],
+            &[
+                ("layers.0.self_attn.q_proj.lora_a", "BF16", &[2, 4], &a_bf16),
+                ("layers.0.self_attn.q_proj.lora_b", "BF16", &[3, 2], &b_bf16),
+            ],
+        );
+
+        assert!(is_dflash2_lora_file(&tmp));
+        let patch = DrafterLoraPatch::load(&tmp).unwrap();
+        assert!(!patch.info.kv_modified);
+        assert_eq!(patch.info.tensors_applied, 1);
+        assert_eq!(patch.info.rank, 2);
+        assert!((patch.info.scale - 2.0).abs() < 1e-6);
+        assert_eq!(patch.info.name, "repo-speed-lora");
+        assert_eq!(patch.info.base_al, Some(2.95));
+        assert_eq!(patch.info.adapted_al, Some(3.42));
+
+        let pair = patch
+            .get_for_weight("layers.0.self_attn.q_proj.weight")
+            .unwrap();
+        assert!(patch
+            .get_for_weight("layers.0.self_attn.k_proj.weight")
+            .is_none());
+
+        // Base row 1: [10.0, -5.0, 0.25, 1.0]
+        let base_f32 = [10.0f32, -5.0, 0.25, 1.0];
+        let base_bf16: Vec<u8> = base_f32
+            .iter()
+            .flat_map(|&v| bf16::from_f32(v).to_le_bytes())
+            .collect();
+        let mut folded = [0.0f32; 4];
+        fold_bf16_row_with_lora(&base_bf16, Some((pair, 1)), &mut folded);
+        // Expected: base + 2.0 * (1.0 * a[0] + 2.0 * a[1])
+        // a[0] + 2*a[1] = [-1.0, 4.0, 4.5, 4.5] -> *2 = [-2.0, 8.0, 9.0, 9.0]
+        let expected = [8.0f32, 3.0, 9.25, 10.0];
+        for (got, exp) in folded.iter().zip(expected.iter()) {
+            assert!((got - exp).abs() < 1e-4, "got {got} vs exp {exp}");
+        }
+
+        // k_proj LoRA must set kv_modified = true
+        write_test_safetensors(
+            &tmp,
+            &[("scale", "1.0")],
+            &[
+                ("layers.0.self_attn.k_proj.lora_a", "BF16", &[2, 4], &a_bf16),
+                ("layers.0.self_attn.k_proj.lora_b", "BF16", &[3, 2], &b_bf16),
+            ],
+        );
+        let kv_patch = DrafterLoraPatch::load(&tmp).unwrap();
+        assert!(kv_patch.info.kv_modified);
+        let _ = std::fs::remove_file(&tmp);
     }
 }
