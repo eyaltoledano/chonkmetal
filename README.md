@@ -56,7 +56,7 @@ Measured head-to-head on the exact same `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4
 | Long-Context Recall (real code, 64K to 523K) | n/a | n/a | **12/12 exact** (`63.0 GB` RAM at 523K) | n/a |
 | Multi-Turn Prefix Cache Hit (9.2K prompt) | n/a | n/a | **99.4% to 99.7%** (`14x` to `21x` faster TTFT) | n/a |
 
-> **Exact Lossless vs `--turbo`:** Default `chonkmetal` (native MTP-3 + lossless 16K coding shortlist + BurstEdit + Apple Neural Engine prefill) is 100% exact lossless (token-identical greedy parity vs unfused serial M=1) and is the fastest general-purpose configuration. Opt-in `--turbo` (`SafeHighK 10/4/3/2` on speculative draft rows while keeping anchor token `m=0` exact top-10) trades slight draft approximation for higher solo throughput and is disabled by default. External DFlash2 drafters (`--drafter <DIR>`) are also supported natively for custom-trained high-acceptance drafters.
+> **Exact Lossless vs `--turbo` vs Coding DFlash2 (`--drafter`):** Default `chonkmetal` (native MTP-3 + lossless 16K coding shortlist + BurstEdit + Apple Neural Engine prefill) is 100% exact lossless (token-identical greedy parity vs unfused serial M=1). Adding the coding-specialized [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code) drafter (`--drafter <DIR>`, default `TREE_6` / 5 drafted nodes) stays 100% lossless (`0` greedy parity mismatches) while pushing solo Rust coding to **`136.6 tok/s`** (`2.95x` AL on `TREE_6`, `3.26x` AL on `TREE_8`, beating stock TensorFold DFlash2 across every tree width), beating native MTP-3 by `+8.3%` median (`+12.8%` peak) on matched 4-slot solo coding, and raising acceptance on unseen multi-turn coding repositories by `+18.7%` (`2.87x -> 3.40x` `TREE_8` AL). Opt-in `--turbo` (`SafeHighK 10/4/3/2` on speculative draft rows while keeping anchor token `m=0` exact top-10) trades slight draft approximation for higher solo throughput and is disabled by default.
 
 ## Source Layout
 
@@ -108,7 +108,7 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
   --reasoning-effort low
 ```
 
-Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags.
+Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. For the coding-specialized lossless DFlash2 drafter, add `--drafter /path/to/NemoChonk-Nano-95B-A7B-DFlash2-Code` (omit `--no-tree-spec` to enable default `TREE_6` tree drafting).
 
 ## License
 

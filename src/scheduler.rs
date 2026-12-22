@@ -1347,7 +1347,7 @@ fn run_live_engine_loop(
                     let env_nodes: usize = std::env::var("CHONKMETAL_DF2_MAX_NODES")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
-                        .unwrap_or(7)
+                        .unwrap_or(5)
                         .clamp(3, MAX_TREE_NODES - 1);
                     let max_draft = env_nodes.min(max_rem).min(trunk_rem.saturating_sub(1));
                     let (abs_start, abs_rows) = match lane.df2_pending_absorb.take() {
