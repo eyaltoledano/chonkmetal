@@ -244,6 +244,8 @@ impl ParaBackend for ChonkBackend {
             "gdp_layers": self.scheduler.config.num_gdp_layers(),
             "prefix_forks": self.scheduler.metrics.prefix_forks.load(Ordering::Relaxed),
             "last_prefix_fork_ms": *self.scheduler.metrics.last_fork_ms.lock().unwrap(),
+            "l2_capsules": self.scheduler.metrics.l2_files.load(Ordering::Relaxed),
+            "l2_hits": self.scheduler.metrics.l2_hits.load(Ordering::Relaxed),
         })
     }
 
@@ -407,6 +409,10 @@ impl ParaBackend for ChonkBackend {
             };
             let stop_strings = req.stop.map(|s| s.into_vec()).unwrap_or_default();
 
+            let allow_tools = req.tools.as_ref().is_some_and(|t| !t.is_empty())
+                && req.tool_choice.as_ref().and_then(|v| v.as_str()) != Some("none");
+            let record_dflash = req.record_dflash;
+            let cache_history = req.cache_history;
             let (tx, rx) = tokio_mpsc::unbounded_channel();
             self.scheduler
                 .cmd_tx
@@ -417,6 +423,9 @@ impl ParaBackend for ChonkBackend {
                     max_tokens,
                     reasoning_budget,
                     preclosed_think,
+                    allow_tools,
+                    record_dflash,
+                    cache_history,
                     sample,
                     stop_strings,
                     adapters,
@@ -535,6 +544,9 @@ impl ParaBackend for ChonkBackend {
         };
         let stop_strings = lane.stop.map(|s| s.into_vec()).unwrap_or_default();
 
+        let lane_tools = lane.tools.as_deref().or(req.tools.as_deref());
+        let allow_tools = lane_tools.is_some_and(|t| !t.is_empty());
+        let record_dflash = req.record_dflash;
         let (tx, rx) = tokio_mpsc::unbounded_channel();
         self.scheduler
             .cmd_tx
@@ -545,6 +557,9 @@ impl ParaBackend for ChonkBackend {
                 max_tokens,
                 reasoning_budget,
                 preclosed_think,
+                allow_tools,
+                record_dflash,
+                cache_history: false,
                 sample,
                 stop_strings,
                 adapters,

@@ -450,7 +450,15 @@ async fn cmd_serve(
     });
     let tok = Arc::new(TekkenTokenizer::from_dir(&model)?);
     let t0 = Instant::now();
-    let mut engine = ChonkEngine::load(&model, adapters.as_deref(), slots, context)?;
+    let skip_mtp_kv_pool = drafter.as_deref().is_some_and(DFlash2Config::is_dflash2_dir)
+        && std::env::var_os("CHONKMETAL_PRIME_MTP_WITH_DF2").is_none();
+    let mut engine = ChonkEngine::load_with_options(
+        &model,
+        adapters.as_deref(),
+        slots,
+        context,
+        skip_mtp_kv_pool,
+    )?;
     if let Some(ref mp) = mtp_weights {
         let n = engine.apply_mtp_override(mp)?;
         eprintln!(
@@ -484,7 +492,7 @@ async fn cmd_serve(
     {
         let empty: Vec<&[(usize, f32)]> = vec![&[]; 1];
         let _ = engine.forward_trunk(&[1], &[0], 1, false, &empty);
-        if engine.weights.mtp.is_some() {
+        if engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp() {
             let _ = engine.forward_mtp_prime_one_from_last_h(0, 1);
         }
         let _ = engine.reset_slot_all(0);

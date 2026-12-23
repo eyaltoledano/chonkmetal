@@ -1432,3 +1432,98 @@ async fn dflash_record_toggle_and_lora_reload_contract_work_end_to_end() {
 
     let _ = std::fs::remove_file(&tmp);
 }
+
+#[tokio::test]
+async fn code_only_lanes_suppress_tool_calls_and_record_dflash_and_kv_cache_contract() {
+    // Model emits raw [TOOL_CALLS] tokens even when tools are omitted or tool_choice="none".
+    let script = Arc::new(|_req: &ScheduledRequest, tok: &TekkenTokenizer| -> Vec<u32> {
+        let mut out = vec![tok.special.tool_calls];
+        out.extend(tok.encode_ordinary("read_file"));
+        out.push(tok.special.args);
+        out.extend(tok.encode_ordinary("{\"path\":\"src/lib.rs\"}"));
+        out.push(tok.special.eos);
+        out
+    });
+    let app = build_mock_app(None, Some(script));
+
+    // 1. Code-only /v1/chat/completions (no tools) with record_dflash: false -> never finish_reason="tool_calls"
+    let no_tools_req = json!({
+        "messages": [{"role": "user", "content": "Return raw Rust code only"}],
+        "record_dflash": false,
+        "stream": false
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(no_tools_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _, body) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK, "code-only request failed: {body}");
+    assert_ne!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert!(
+        body["choices"][0]["message"]["tool_calls"].is_null(),
+        "code-only lane must not emit tool_calls: {body}"
+    );
+
+    // 2. Explicit tool_choice: "none" with tools present -> also never emits tool_calls
+    let none_tools_req = json!({
+        "messages": [{"role": "user", "content": "Return raw Rust code only"}],
+        "tools": [{"type": "function", "function": {"name": "read_file"}}],
+        "tool_choice": "none",
+        "record_dflash": false,
+        "stream": false
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(none_tools_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _, body) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK, "tool_choice=none request failed: {body}");
+    assert_ne!(body["choices"][0]["finish_reason"], "tool_calls");
+    assert!(
+        body["choices"][0]["message"]["tool_calls"].is_null(),
+        "tool_choice=none must suppress tool_calls: {body}"
+    );
+
+    // 3. /v1/fork_batch accepts record_dflash: false cleanly
+    let fb_req = json!({
+        "prefix_messages": [{"role": "user", "content": "Shared context"}],
+        "record_dflash": false,
+        "lanes": [{"id": "l0", "prompt": "Code only"}]
+    });
+    let resp = app
+        .clone()
+        .oneshot(
+            Request::post("/v1/fork_batch")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(fb_req.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let (st, _, body) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK, "fork_batch with record_dflash=false failed: {body}");
+    assert_ne!(body["lanes"][0]["finish_reason"], "tool_calls");
+
+    // 4. /v1/kv-cache exposes l2_capsules and l2_hits counters
+    let resp = app
+        .clone()
+        .oneshot(Request::get("/v1/kv-cache").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (st, _, kv) = read_json(resp).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(kv["l2_capsules"].is_u64(), "expected l2_capsules in /v1/kv-cache: {kv}");
+    assert!(kv["l2_hits"].is_u64(), "expected l2_hits in /v1/kv-cache: {kv}");
+}

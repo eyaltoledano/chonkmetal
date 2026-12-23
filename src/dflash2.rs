@@ -86,6 +86,21 @@ impl DFlash2Config {
         }
     }
 
+    /// Runtime attention window span for `layer`, allowing `CHONKMETAL_DF2_GLOBAL_WINDOW`
+    /// (`256..=16384`) to cap Layer 4 NoPE attention without shrinking the underlying KV ring.
+    pub fn effective_layer_span(&self, layer: usize) -> usize {
+        let base = self.layer_span(layer);
+        if self.is_global_layer[layer] {
+            std::env::var("CHONKMETAL_DF2_GLOBAL_WINDOW")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .map(|w| w.clamp(256, base))
+                .unwrap_or(base)
+        } else {
+            base
+        }
+    }
+
     pub fn layer_ring(&self, layer: usize) -> usize {
         let raw = self.layer_span(layer) + self.block_size;
         raw.div_ceil(128) * 128
@@ -431,6 +446,7 @@ pub struct Df2Kernels {
     pub gdc_finish_add_norm: Kernel,
     pub prep_qkv: Kernel,
     pub attend_split: Kernel,
+    pub attend_split_r4: Kernel,
     pub attend_merge: Kernel,
     pub swiglu: Kernel,
     pub topk32_part: Kernel,
@@ -451,6 +467,7 @@ impl Df2Kernels {
             gdc_finish_add_norm: k("df2_gdc_finish_add_norm")?,
             prep_qkv: k("df2_prep_qkv")?,
             attend_split: k("df2_attend_split")?,
+            attend_split_r4: k("df2_attend_split_r4")?,
             attend_merge: k("df2_attend_merge")?,
             swiglu: k("df2_swiglu")?,
             topk32_part: k("df2_topk32_part")?,
@@ -1817,7 +1834,7 @@ impl DFlash2Drafter {
             pass.barrier();
 
             // 2c. Ring GQA attention (split-K across 256-key blocks; single-pass direct write when blocks==1)
-            let span = cfg.layer_span(i);
+            let span = cfg.effective_layer_span(i);
             let lo = (anchor_pos + 1).saturating_sub(span).max(sc.from);
             let first = lo / DF2_KEY_BLOCK;
             let blocks = (hi - 1) / DF2_KEY_BLOCK - first + 1;
@@ -1836,8 +1853,28 @@ impl DFlash2Drafter {
                 floor: sc.from as u32,
             };
             let g_ratio = cfg.num_heads / cfg.num_kv_heads;
+            let use_r4 = g_ratio == 4
+                && n % 4 == 0
+                && std::env::var_os("CHONKMETAL_NO_DF2_R4").is_none();
+            let (att_kern, att_grid) = if use_r4 {
+                (
+                    &self.kernels.attend_split_r4,
+                    Grid::Threadgroups {
+                        groups: (cfg.num_kv_heads, n / 4, blocks),
+                        tg: (32, 4, 1),
+                    },
+                )
+            } else {
+                (
+                    &self.kernels.attend_split,
+                    Grid::Threadgroups {
+                        groups: (cfg.num_kv_heads, n, blocks),
+                        tg: (32, g_ratio, 1),
+                    },
+                )
+            };
             pass.dispatch(
-                &self.kernels.attend_split,
+                att_kern,
                 &[
                     (self.q.as_ref(), 0),
                     (sc.k_rings[i].as_ref(), 0),
@@ -1848,10 +1885,7 @@ impl DFlash2Drafter {
                     (self.attn.as_ref(), 0),
                 ],
                 &[bytemuck::bytes_of(&aa)],
-                Grid::Threadgroups {
-                    groups: (cfg.num_kv_heads, n, blocks),
-                    tg: (32, g_ratio, 1),
-                },
+                att_grid,
             )?;
             pass.barrier();
             if blocks > 1 {

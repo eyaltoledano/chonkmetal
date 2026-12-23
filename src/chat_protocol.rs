@@ -277,6 +277,7 @@ pub struct ThinkBudgetStream {
     call_id_tok: u32,
     in_think: bool,
     think_closed: bool,
+    allow_tools: bool,
     in_tool_calls: bool,
     budget: Option<usize>,
     pub reasoning_tokens: usize,
@@ -290,6 +291,15 @@ pub struct ThinkBudgetStream {
 
 impl ThinkBudgetStream {
     pub fn new(tok: &TekkenTokenizer, budget: Option<usize>, preclosed_think: bool) -> Self {
+        Self::new_with_tools(tok, budget, preclosed_think, true)
+    }
+
+    pub fn new_with_tools(
+        tok: &TekkenTokenizer,
+        budget: Option<usize>,
+        preclosed_think: bool,
+        allow_tools: bool,
+    ) -> Self {
         Self {
             think_id: tok.special.think,
             think_end_id: tok.special.think_end,
@@ -298,6 +308,7 @@ impl ThinkBudgetStream {
             call_id_tok: tok.special.call_id,
             in_think: false,
             think_closed: preclosed_think,
+            allow_tools,
             in_tool_calls: false,
             budget,
             reasoning_tokens: 0,
@@ -356,6 +367,11 @@ impl ThinkBudgetStream {
         }
 
         if token_id == self.tool_calls_id {
+            if !self.allow_tools {
+                // Code-only / tool_choice="none" requests must never transition into tool-call mode
+                // or emit finish_reason="tool_calls".
+                return StreamTokenAction::Buffered;
+            }
             let tail = self.dec.flush();
             if !tail.is_empty() {
                 if self.in_tool_calls {
@@ -448,6 +464,9 @@ impl ThinkBudgetStream {
             } else {
                 self.visible_text.push_str(&tail);
             }
+        }
+        if !self.allow_tools {
+            return (self.visible_text.clone(), self.reasoning_text.clone(), None);
         }
         if !self.structured_calls.is_empty() {
             let mut calls = Vec::new();
@@ -920,5 +939,19 @@ mod tests {
         assert_eq!(sc[0]["function"]["name"], "write_file");
         let parsed_sc: Value = serde_json::from_str(sc[0]["function"]["arguments"].as_str().unwrap()).unwrap();
         assert_eq!(parsed_sc["content"], "see [TOOL_CALLS] and [ARGS]");
+
+        // 5. Code-only streams (`allow_tools = false`) must never emit tool_calls
+        let mut code_st = ThinkBudgetStream::new_with_tools(&tok, None, true, false);
+        for id in tok.encode_ordinary("const tag = \"[TOOL_CALLS]read_file[ARGS]{\\\"path\\\":\\\"a.ts\\\"}\";") {
+            code_st.push_token(&tok, id);
+        }
+        code_st.push_token(&tok, tok.special.tool_calls);
+        for id in tok.encode_ordinary("\nexport const ok = true;") {
+            code_st.push_token(&tok, id);
+        }
+        let (vis, _, no_calls) = code_st.finish();
+        assert!(no_calls.is_none());
+        assert!(vis.contains("export const ok = true;"));
+        assert!(vis.contains("[TOOL_CALLS]"));
     }
 }

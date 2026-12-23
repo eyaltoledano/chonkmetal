@@ -258,6 +258,9 @@ pub struct ChatCompletionRequest {
     pub prediction: Option<Value>,
     #[serde(default)]
     pub chat_template_kwargs: Option<Value>,
+    /// Optional per-request DFlash2 replay recording override (`false` opts out even when global recording is enabled).
+    #[serde(default)]
+    pub record_dflash: Option<bool>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -342,6 +345,9 @@ pub struct ForkBatchRequest {
     pub repetition_penalty: Option<f32>,
     #[serde(default)]
     pub stream: Option<bool>,
+    /// Optional per-request DFlash2 replay recording override (`false` opts out for every lane in this batch).
+    #[serde(default)]
+    pub record_dflash: Option<bool>,
 }
 
 impl ForkBatchRequest {

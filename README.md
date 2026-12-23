@@ -17,7 +17,7 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - **Apple Neural Engine (`_ANEClient`) Prefill Acceleration + Metal 3.2 Prefill Kernels**: 1-Phase Shortcut-MoE ANE prefill engine (`IOSurface` + `MTLSharedEvent` overlap across all 40 layers, zero weight changes), unlimited-`M` `moe_coalesce_experts` prefill bucketing, register-resident-Q `BK=32` MQA (`dsa_paged_attention_mqa16_bk32`), `simdgroup_matrix` (`steel64x64` / `quad_steel64x64`) GEMMs, and `32x32` tiled Lightning Indexer
   - **Full Speculative Acceptance Stack**:
     - Native MTP prompt priming and lossless multi-step verification (greedy and stochastic) with fused 1-CB async commit + MTP KV prime (`2` Metal CBs/round, `commandBufferWithUnretainedReferences`)
-    - Native pure-Rust Metal 3.2 `DFlash2` + `Tree-DFlash2` 5-layer block-diffusion drafter (`--drafter <DIR>`) with target block-readout tap absorption (`[0, 10, 19, 29, 39]`), hybrid sliding/global KV rings, GPU `CandidateSelector` tree walk (`up to 16 nodes`), and exact greedy/stochastic verification (`0` parity mismatches)
+    - Native pure-Rust Metal 3.2 `DFlash2` + `Tree-DFlash2` 5-layer block-diffusion drafter (`--drafter <DIR>`) with target block-readout tap absorption (`[0, 10, 19, 29, 39]`), 4-row cooperative-tile ring GQA attention (`16x` less drafter KV HBM bandwidth at 6K to 45K context), GPU `CandidateSelector` tree walk (`up to 16 nodes`), concurrency-adaptive multi-lane batched DFlash2 (`B=2..=4`), automatic MTP prefill/KV skip when active, and exact greedy/stochastic verification (`0` parity mismatches)
     - Constant-B adaptive 2-branch speculative tree (`M=4`, 1-pass `top2_margin_argmax` gate) recovering extra acceptance on uncertain step-1 drafts at zero extra verify width
     - Lossless coding-vocabulary shortlist option for SLC-hot MTP and DFlash2 drafting while trunk verification runs full 262,144 vocabulary
     - Wide `M=32` `BurstEdit` `SuffixDrafter` (up to `31` verbatim draft tokens, AIMD window adaptation, OpenAI `prediction` buffer support) + 16-node branching `SpecTree`
@@ -28,6 +28,7 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - Atomic copy-on-write refcounted paged DSA KV + Lightning Indexer cache (`64` tokens/page, `11.25 KB/token` across all 9 attention layers) shares all full prefix pages with O(1) refcount retains (`0` bytes copied) + single COW tail page blit
   - Single batched `MTLBlitCommandEncoder` clones all 32 GDP recurrent states (`28.4 MB` total, `<0.1 ms` GPU DMA on M4 Max)
   - Automatic prompt-end checkpointing and exact-match prefix reuse across multi-turn chats with thinking and tool-call turns
+  - Disk-backed L2 prefix cache (`~/.cache/chonkmetal/l2_prefix/*.ckl2`, 4 GiB LRU): automatically persists reusable system + tool prefixes and explicit `cache_history: true` multi-turn checkpoints (full GDP + paged DSA KV/indexer + DFlash2 rings), restoring 5.5K-token sessions in `~75 to 100 ms` across RAM eviction or server restarts (`55x to 73x` faster than cold prefill)
 - **4-Way Blended LoRA (`max_blend_slots: 4`)**:
   - Per-lane SGMV LoRA on KV-invariant projections (`o_proj`, `shared_experts.{w1,w2}`, `routed_expert_up_proj`)
   - Simultaneous multi-adapter weighted blends across concurrent `/v1/fork_batch` lanes plus phase-gated `think_lora_scale`
@@ -76,7 +77,7 @@ Measured head-to-head on the exact same `NemoChonk-Nano-95B-A7B-Preview-Q4-MXFP4
 | `build.rs` / `src/ane.rs` / `src/chonk_ane_bridge.{h,m}` | Native Apple Neural Engine (`_ANEClient` + `IOSurface` + `MTLSharedEvent`) 1-Phase Shortcut-MoE prefill bridge |
 | `src/kernels.metal` | Complete Metal 3.2 MSL shader library |
 | `src/metal.rs` | `objc2-metal` 3.2 runtime, compute passes + indirect dispatch, hardware blit encoders, pipeline cache |
-| `src/state.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork |
+| `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
 | `src/lora.rs` | Adapter loader, 4-way blend parser, per-lane SGMV Metal dispatcher |
 | `src/model.rs` | 40-layer trunk + MTP forward pass, rollback/compaction, sampler |
 | `src/scheduler.rs` | Continuous-batching multi-slot scheduler, multi-turn prefix cache, suffix + tree + multi-lane spec, CPU mock |

@@ -28,13 +28,13 @@ use crate::weights::{
 // Pure-CPU Reference Math (ZERO Metal/GPU calls - used by CPU test suite)
 // ============================================================================
 
-/// Active prefill chunk size (default 512, overridable via `CHONKMETAL_PREFILL_CHUNK=64..=2048`).
+/// Active prefill chunk size (default 1024, overridable via `CHONKMETAL_PREFILL_CHUNK=64..=2048`).
 pub fn prefill_chunk_size() -> usize {
     std::env::var("CHONKMETAL_PREFILL_CHUNK")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
         .map(|v| v.clamp(64, 2048))
-        .unwrap_or(512)
+        .unwrap_or(1024)
 }
 
 /// Concurrency-adaptive native MTP draft depth policy tuned for Apple Silicon bandwidth:
@@ -1132,13 +1132,23 @@ impl ChonkEngine {
         max_slots: usize,
         max_context: usize,
     ) -> Result<Self> {
+        Self::load_with_options(model_dir, adapters_dir, max_slots, max_context, false)
+    }
+
+    pub fn load_with_options(
+        model_dir: &Path,
+        adapters_dir: Option<&Path>,
+        max_slots: usize,
+        max_context: usize,
+        skip_mtp_kv_pool: bool,
+    ) -> Result<Self> {
         let ctx = MetalContext::new()?;
         let kernels = ChonkKernels::compile(&ctx)?;
         let weights = NemoChonkWeights::load(&ctx, model_dir)?;
         let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
-        let mtp_factor = 1 + usize::from(weights.mtp.is_some());
-        // Size physical KV pool for BOTH trunk and MTP sequences across ALL concurrent slots
-        // (plus headroom for COW tail pages and speculative verify bursts).
+        let mtp_factor = 1 + usize::from(weights.mtp.is_some() && !skip_mtp_kv_pool);
+        // Size physical KV pool for trunk (plus MTP when not replaced by DFlash2) across ALL slots
+        // with headroom for COW tail pages and speculative verify bursts.
         let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
         let state = GpuStatePool::new(&ctx, &weights.config, max_slots, max_context, max_phys_pages)?;
         let max_m = (max_slots * 4).max(prefill_chunk_size()).max(512);
@@ -1222,6 +1232,14 @@ impl ChonkEngine {
         self.dflash2.is_some()
     }
 
+    /// Returns true when the native DFlash2 drafter handles both solo (`TREE_6`) and multi-lane
+    /// (`B = 2..=4`) speculation, allowing prefill and suffix steps to skip unused MTP priming
+    /// and freeing 50% of the physical KV page pool (`CHONKMETAL_PRIME_MTP_WITH_DF2=1` overrides).
+    #[inline]
+    pub fn dflash2_replaces_mtp(&self) -> bool {
+        self.dflash2.is_some() && std::env::var_os("CHONKMETAL_PRIME_MTP_WITH_DF2").is_none()
+    }
+
     #[inline]
     pub fn dflash2_tap_width(&self) -> usize {
         self.dflash2.as_ref().map_or(0, |d| d.config.tap_width())
@@ -1301,6 +1319,296 @@ impl ChonkEngine {
         Ok(())
     }
 
+    /// Deterministic model + KV/DFlash2 layout signature for validating L2 disk prefix capsules.
+    /// Intentionally excludes KV-invariant DFlash2 LoRAs so capsules survive speed-dreaming updates.
+    pub fn model_l2_signature(&self) -> String {
+        use sha2::{Digest, Sha256};
+        let mut h = Sha256::new();
+        h.update(self.weights.config.architecture_summary().as_bytes());
+        h.update(&(self.state.gdp_conv_states.len() as u64).to_le_bytes());
+        h.update(&(self.state.conv_slot_bytes as u64).to_le_bytes());
+        h.update(&(self.state.ssm_slot_bytes as u64).to_le_bytes());
+        h.update(&(self.state.kv_page_bytes as u64).to_le_bytes());
+        h.update(&(self.state.idx_page_bytes as u64).to_le_bytes());
+        h.update(&[u8::from(self.dflash2.is_some()), u8::from(self.dflash2_replaces_mtp())]);
+        if let Some(ref df2) = self.dflash2 {
+            h.update(&(df2.config.num_layers as u64).to_le_bytes());
+            h.update(&(df2.config.kv_width() as u64).to_le_bytes());
+            for &id in &df2.config.target_layer_ids {
+                h.update(&(id as u64).to_le_bytes());
+            }
+        }
+        let d = h.finalize();
+        let mut hex = String::with_capacity(32);
+        for b in &d[..16] {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        hex
+    }
+
+    /// Export a slot's full GPU state (GDP conv/SSM, paged trunk DSA KV+idx, optional MTP, and
+    /// DFlash2 KV rings) into a single L2 disk capsule payload via one batched Metal DMA readback.
+    pub fn export_slot_to_l2(
+        &mut self,
+        slot: usize,
+        prompt_tokens: &[u32],
+        model_sig: &str,
+    ) -> Result<(crate::l2_prefix::L2CapsuleMeta, Vec<u8>)> {
+        self.wait_pending_async();
+        ensure!(slot < self.state.max_slots, "slot {slot} out of bounds");
+        let seq_len = self.state.mgr.trunk_seq[slot].seq_len;
+        ensure!(
+            seq_len == prompt_tokens.len() && seq_len > 0,
+            "export_slot_to_l2 seq_len {seq_len} != prompt_tokens {}",
+            prompt_tokens.len()
+        );
+        let num_gdp = self.state.gdp_conv_states.len();
+        let conv_b = self.state.conv_slot_bytes;
+        let ssm_b = self.state.ssm_slot_bytes;
+        let kv_pb = self.state.kv_page_bytes;
+        let idx_pb = self.state.idx_page_bytes;
+        let trunk_pages = self.state.mgr.trunk_seq[slot].pages.clone();
+        let mtp_seq_len = self.state.mgr.mtp_seq[slot].seq_len;
+        let mtp_pages = if mtp_seq_len > 0 {
+            self.state.mgr.mtp_seq[slot].pages.clone()
+        } else {
+            Vec::new()
+        };
+        let has_mtp_last_hidden = mtp_seq_len > 0;
+        let hidden_bytes = self.weights.config.hidden_size * 2;
+
+        let (has_dflash2, df2_from, df2_end, df2_kv_width, df2_layer_spans) =
+            if let Some(ref df2) = self.dflash2 {
+                let sc = &df2.slot_caches[slot];
+                let span = sc.end.saturating_sub(sc.from);
+                let spans: Vec<usize> = (0..df2.config.num_layers)
+                    .map(|l| span.min(df2.config.layer_ring(l)))
+                    .collect();
+                (true, sc.from, sc.end, df2.config.kv_width(), spans)
+            } else {
+                (false, 0, 0, 0, Vec::new())
+            };
+
+        let created_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+        let meta = crate::l2_prefix::L2CapsuleMeta {
+            version: 1,
+            model_sig: model_sig.to_string(),
+            prompt_tokens: prompt_tokens.to_vec(),
+            seq_len,
+            num_gdp,
+            conv_slot_bytes: conv_b,
+            ssm_slot_bytes: ssm_b,
+            num_trunk_pages: trunk_pages.len(),
+            kv_page_bytes: kv_pb,
+            idx_page_bytes: idx_pb,
+            num_mtp_pages: mtp_pages.len(),
+            mtp_seq_len,
+            has_mtp_last_hidden,
+            hidden_bytes,
+            has_dflash2,
+            df2_from,
+            df2_end,
+            df2_kv_width,
+            df2_layer_spans: df2_layer_spans.clone(),
+            created_ms,
+        };
+        let total_bytes = meta.payload_bytes()?;
+        let stage = self.ctx.alloc_shared(total_bytes)?;
+        let mut copies: Vec<(&Buffer, usize, &Buffer, usize, usize)> = Vec::new();
+        let mut off = 0usize;
+
+        for l in 0..num_gdp {
+            copies.push((&self.state.gdp_conv_states[l], slot * conv_b, &stage, off, conv_b));
+            off += conv_b;
+            copies.push((&self.state.gdp_ssm_states[l], slot * ssm_b, &stage, off, ssm_b));
+            off += ssm_b;
+        }
+        for &p in &trunk_pages {
+            let pu = p as usize;
+            copies.push((&self.state.k_pool, pu * kv_pb, &stage, off, kv_pb));
+            off += kv_pb;
+            copies.push((&self.state.v_pool, pu * kv_pb, &stage, off, kv_pb));
+            off += kv_pb;
+            copies.push((&self.state.idx_pool, pu * idx_pb, &stage, off, idx_pb));
+            off += idx_pb;
+        }
+        for &p in &mtp_pages {
+            let pu = p as usize;
+            copies.push((&self.state.k_pool, pu * kv_pb, &stage, off, kv_pb));
+            off += kv_pb;
+            copies.push((&self.state.v_pool, pu * kv_pb, &stage, off, kv_pb));
+            off += kv_pb;
+            copies.push((&self.state.idx_pool, pu * idx_pb, &stage, off, idx_pb));
+            off += idx_pb;
+        }
+        if has_mtp_last_hidden {
+            copies.push((&self.state.mtp_last_hidden, slot * hidden_bytes, &stage, off, hidden_bytes));
+            off += hidden_bytes;
+        }
+        if let Some(ref df2) = self.dflash2 {
+            let sc = &df2.slot_caches[slot];
+            let row_b = df2_kv_width * 2;
+            for (l, &cnt) in df2_layer_spans.iter().enumerate() {
+                if cnt == 0 {
+                    continue;
+                }
+                let ring = df2.config.layer_ring(l);
+                let start_pos = df2_end - cnt;
+                let slot0 = start_pos % ring;
+                let first_rows = cnt.min(ring - slot0);
+                let second_rows = cnt - first_rows;
+                let k_len1 = first_rows * row_b;
+                let k_len2 = second_rows * row_b;
+                if first_rows > 0 {
+                    copies.push((&sc.k_rings[l], slot0 * row_b, &stage, off, k_len1));
+                    off += k_len1;
+                }
+                if second_rows > 0 {
+                    copies.push((&sc.k_rings[l], 0, &stage, off, k_len2));
+                    off += k_len2;
+                }
+                if first_rows > 0 {
+                    copies.push((&sc.v_rings[l], slot0 * row_b, &stage, off, k_len1));
+                    off += k_len1;
+                }
+                if second_rows > 0 {
+                    copies.push((&sc.v_rings[l], 0, &stage, off, k_len2));
+                    off += k_len2;
+                }
+            }
+        }
+        ensure!(off == total_bytes, "L2 export offset mismatch {off} != {total_bytes}");
+        self.ctx.blit_copy_regions(&copies)?;
+        let payload = buf_as_slice::<u8>(&stage, total_bytes).to_vec();
+        Ok((meta, payload))
+    }
+
+    /// Restore a validated L2 disk prefix capsule into `slot` via one batched Metal DMA upload.
+    pub fn import_slot_from_l2(
+        &mut self,
+        slot: usize,
+        meta: &crate::l2_prefix::L2CapsuleMeta,
+        payload: &[u8],
+    ) -> Result<usize> {
+        self.wait_pending_async();
+        ensure!(slot < self.state.max_slots, "slot {slot} out of bounds");
+        ensure!(meta.num_gdp == self.state.gdp_conv_states.len(), "L2 GDP layer count mismatch");
+        ensure!(meta.conv_slot_bytes == self.state.conv_slot_bytes, "L2 conv bytes mismatch");
+        ensure!(meta.ssm_slot_bytes == self.state.ssm_slot_bytes, "L2 ssm bytes mismatch");
+        ensure!(meta.kv_page_bytes == self.state.kv_page_bytes, "L2 kv page bytes mismatch");
+        ensure!(meta.idx_page_bytes == self.state.idx_page_bytes, "L2 idx page bytes mismatch");
+        ensure!(meta.has_dflash2 == self.dflash2.is_some(), "L2 dflash2 presence mismatch");
+        if let Some(ref df2) = self.dflash2 {
+            ensure!(meta.df2_layer_spans.len() == df2.config.num_layers, "L2 df2 layer count mismatch");
+            ensure!(meta.df2_kv_width == df2.config.kv_width(), "L2 df2 kv width mismatch");
+        }
+        ensure!(payload.len() == meta.payload_bytes()?, "L2 payload length mismatch");
+
+        self.reset_slot_all(slot)?;
+        self.state.prepare_append_trunk(&self.ctx, slot, meta.seq_len)?;
+        if meta.mtp_seq_len > 0 {
+            self.state.prepare_append_mtp(&self.ctx, slot, meta.mtp_seq_len)?;
+        }
+        ensure!(
+            self.state.mgr.trunk_seq[slot].pages.len() == meta.num_trunk_pages,
+            "L2 trunk page count mismatch"
+        );
+        ensure!(
+            self.state.mgr.mtp_seq[slot].pages.len() == meta.num_mtp_pages,
+            "L2 mtp page count mismatch"
+        );
+
+        let stage = self.ctx.alloc_shared(payload.len())?;
+        buf_as_mut_slice::<u8>(&stage, payload.len()).copy_from_slice(payload);
+
+        let conv_b = self.state.conv_slot_bytes;
+        let ssm_b = self.state.ssm_slot_bytes;
+        let kv_pb = self.state.kv_page_bytes;
+        let idx_pb = self.state.idx_page_bytes;
+        let hidden_bytes = self.weights.config.hidden_size * 2;
+        let trunk_pages = self.state.mgr.trunk_seq[slot].pages.clone();
+        let mtp_pages = self.state.mgr.mtp_seq[slot].pages.clone();
+
+        let mut copies: Vec<(&Buffer, usize, &Buffer, usize, usize)> = Vec::new();
+        let mut off = 0usize;
+        for l in 0..meta.num_gdp {
+            copies.push((&stage, off, &self.state.gdp_conv_states[l], slot * conv_b, conv_b));
+            off += conv_b;
+            copies.push((&stage, off, &self.state.gdp_ssm_states[l], slot * ssm_b, ssm_b));
+            off += ssm_b;
+        }
+        for &p in &trunk_pages {
+            let pu = p as usize;
+            copies.push((&stage, off, &self.state.k_pool, pu * kv_pb, kv_pb));
+            off += kv_pb;
+            copies.push((&stage, off, &self.state.v_pool, pu * kv_pb, kv_pb));
+            off += kv_pb;
+            copies.push((&stage, off, &self.state.idx_pool, pu * idx_pb, idx_pb));
+            off += idx_pb;
+        }
+        for &p in &mtp_pages {
+            let pu = p as usize;
+            copies.push((&stage, off, &self.state.k_pool, pu * kv_pb, kv_pb));
+            off += kv_pb;
+            copies.push((&stage, off, &self.state.v_pool, pu * kv_pb, kv_pb));
+            off += kv_pb;
+            copies.push((&stage, off, &self.state.idx_pool, pu * idx_pb, idx_pb));
+            off += idx_pb;
+        }
+        if meta.has_mtp_last_hidden {
+            copies.push((&stage, off, &self.state.mtp_last_hidden, slot * hidden_bytes, hidden_bytes));
+            off += hidden_bytes;
+        }
+        if let Some(ref df2) = self.dflash2 {
+            let sc = &df2.slot_caches[slot];
+            let row_b = meta.df2_kv_width * 2;
+            for (l, &cnt) in meta.df2_layer_spans.iter().enumerate() {
+                if cnt == 0 {
+                    continue;
+                }
+                let ring = df2.config.layer_ring(l);
+                let start_pos = meta.df2_end - cnt;
+                let slot0 = start_pos % ring;
+                let first_rows = cnt.min(ring - slot0);
+                let second_rows = cnt - first_rows;
+                let k_len1 = first_rows * row_b;
+                let k_len2 = second_rows * row_b;
+                if first_rows > 0 {
+                    copies.push((&stage, off, &sc.k_rings[l], slot0 * row_b, k_len1));
+                    off += k_len1;
+                }
+                if second_rows > 0 {
+                    copies.push((&stage, off, &sc.k_rings[l], 0, k_len2));
+                    off += k_len2;
+                }
+                if first_rows > 0 {
+                    copies.push((&stage, off, &sc.v_rings[l], slot0 * row_b, k_len1));
+                    off += k_len1;
+                }
+                if second_rows > 0 {
+                    copies.push((&stage, off, &sc.v_rings[l], 0, k_len2));
+                    off += k_len2;
+                }
+            }
+        }
+        ensure!(off == payload.len(), "L2 import offset mismatch {off} != {}", payload.len());
+        self.ctx.blit_copy_regions(&copies)?;
+
+        self.state.mgr.trunk_seq[slot].seq_len = meta.seq_len;
+        self.state.mgr.mtp_seq[slot].seq_len = meta.mtp_seq_len;
+        self.state.mgr.token_history[slot] = meta.prompt_tokens.clone();
+        self.state.sync_page_tables(slot);
+        if let Some(ref mut df2) = self.dflash2 {
+            df2.slot_caches[slot].from = meta.df2_from;
+            df2.slot_caches[slot].end = meta.df2_end;
+        }
+        Ok(meta.seq_len)
+    }
+
     /// Absorb target taps captured during a prefill chunk (`[chunk_start .. chunk_start + rows)`)
     /// into `slot`'s DFlash2 KV rings, automatically skipping rows outside the 16,400-token global window!
     pub fn dflash2_absorb_prefill_chunk(
@@ -1366,6 +1674,69 @@ impl ChonkEngine {
         self.dflash2_absorb_contiguous_rows_inner(slot, row_off, start_pos, rows)?;
         if let Some(ref mut df2) = self.dflash2 {
             df2.slot_caches[slot].end = start_pos + rows;
+        }
+        Ok(())
+    }
+
+    /// Absorb accepted contiguous target tap slices for multiple active lanes (`(slot, tap_row_off, start_pos, rows)`)
+    /// into their disjoint DFlash2 KV rings in ONE Metal command buffer!
+    pub fn dflash2_absorb_multilane_contiguous(
+        &mut self,
+        items: &[(usize, usize, usize, usize)],
+    ) -> Result<()> {
+        if self.dflash2.is_none() || items.is_empty() {
+            return Ok(());
+        }
+        if self.prime_in_flight {
+            self.wait_pending_async();
+        }
+        for &(slot, _, start_pos, rows) in items {
+            if rows == 0 {
+                continue;
+            }
+            if let Some(ref mut df2) = self.dflash2 {
+                let sc = &mut df2.slot_caches[slot];
+                if start_pos > sc.end || sc.end == 0 {
+                    sc.from = start_pos;
+                }
+            }
+        }
+        {
+            let Some(ref df2) = self.dflash2 else {
+                return Ok(());
+            };
+            let pass = self.begin_pass()?;
+            let disp = |p: &ComputePass<'_>,
+                        lin: &QLinear,
+                        xb: &Buffer,
+                        xo: usize,
+                        yb: &Buffer,
+                        yo: usize,
+                        m: usize|
+             -> Result<()> {
+                self.dispatch_linear_offset(p, lin, xb, xo, yb, yo, m, false)
+            };
+            let mut any = false;
+            for &(slot, row_off, start_pos, rows) in items {
+                if rows == 0 {
+                    continue;
+                }
+                if any {
+                    pass.barrier();
+                }
+                df2.encode_absorb_rows(&pass, slot, &df2.tap_buf, row_off, start_pos, rows, &disp)?;
+                any = true;
+            }
+            if any {
+                pass.commit_wait();
+            }
+        }
+        if let Some(ref mut df2) = self.dflash2 {
+            for &(slot, _, start_pos, rows) in items {
+                if rows > 0 {
+                    df2.slot_caches[slot].end = start_pos + rows;
+                }
+            }
         }
         Ok(())
     }
@@ -2849,7 +3220,15 @@ impl ChonkEngine {
                     check_tree_b: u32::from(check_tree_b),
                 };
                 let (attn_kern, attn_grid) =
-                    if cfg.head_dim == 256 && cfg.num_attention_heads % 2 == 0 {
+                    if cfg.head_dim == 256 && cfg.num_attention_heads % 4 == 0 && m >= 6 && !check_tree_b {
+                        (
+                            &self.kernels.dsa_paged_attention_mqa4,
+                            Grid::Threadgroups {
+                                groups: (cfg.num_attention_heads / 4, m, 1),
+                                tg: (32, 1, 1),
+                            },
+                        )
+                    } else if cfg.head_dim == 256 && cfg.num_attention_heads % 2 == 0 {
                         (
                             &self.kernels.dsa_paged_attention_mqa2,
                             Grid::Threadgroups {
@@ -3586,8 +3965,9 @@ impl ChonkEngine {
                     topk: topk as u32,
                     scale: 1.0 / (cfg.head_dim as f32).sqrt(),
                 };
+                let (tree_attn_kern, tree_attn_grid) = self.select_tree_dsa_kernel(cfg, m, use_topk);
                 pass.dispatch(
-                    &self.kernels.dsa_paged_attention_tree,
+                    tree_attn_kern,
                     &[
                         (self.ws.dsa_q.as_ref(), 0),
                         (self.state.k_pool.as_ref(), 0),
@@ -3598,7 +3978,7 @@ impl ChonkEngine {
                         (self.ws.dsa_o.as_ref(), 0),
                     ],
                     &[bytemuck::bytes_of(&attn_p)],
-                    Grid::Threadgroups { groups: (cfg.num_attention_heads, m, 1), tg: (32, 1, 1) },
+                    tree_attn_grid,
                 )?;
                 if m > 1 {
                     pass.dispatch_indirect_no_barrier(
@@ -5279,7 +5659,7 @@ impl ChonkEngine {
         ensure!(m > 0 && m <= self.ws.max_m, "invalid prefill chunk len={m}");
         self.wait_pending_async();
 
-        let has_mtp = self.weights.mtp.is_some();
+        let has_mtp = self.weights.mtp.is_some() && !self.dflash2_replaces_mtp();
         let mtp_cross = usize::from(has_mtp && prime_cross_boundary);
         let mtp_intra = if has_mtp && m > 1 { m - 1 } else { 0 };
         let mtp_total = mtp_cross + mtp_intra;
@@ -7494,6 +7874,83 @@ impl ChonkEngine {
         Ok(())
     }
 
+    /// Multi-lane ReplaySSM trunk commit + KV page rollback for arbitrary `t_per_slot = 1 + k`
+    /// (used by batched multi-lane DFlash2 speculation without MTP overhead).
+    pub fn commit_multilane_trunk_async(
+        &mut self,
+        lanes: &[(usize, usize, usize)], // (slot, batch_idx, accepted in 0..=k)
+        batch_size: usize,
+        t_per_slot: usize,
+    ) -> Result<()> {
+        if lanes.is_empty() {
+            return Ok(());
+        }
+        ensure!(
+            batch_size * t_per_slot <= self.state.replay_cap,
+            "ReplaySSM multi-lane verify batch {}*{} exceeds replay_cap {}",
+            batch_size,
+            t_per_slot,
+            self.state.replay_cap
+        );
+        let g = &self.weights.config.gdp;
+        let pass = self.begin_pass()?;
+        for &(slot, bi, accepted) in lanes {
+            let n_keep = (1 + accepted).min(t_per_slot);
+            let commit_p = GdpReplayCommitParams {
+                slot: slot as u32,
+                batch_idx: bi as u32,
+                t: t_per_slot as u32,
+                n_keep: n_keep as u32,
+                is_branch_b: 0,
+                conv_dim: g.conv_dim() as u32,
+                num_heads: g.n_v_heads as u32,
+                dk: g.qk_head_dim as u32,
+                dv: g.v_head_dim as u32,
+                num_householder: g.num_householder as u32,
+                k_size: g.conv_kernel_size as u32,
+            };
+            for gdp_idx in 0..self.state.gdp_conv_states.len() {
+                pass.dispatch(
+                    &self.kernels.gdp_replay_commit_conv,
+                    &[
+                        (self.state.gdp_conv_states[gdp_idx].as_ref(), 0),
+                        (self.state.gdp_replay_conv_raw[gdp_idx].as_ref(), 0),
+                    ],
+                    &[bytemuck::bytes_of(&commit_p)],
+                    Grid::Threads {
+                        grid: (g.conv_dim(), 1, 1),
+                        tg: (256, 1, 1),
+                    },
+                )?;
+                pass.dispatch(
+                    &self.kernels.gdp_replay_commit_ssm,
+                    &[
+                        (self.state.gdp_ssm_states[gdp_idx].as_ref(), 0),
+                        (self.state.gdp_replay_k[gdp_idx].as_ref(), 0),
+                        (self.state.gdp_replay_v[gdp_idx].as_ref(), 0),
+                        (self.state.gdp_replay_g[gdp_idx].as_ref(), 0),
+                        (self.state.gdp_replay_beta[gdp_idx].as_ref(), 0),
+                    ],
+                    &[bytemuck::bytes_of(&commit_p)],
+                    Grid::Threadgroups {
+                        groups: (1, g.v_head_dim.div_ceil(8), g.n_v_heads),
+                        tg: (32, 2, 1),
+                    },
+                )?;
+            }
+        }
+        self.pending_cmd = Some(pass.commit_async());
+        self.prime_in_flight = false;
+        for &(slot, _, accepted) in lanes {
+            let trim = t_per_slot.saturating_sub(1 + accepted);
+            if trim > 0 {
+                self.state.mgr.trunk_seq[slot].trim_tail(&mut self.state.mgr.pool, trim);
+                self.state.sync_page_tables(slot);
+            }
+        }
+        Ok(())
+    }
+
     fn dispatch_gdp_projections(
         &self,
         pass: &ComputePass<'_>,
@@ -8146,8 +8603,9 @@ impl ChonkEngine {
             topk: topk as u32,
             scale: 1.0 / (cfg.head_dim as f32).sqrt(),
         };
+        let (tree_attn_kern, tree_attn_grid) = self.select_tree_dsa_kernel(cfg, m, use_topk);
         pass.dispatch(
-            &self.kernels.dsa_paged_attention_tree,
+            tree_attn_kern,
             &[
                 (self.ws.dsa_q.as_ref(), 0),
                 (self.state.k_pool.as_ref(), 0),
@@ -8158,11 +8616,38 @@ impl ChonkEngine {
                 (self.ws.dsa_o.as_ref(), 0),
             ],
             &[bytemuck::bytes_of(&attn_p)],
-            Grid::Threadgroups { groups: (cfg.num_attention_heads, m, 1), tg: (32, 1, 1) },
+            tree_attn_grid,
         )?;
         pass.barrier();
 
         self.dispatch_linear(pass, &dsa.o_proj, &self.ws.dsa_o, y_out, m, false)
+    }
+
+    fn select_tree_dsa_kernel(
+        &self,
+        cfg: &NemoChonkConfig,
+        m: usize,
+        _use_topk: bool,
+    ) -> (&crate::metal::Kernel, Grid) {
+        let mode = std::env::var("CHONKMETAL_TREE_DSA_MODE").ok();
+        if cfg.head_dim == 256 {
+            if mode.as_deref() == Some("mqa16") && cfg.num_attention_heads == 16 {
+                return (
+                    &self.kernels.dsa_paged_attention_tree_mqa16,
+                    Grid::Threadgroups { groups: (1, m, 1), tg: (32, 4, 1) },
+                );
+            }
+            if mode.as_deref() == Some("mqa4") && cfg.num_attention_heads % 4 == 0 {
+                return (
+                    &self.kernels.dsa_paged_attention_tree_mqa4,
+                    Grid::Threadgroups { groups: (cfg.num_attention_heads / 4, m, 1), tg: (32, 1, 1) },
+                );
+            }
+        }
+        (
+            &self.kernels.dsa_paged_attention_tree,
+            Grid::Threadgroups { groups: (cfg.num_attention_heads, m, 1), tg: (32, 1, 1) },
+        )
     }
 
     #[allow(clippy::too_many_arguments)]

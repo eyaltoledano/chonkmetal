@@ -909,6 +909,7 @@ def compute_example_loss(
     prop_len: int = 8,
     max_ctx_len: int = 512,
     miss_weight: float = 1.5,
+    long_ctx_weight: float = 1.25,
 ) -> mx.array:
     total_loss = mx.array(0.0, dtype=mx.float32)
     total_w = 0.0
@@ -931,22 +932,25 @@ def compute_example_loss(
         w_vec = pos_weights * mask
         ex_loss = mx.sum(ce * w_vec) / mx.maximum(mx.sum(w_vec), 1e-6)
         w = miss_weight if ex.is_miss else 1.0
+        if rope_start + ex.anchor_pos >= 8192 and long_ctx_weight > 0.0:
+            w *= long_ctx_weight
         total_loss = total_loss + w * ex_loss
         total_w += w
     return total_loss / max(total_w, 1e-6)
 
 
-def evaluate_examples(
-    model: NemoChonkDFlash2Model,
-    head: FrozenHead,
-    spans: Sequence[ReplaySpan],
-    span_kv_cache: Sequence[List[Tuple[mx.array, mx.array]]],
-    examples: Sequence[DraftExample],
-    prop_len: int = 8,
-    max_ctx_len: int = 512,
-    eval_metric: str = "tree_6",
+def _summarize_eval(
+    count: int,
+    loss_sum: float,
+    tree6_sum: float,
+    tree8_sum: float,
+    lin_sum: float,
+    pos_hits: Sequence[int],
+    pos_cnts: Sequence[int],
+    prop_len: int,
+    eval_metric: str,
 ) -> Dict[str, Any]:
-    if not examples:
+    if count <= 0:
         return {
             "count": 0,
             "expected_al": 1.0,
@@ -956,14 +960,45 @@ def evaluate_examples(
             "loss": 0.0,
             "pos_acc": [],
         }
+    tree6_al = tree6_sum / count
+    tree8_al = tree8_sum / count
+    lin_al = lin_sum / count
+    primary_al = tree6_al if eval_metric == "tree_6" else (tree8_al if eval_metric == "tree_8" else lin_al)
+    pos_acc = [
+        round(pos_hits[k] / pos_cnts[k], 3) if pos_cnts[k] > 0 else 0.0
+        for k in range(prop_len)
+    ]
+    return {
+        "count": count,
+        "expected_al": round(primary_al, 4),
+        "tree_6_al": round(tree6_al, 4),
+        "tree_8_al": round(tree8_al, 4),
+        "linear_al": round(lin_al, 4),
+        "loss": round(loss_sum / count, 5),
+        "pos_acc": pos_acc,
+    }
+
+
+def evaluate_examples_with_buckets(
+    model: NemoChonkDFlash2Model,
+    head: FrozenHead,
+    spans: Sequence[ReplaySpan],
+    span_kv_cache: Sequence[List[Tuple[mx.array, mx.array]]],
+    examples: Sequence[DraftExample],
+    prop_len: int = 8,
+    max_ctx_len: int = 512,
+    eval_metric: str = "tree_6",
+) -> Tuple[Dict[str, Any], Dict[str, Dict[str, Any]]]:
+    """Single-pass evaluation returning both overall metrics and per-bucket (`thinking`/`action`) metrics."""
+    if not examples:
+        empty = _summarize_eval(0, 0.0, 0.0, 0.0, 0.0, [], [], prop_len, eval_metric)
+        return empty, {}
 
     top_k = min(model.selector_top_k, int(head.lm_w.shape[0]))
-    loss_sum = 0.0
-    tree6_sum = 0.0
-    tree8_sum = 0.0
-    lin_sum = 0.0
-    pos_hits = [0] * prop_len
-    pos_cnts = [0] * prop_len
+    acc = {
+        k: {"n": 0, "loss": 0.0, "t6": 0.0, "t8": 0.0, "lin": 0.0, "hits": [0] * prop_len, "cnts": [0] * prop_len}
+        for k in ("all", "thinking", "action")
+    }
 
     for ex in examples:
         sp = spans[ex.span_idx]
@@ -983,29 +1018,22 @@ def evaluate_examples(
         ce = nn.losses.cross_entropy(logits, targets, reduction="none")
         ex_loss = mx.sum(ce * mask) / mx.maximum(mx.sum(mask), 1e-6)
 
-        # Top-K extraction on GPU via argpartition + CandidateSelector hidden projection!
         part_idx = mx.argpartition(-logits, kth=top_k - 1, axis=-1)[:, :top_k]
         part_vals = mx.take_along_axis(logits, part_idx, axis=-1)
         h_proj = (h_out.astype(model.sel_h_proj.dtype) @ model.sel_h_proj.T).astype(mx.float32)
         mx.eval(ex_loss, part_vals, part_idx, h_proj)
 
-        loss_sum += float(ex_loss.item())
+        loss_v = float(ex_loss.item())
         uv_np = np.array(part_vals, copy=False)
         ui_np = np.array(part_idx, copy=False)
         hp_np = np.array(h_proj, copy=False)
 
-        # Sort top-k descending per slot for deterministic walk
         order = np.argsort(-uv_np, axis=-1)
         uv_sorted = np.take_along_axis(uv_np, order, axis=-1)
         ui_sorted = np.take_along_axis(ui_np, order, axis=-1)
 
         valid_len = int(sum(1 for m in ex.mask[:prop_len] if m > 0.5))
         gt = ex.targets[:valid_len]
-        for k in range(valid_len):
-            pos_cnts[k] += 1
-            if int(ui_sorted[k, 0]) == int(gt[k]):
-                pos_hits[k] += 1
-
         walks = simulate_df2_walks(
             uv_sorted,
             ui_sorted,
@@ -1015,28 +1043,49 @@ def evaluate_examples(
             ex.anchor_id,
             gt,
         )
-        tree6_sum += float(walks["tree_6"])
-        tree8_sum += float(walks["tree_8"])
-        lin_sum += float(walks["linear_8"])
+        bkey = "thinking" if ex.is_thinking else "action"
+        for key in ("all", bkey):
+            st = acc[key]
+            st["n"] += 1
+            st["loss"] += loss_v
+            st["t6"] += float(walks["tree_6"])
+            st["t8"] += float(walks["tree_8"])
+            st["lin"] += float(walks["linear_8"])
+            for k in range(valid_len):
+                st["cnts"][k] += 1
+                if int(ui_sorted[k, 0]) == int(gt[k]):
+                    st["hits"][k] += 1
 
-    n = len(examples)
-    tree6_al = tree6_sum / n
-    tree8_al = tree8_sum / n
-    lin_al = lin_sum / n
-    primary_al = tree6_al if eval_metric == "tree_6" else (tree8_al if eval_metric == "tree_8" else lin_al)
-    pos_acc = [
-        round(pos_hits[k] / pos_cnts[k], 3) if pos_cnts[k] > 0 else 0.0
-        for k in range(prop_len)
-    ]
-    return {
-        "count": n,
-        "expected_al": round(primary_al, 4),
-        "tree_6_al": round(tree6_al, 4),
-        "tree_8_al": round(tree8_al, 4),
-        "linear_al": round(lin_al, 4),
-        "loss": round(loss_sum / n, 5),
-        "pos_acc": pos_acc,
-    }
+    overall = _summarize_eval(
+        acc["all"]["n"], acc["all"]["loss"], acc["all"]["t6"], acc["all"]["t8"], acc["all"]["lin"],
+        acc["all"]["hits"], acc["all"]["cnts"], prop_len, eval_metric,
+    )
+    buckets: Dict[str, Dict[str, Any]] = {}
+    for lbl in ("thinking", "action"):
+        st = acc[lbl]
+        if st["n"] > 0:
+            buckets[lbl] = _summarize_eval(
+                st["n"], st["loss"], st["t6"], st["t8"], st["lin"],
+                st["hits"], st["cnts"], prop_len, eval_metric,
+            )
+    return overall, buckets
+
+
+def evaluate_examples(
+    model: NemoChonkDFlash2Model,
+    head: FrozenHead,
+    spans: Sequence[ReplaySpan],
+    span_kv_cache: Sequence[List[Tuple[mx.array, mx.array]]],
+    examples: Sequence[DraftExample],
+    prop_len: int = 8,
+    max_ctx_len: int = 512,
+    eval_metric: str = "tree_6",
+) -> Dict[str, Any]:
+    overall, _ = evaluate_examples_with_buckets(
+        model, head, spans, span_kv_cache, examples,
+        prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
+    )
+    return overall
 
 
 def evaluate_buckets(
@@ -1049,22 +1098,10 @@ def evaluate_buckets(
     max_ctx_len: int = 512,
     eval_metric: str = "tree_6",
 ) -> Dict[str, Dict[str, Any]]:
-    buckets: Dict[str, Dict[str, Any]] = {}
-    for label, subset in (
-        ("thinking", [e for e in examples if e.is_thinking]),
-        ("action", [e for e in examples if not e.is_thinking]),
-    ):
-        if subset:
-            buckets[label] = evaluate_examples(
-                model,
-                head,
-                spans,
-                span_kv_cache,
-                subset,
-                prop_len=prop_len,
-                max_ctx_len=max_ctx_len,
-                eval_metric=eval_metric,
-            )
+    _, buckets = evaluate_examples_with_buckets(
+        model, head, spans, span_kv_cache, examples,
+        prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
+    )
     return buckets
 
 
@@ -1086,6 +1123,7 @@ def train_drafter_lora(
     weight_decay: float = 1e-2,
     gamma: float = 0.78,
     miss_weight: float = 1.5,
+    long_ctx_weight: float = 1.25,
     prop_len: int = 8,
     val_frac: float = 0.2,
     max_ctx_len: int = 512,
@@ -1106,20 +1144,43 @@ def train_drafter_lora(
 
     spans = [load_replay_span(p) for p in span_paths]
     spans.sort(key=lambda sp: (int(sp.meta.get("created_ms", 0)), sp.path.name))
-    examples = extract_examples(
+    # Extract true FLAG_ANCHOR positions first for clean whole-span split & unbiased validation.
+    anchor_examples = extract_examples(
         spans,
         prop_len=prop_len,
-        dense_stride=dense_stride,
+        dense_stride=0,
         include_non_neural=include_non_neural,
     )
-    if len(examples) < 8:
-        raise ValueError(
-            f"Only {len(examples)} neural draft examples found across {len(spans)} spans (need >= 8)"
+    if len(anchor_examples) >= 8:
+        train_anchors, val_examples, train_span_ids, val_span_ids = split_examples_by_span(
+            anchor_examples, val_frac=val_frac
         )
-
-    train_examples, val_examples, train_span_ids, val_span_ids = split_examples_by_span(
-        examples, val_frac=val_frac
-    )
+        if dense_stride > 0:
+            train_set = set(train_span_ids)
+            all_dense = extract_examples(
+                spans,
+                prop_len=prop_len,
+                dense_stride=dense_stride,
+                include_non_neural=include_non_neural,
+            )
+            train_examples = [e for e in all_dense if e.span_idx in train_set]
+        else:
+            train_examples = train_anchors
+        examples = train_examples + val_examples
+    else:
+        examples = extract_examples(
+            spans,
+            prop_len=prop_len,
+            dense_stride=dense_stride,
+            include_non_neural=include_non_neural,
+        )
+        if len(examples) < 8:
+            raise ValueError(
+                f"Only {len(examples)} neural draft examples found across {len(spans)} spans (need >= 8)"
+            )
+        train_examples, val_examples, train_span_ids, val_span_ids = split_examples_by_span(
+            examples, val_frac=val_frac
+        )
     n_train = len(train_examples)
     n_val = len(val_examples)
 
@@ -1155,11 +1216,7 @@ def train_drafter_lora(
         flush=True,
     )
 
-    base_val = evaluate_examples(
-        model, head, spans, span_kv_cache, val_examples,
-        prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
-    )
-    base_val_buckets = evaluate_buckets(
+    base_val, base_val_buckets = evaluate_examples_with_buckets(
         model, head, spans, span_kv_cache, val_examples,
         prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
     )
@@ -1179,6 +1236,7 @@ def train_drafter_lora(
         return compute_example_loss(
             m, head, spans, span_kv_cache, batch, pos_weights,
             prop_len=prop_len, max_ctx_len=max_ctx_len, miss_weight=miss_weight,
+            long_ctx_weight=long_ctx_weight,
         )
 
     loss_and_grad = nn.value_and_grad(model, _loss_fn)
@@ -1188,7 +1246,9 @@ def train_drafter_lora(
     best_val_full = dict(base_val)
     best_val_buckets: Optional[Dict[str, Dict[str, Any]]] = None
     best_tensors: Optional[Dict[str, mx.array]] = None
-    eval_every = max(10, steps // 6)
+    eval_every = max(10, steps // 5)
+    last_val = base_val
+    last_val_buckets = base_val_buckets
 
     for step in range(1, steps + 1):
         warm = max(5, steps // 10)
@@ -1206,50 +1266,40 @@ def train_drafter_lora(
         optimizer.update(model, grads)
         mx.eval(model.trainable_parameters(), optimizer.state, loss)
 
-        if step == 1 or step % eval_every == 0 or step == steps:
-            cur_val = evaluate_examples(
+        if step % eval_every == 0 or step == steps:
+            cur_val, cur_buckets = evaluate_examples_with_buckets(
                 model, head, spans, span_kv_cache, val_examples,
                 prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
             )
+            last_val, last_val_buckets = cur_val, cur_buckets
             print(
                 f"[train_dflash2_lora] step {step:3d}/{steps} train_loss={float(loss.item()):.4f} "
                 f"val_loss={cur_val['loss']:.4f} val_TREE_6={cur_val['tree_6_al']:.3f} "
-                f"val_TREE_8={cur_val['tree_8_al']:.3f} pos_acc={cur_val['pos_acc']}",
+                f"val_TREE_8={cur_val['tree_8_al']:.3f} pos_acc={cur_val['pos_acc']} "
+                f"buckets={ {k: v['expected_al'] for k, v in cur_buckets.items()} }",
                 flush=True,
             )
-            if step >= eval_every:
-                improved = (cur_val["expected_al"] > best_val_al + 1e-4) or (
-                    abs(cur_val["expected_al"] - best_val_al) <= 1e-4
-                    and cur_val["loss"] < best_val_loss
-                )
-                if improved:
-                    cur_buckets = evaluate_buckets(
-                        model, head, spans, span_kv_cache, val_examples,
-                        prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
-                    )
-                    bucket_ok = True
-                    for lbl, b_stats in base_val_buckets.items():
-                        a_stats = cur_buckets.get(lbl)
-                        if a_stats and int(b_stats.get("count", 0)) >= 4:
-                            if float(b_stats["expected_al"]) - float(a_stats["expected_al"]) > max_bucket_drop:
-                                bucket_ok = False
-                                break
-                    if bucket_ok:
-                        best_val_al = float(cur_val["expected_al"])
-                        best_val_loss = float(cur_val["loss"])
-                        best_val_full = dict(cur_val)
-                        best_val_buckets = cur_buckets
-                        best_tensors = {k: mx.array(v) for k, v in model.export_lora_tensors().items()}
-                        mx.eval(list(best_tensors.values()))
+            improved = (cur_val["expected_al"] > best_val_al + 1e-4) or (
+                abs(cur_val["expected_al"] - best_val_al) <= 1e-4
+                and cur_val["loss"] < best_val_loss
+            )
+            if improved:
+                bucket_ok = True
+                for lbl, b_stats in base_val_buckets.items():
+                    a_stats = cur_buckets.get(lbl)
+                    if a_stats and int(b_stats.get("count", 0)) >= 4:
+                        if float(b_stats["expected_al"]) - float(a_stats["expected_al"]) > max_bucket_drop:
+                            bucket_ok = False
+                            break
+                if bucket_ok:
+                    best_val_al = float(cur_val["expected_al"])
+                    best_val_loss = float(cur_val["loss"])
+                    best_val_full = dict(cur_val)
+                    best_val_buckets = cur_buckets
+                    best_tensors = {k: mx.array(v) for k, v in model.export_lora_tensors().items()}
+                    mx.eval(list(best_tensors.values()))
 
-    final_val = evaluate_examples(
-        model, head, spans, span_kv_cache, val_examples,
-        prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
-    )
-    final_val_buckets = evaluate_buckets(
-        model, head, spans, span_kv_cache, val_examples,
-        prop_len=prop_len, max_ctx_len=max_ctx_len, eval_metric=eval_metric,
-    )
+    final_val, final_val_buckets = last_val, last_val_buckets
     if best_tensors is not None and best_val_buckets is not None:
         export_tensors = best_tensors
         chosen_al = best_val_al
@@ -1587,6 +1637,7 @@ def main() -> None:
     ap.add_argument("--weight-decay", type=float, default=1e-2)
     ap.add_argument("--gamma", type=float, default=0.78)
     ap.add_argument("--miss-weight", type=float, default=1.5)
+    ap.add_argument("--long-ctx-weight", type=float, default=1.25)
     ap.add_argument("--prop-len", type=int, default=8)
     ap.add_argument("--val-frac", type=float, default=0.2)
     ap.add_argument("--max-ctx-len", type=int, default=512)
@@ -1621,6 +1672,7 @@ def main() -> None:
         weight_decay=args.weight_decay,
         gamma=args.gamma,
         miss_weight=args.miss_weight,
+        long_ctx_weight=args.long_ctx_weight,
         prop_len=args.prop_len,
         val_frac=args.val_frac,
         max_ctx_len=args.max_ctx_len,

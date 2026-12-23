@@ -6303,6 +6303,244 @@ kernel void dsa_paged_attention_tree(
     }
 }
 
+// 4-Head-per-SG MQA Tree Paged Attention (`head_dim == 256`, `num_heads % 4 == 0`):
+// 4x less scattered top-k KV HBM traffic than 1-head `dsa_paged_attention_tree`, zero barriers/SRAM!
+// Grid: Threadgroups((num_heads / 4, num_nodes, 1), tg=(32, 1, 1))
+kernel void dsa_paged_attention_tree_mqa4(
+    device const bfloat* q_in       [[buffer(0)]],
+    device const half*   k_pool     [[buffer(1)]],
+    device const half*   v_pool     [[buffer(2)]],
+    device const uint*   page_table [[buffer(3)]],
+    device const uint*   anc_mask   [[buffer(4)]],
+    device const uint*   topk_idx   [[buffer(5)]],
+    device       bfloat* out        [[buffer(6)]],
+    constant DsaAttnTreeParams& p   [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    uint h0 = tg_id.x * 4u;
+    uint m = tg_id.y;
+    if (m >= p.num_nodes || h0 >= p.num_heads) return;
+
+    device const uint* slot_pages = page_table + (ulong)p.slot * p.max_pages_per_slot;
+    uint pref_count = (p.use_topk != 0u) ? p.topk : p.base_pos;
+    device const uint* row_topk = topk_idx + (ulong)m * p.topk;
+
+    uint d_off = lane * 8u;
+    device const bfloat* qp = q_in + ((ulong)m * p.num_heads + h0) * 256ul + d_off;
+    float qscale = p.scale * 1.4426950408889634f;
+    float4 q00 = float4(*reinterpret_cast<device const bfloat4*>(qp)) * qscale;
+    float4 q01 = float4(*reinterpret_cast<device const bfloat4*>(qp + 4u)) * qscale;
+    float4 q10 = float4(*reinterpret_cast<device const bfloat4*>(qp + 256u)) * qscale;
+    float4 q11 = float4(*reinterpret_cast<device const bfloat4*>(qp + 260u)) * qscale;
+    float4 q20 = float4(*reinterpret_cast<device const bfloat4*>(qp + 512u)) * qscale;
+    float4 q21 = float4(*reinterpret_cast<device const bfloat4*>(qp + 516u)) * qscale;
+    float4 q30 = float4(*reinterpret_cast<device const bfloat4*>(qp + 768u)) * qscale;
+    float4 q31 = float4(*reinterpret_cast<device const bfloat4*>(qp + 772u)) * qscale;
+
+    float4 o00 = float4(0.0f), o01 = float4(0.0f);
+    float4 o10 = float4(0.0f), o11 = float4(0.0f);
+    float4 o20 = float4(0.0f), o21 = float4(0.0f);
+    float4 o30 = float4(0.0f), o31 = float4(0.0f);
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+    float m2 = -INFINITY, l2 = 0.0f;
+    float m3 = -INFINITY, l3 = 0.0f;
+
+    for (uint step = 0u; step < pref_count; ++step) {
+        uint pos = (p.use_topk != 0u) ? row_topk[step] : step;
+        if (pos == 0xFFFFFFFFu || pos >= p.base_pos) continue;
+        uint lp = pos / p.page_tokens;
+        uint po = pos % p.page_tokens;
+        uint phys = slot_pages[lp];
+        ulong kv_base = (((ulong)phys * p.num_dsa_layers + p.dsa_layer_idx) * p.page_tokens + po) * 256ul + d_off;
+
+        float4 k0 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base));
+        float4 k1 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base + 4u));
+        float s0 = simd_sum(dot(q00, k0) + dot(q01, k1));
+        float s1 = simd_sum(dot(q10, k0) + dot(q11, k1));
+        float s2 = simd_sum(dot(q20, k0) + dot(q21, k1));
+        float s3 = simd_sum(dot(q30, k0) + dot(q31, k1));
+
+        float4 v0 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base));
+        float4 v1 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base + 4u));
+
+        { float nm = max(m0, s0); float a = (m0 == -INFINITY) ? 0.0f : exp2(m0 - nm); float b = exp2(s0 - nm); l0 = l0 * a + b; o00 = fma(b, v0, o00 * a); o01 = fma(b, v1, o01 * a); m0 = nm; }
+        { float nm = max(m1, s1); float a = (m1 == -INFINITY) ? 0.0f : exp2(m1 - nm); float b = exp2(s1 - nm); l1 = l1 * a + b; o10 = fma(b, v0, o10 * a); o11 = fma(b, v1, o11 * a); m1 = nm; }
+        { float nm = max(m2, s2); float a = (m2 == -INFINITY) ? 0.0f : exp2(m2 - nm); float b = exp2(s2 - nm); l2 = l2 * a + b; o20 = fma(b, v0, o20 * a); o21 = fma(b, v1, o21 * a); m2 = nm; }
+        { float nm = max(m3, s3); float a = (m3 == -INFINITY) ? 0.0f : exp2(m3 - nm); float b = exp2(s3 - nm); l3 = l3 * a + b; o30 = fma(b, v0, o30 * a); o31 = fma(b, v1, o31 * a); m3 = nm; }
+    }
+
+    uint mask = anc_mask[m];
+    for (uint j = 0u; j < p.num_nodes; ++j) {
+        if (((mask >> j) & 1u) == 0u) continue;
+        uint pos = p.base_pos + j;
+        uint lp = pos / p.page_tokens;
+        uint po = pos % p.page_tokens;
+        uint phys = slot_pages[lp];
+        ulong kv_base = (((ulong)phys * p.num_dsa_layers + p.dsa_layer_idx) * p.page_tokens + po) * 256ul + d_off;
+
+        float4 k0 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base));
+        float4 k1 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base + 4u));
+        float s0 = simd_sum(dot(q00, k0) + dot(q01, k1));
+        float s1 = simd_sum(dot(q10, k0) + dot(q11, k1));
+        float s2 = simd_sum(dot(q20, k0) + dot(q21, k1));
+        float s3 = simd_sum(dot(q30, k0) + dot(q31, k1));
+
+        float4 v0 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base));
+        float4 v1 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base + 4u));
+
+        { float nm = max(m0, s0); float a = (m0 == -INFINITY) ? 0.0f : exp2(m0 - nm); float b = exp2(s0 - nm); l0 = l0 * a + b; o00 = fma(b, v0, o00 * a); o01 = fma(b, v1, o01 * a); m0 = nm; }
+        { float nm = max(m1, s1); float a = (m1 == -INFINITY) ? 0.0f : exp2(m1 - nm); float b = exp2(s1 - nm); l1 = l1 * a + b; o10 = fma(b, v0, o10 * a); o11 = fma(b, v1, o11 * a); m1 = nm; }
+        { float nm = max(m2, s2); float a = (m2 == -INFINITY) ? 0.0f : exp2(m2 - nm); float b = exp2(s2 - nm); l2 = l2 * a + b; o20 = fma(b, v0, o20 * a); o21 = fma(b, v1, o21 * a); m2 = nm; }
+        { float nm = max(m3, s3); float a = (m3 == -INFINITY) ? 0.0f : exp2(m3 - nm); float b = exp2(s3 - nm); l3 = l3 * a + b; o30 = fma(b, v0, o30 * a); o31 = fma(b, v1, o31 * a); m3 = nm; }
+    }
+
+    float il0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    float il1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    float il2 = (l2 > 0.0f) ? (1.0f / l2) : 0.0f;
+    float il3 = (l3 > 0.0f) ? (1.0f / l3) : 0.0f;
+    device bfloat* op = out + ((ulong)m * p.num_heads + h0) * 256ul + d_off;
+    *reinterpret_cast<device bfloat4*>(op)        = bfloat4(o00 * il0);
+    *reinterpret_cast<device bfloat4*>(op + 4u)   = bfloat4(o01 * il0);
+    *reinterpret_cast<device bfloat4*>(op + 256u) = bfloat4(o10 * il1);
+    *reinterpret_cast<device bfloat4*>(op + 260u) = bfloat4(o11 * il1);
+    *reinterpret_cast<device bfloat4*>(op + 512u) = bfloat4(o20 * il2);
+    *reinterpret_cast<device bfloat4*>(op + 516u) = bfloat4(o21 * il2);
+    *reinterpret_cast<device bfloat4*>(op + 768u) = bfloat4(o30 * il3);
+    *reinterpret_cast<device bfloat4*>(op + 772u) = bfloat4(o31 * il3);
+}
+
+// 16-Head Cooperative-Tile MQA Tree Paged Attention (`head_dim == 256`, `num_heads == 16`):
+// 4 SGs x 4 heads cooperatively stage 4 KV rows into 4 KB SRAM -> 16x less KV HBM reads!
+// Grid: Threadgroups((1, num_nodes, 1), tg=(32, 4, 1))
+kernel void dsa_paged_attention_tree_mqa16(
+    device const bfloat* q_in       [[buffer(0)]],
+    device const half*   k_pool     [[buffer(1)]],
+    device const half*   v_pool     [[buffer(2)]],
+    device const uint*   page_table [[buffer(3)]],
+    device const uint*   anc_mask   [[buffer(4)]],
+    device const uint*   topk_idx   [[buffer(5)]],
+    device       bfloat* out        [[buffer(6)]],
+    constant DsaAttnTreeParams& p   [[buffer(7)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    uint m = tg_id.y;
+    if (m >= p.num_nodes) return;
+
+    uint h0 = sg_id * 4u;
+    device const uint* slot_pages = page_table + (ulong)p.slot * p.max_pages_per_slot;
+    uint pref_count = (p.use_topk != 0u) ? p.topk : p.base_pos;
+    device const uint* row_topk = topk_idx + (ulong)m * p.topk;
+
+    uint d_off = lane * 8u;
+    device const bfloat* qp = q_in + ((ulong)m * p.num_heads + h0) * 256ul + d_off;
+    float qscale = p.scale * 1.4426950408889634f;
+    float4 q00 = float4(*reinterpret_cast<device const bfloat4*>(qp)) * qscale;
+    float4 q01 = float4(*reinterpret_cast<device const bfloat4*>(qp + 4u)) * qscale;
+    float4 q10 = float4(*reinterpret_cast<device const bfloat4*>(qp + 256u)) * qscale;
+    float4 q11 = float4(*reinterpret_cast<device const bfloat4*>(qp + 260u)) * qscale;
+    float4 q20 = float4(*reinterpret_cast<device const bfloat4*>(qp + 512u)) * qscale;
+    float4 q21 = float4(*reinterpret_cast<device const bfloat4*>(qp + 516u)) * qscale;
+    float4 q30 = float4(*reinterpret_cast<device const bfloat4*>(qp + 768u)) * qscale;
+    float4 q31 = float4(*reinterpret_cast<device const bfloat4*>(qp + 772u)) * qscale;
+
+    float4 o00 = float4(0.0f), o01 = float4(0.0f);
+    float4 o10 = float4(0.0f), o11 = float4(0.0f);
+    float4 o20 = float4(0.0f), o21 = float4(0.0f);
+    float4 o30 = float4(0.0f), o31 = float4(0.0f);
+    float m0 = -INFINITY, l0 = 0.0f;
+    float m1 = -INFINITY, l1 = 0.0f;
+    float m2 = -INFINITY, l2 = 0.0f;
+    float m3 = -INFINITY, l3 = 0.0f;
+
+    threadgroup half k_sh[4][256];
+    threadgroup half v_sh[4][256];
+    threadgroup uint pos_valid[4];
+
+    for (uint step = 0u; step < pref_count; step += 4u) {
+        uint s = step + sg_id;
+        bool ok = false;
+        if (s < pref_count) {
+            uint pos = (p.use_topk != 0u) ? row_topk[s] : s;
+            if (pos != 0xFFFFFFFFu && pos < p.base_pos) {
+                ok = true;
+                uint lp = pos / p.page_tokens;
+                uint po = pos % p.page_tokens;
+                uint phys = slot_pages[lp];
+                ulong kv_base = (((ulong)phys * p.num_dsa_layers + p.dsa_layer_idx) * p.page_tokens + po) * 256ul + d_off;
+                *reinterpret_cast<threadgroup half4*>(&k_sh[sg_id][d_off])      = *reinterpret_cast<device const half4*>(k_pool + kv_base);
+                *reinterpret_cast<threadgroup half4*>(&k_sh[sg_id][d_off + 4u]) = *reinterpret_cast<device const half4*>(k_pool + kv_base + 4u);
+                *reinterpret_cast<threadgroup half4*>(&v_sh[sg_id][d_off])      = *reinterpret_cast<device const half4*>(v_pool + kv_base);
+                *reinterpret_cast<threadgroup half4*>(&v_sh[sg_id][d_off + 4u]) = *reinterpret_cast<device const half4*>(v_pool + kv_base + 4u);
+            }
+        }
+        if (lane == 0u) pos_valid[sg_id] = ok ? 1u : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma unroll
+        for (uint ti = 0u; ti < 4u; ++ti) {
+            if (pos_valid[ti] == 0u) continue;
+            float4 k0 = float4(*reinterpret_cast<threadgroup const half4*>(&k_sh[ti][d_off]));
+            float4 k1 = float4(*reinterpret_cast<threadgroup const half4*>(&k_sh[ti][d_off + 4u]));
+            float s0 = simd_sum(dot(q00, k0) + dot(q01, k1));
+            float s1 = simd_sum(dot(q10, k0) + dot(q11, k1));
+            float s2 = simd_sum(dot(q20, k0) + dot(q21, k1));
+            float s3 = simd_sum(dot(q30, k0) + dot(q31, k1));
+
+            float4 v0 = float4(*reinterpret_cast<threadgroup const half4*>(&v_sh[ti][d_off]));
+            float4 v1 = float4(*reinterpret_cast<threadgroup const half4*>(&v_sh[ti][d_off + 4u]));
+
+            { float nm = max(m0, s0); float a = (m0 == -INFINITY) ? 0.0f : exp2(m0 - nm); float b = exp2(s0 - nm); l0 = l0 * a + b; o00 = fma(b, v0, o00 * a); o01 = fma(b, v1, o01 * a); m0 = nm; }
+            { float nm = max(m1, s1); float a = (m1 == -INFINITY) ? 0.0f : exp2(m1 - nm); float b = exp2(s1 - nm); l1 = l1 * a + b; o10 = fma(b, v0, o10 * a); o11 = fma(b, v1, o11 * a); m1 = nm; }
+            { float nm = max(m2, s2); float a = (m2 == -INFINITY) ? 0.0f : exp2(m2 - nm); float b = exp2(s2 - nm); l2 = l2 * a + b; o20 = fma(b, v0, o20 * a); o21 = fma(b, v1, o21 * a); m2 = nm; }
+            { float nm = max(m3, s3); float a = (m3 == -INFINITY) ? 0.0f : exp2(m3 - nm); float b = exp2(s3 - nm); l3 = l3 * a + b; o30 = fma(b, v0, o30 * a); o31 = fma(b, v1, o31 * a); m3 = nm; }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    uint mask = anc_mask[m];
+    for (uint j = 0u; j < p.num_nodes; ++j) {
+        if (((mask >> j) & 1u) == 0u) continue;
+        uint pos = p.base_pos + j;
+        uint lp = pos / p.page_tokens;
+        uint po = pos % p.page_tokens;
+        uint phys = slot_pages[lp];
+        ulong kv_base = (((ulong)phys * p.num_dsa_layers + p.dsa_layer_idx) * p.page_tokens + po) * 256ul + d_off;
+
+        float4 k0 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base));
+        float4 k1 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base + 4u));
+        float s0 = simd_sum(dot(q00, k0) + dot(q01, k1));
+        float s1 = simd_sum(dot(q10, k0) + dot(q11, k1));
+        float s2 = simd_sum(dot(q20, k0) + dot(q21, k1));
+        float s3 = simd_sum(dot(q30, k0) + dot(q31, k1));
+
+        float4 v0 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base));
+        float4 v1 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base + 4u));
+
+        { float nm = max(m0, s0); float a = (m0 == -INFINITY) ? 0.0f : exp2(m0 - nm); float b = exp2(s0 - nm); l0 = l0 * a + b; o00 = fma(b, v0, o00 * a); o01 = fma(b, v1, o01 * a); m0 = nm; }
+        { float nm = max(m1, s1); float a = (m1 == -INFINITY) ? 0.0f : exp2(m1 - nm); float b = exp2(s1 - nm); l1 = l1 * a + b; o10 = fma(b, v0, o10 * a); o11 = fma(b, v1, o11 * a); m1 = nm; }
+        { float nm = max(m2, s2); float a = (m2 == -INFINITY) ? 0.0f : exp2(m2 - nm); float b = exp2(s2 - nm); l2 = l2 * a + b; o20 = fma(b, v0, o20 * a); o21 = fma(b, v1, o21 * a); m2 = nm; }
+        { float nm = max(m3, s3); float a = (m3 == -INFINITY) ? 0.0f : exp2(m3 - nm); float b = exp2(s3 - nm); l3 = l3 * a + b; o30 = fma(b, v0, o30 * a); o31 = fma(b, v1, o31 * a); m3 = nm; }
+    }
+
+    float il0 = (l0 > 0.0f) ? (1.0f / l0) : 0.0f;
+    float il1 = (l1 > 0.0f) ? (1.0f / l1) : 0.0f;
+    float il2 = (l2 > 0.0f) ? (1.0f / l2) : 0.0f;
+    float il3 = (l3 > 0.0f) ? (1.0f / l3) : 0.0f;
+    device bfloat* op = out + ((ulong)m * p.num_heads + h0) * 256ul + d_off;
+    *reinterpret_cast<device bfloat4*>(op)        = bfloat4(o00 * il0);
+    *reinterpret_cast<device bfloat4*>(op + 4u)   = bfloat4(o01 * il0);
+    *reinterpret_cast<device bfloat4*>(op + 256u) = bfloat4(o10 * il1);
+    *reinterpret_cast<device bfloat4*>(op + 260u) = bfloat4(o11 * il1);
+    *reinterpret_cast<device bfloat4*>(op + 512u) = bfloat4(o20 * il2);
+    *reinterpret_cast<device bfloat4*>(op + 516u) = bfloat4(o21 * il2);
+    *reinterpret_cast<device bfloat4*>(op + 768u) = bfloat4(o30 * il3);
+    *reinterpret_cast<device bfloat4*>(op + 772u) = bfloat4(o31 * il3);
+}
+
 struct CompactTreeKvParams {
     uint slot;
     uint base_pos;
