@@ -194,6 +194,7 @@ impl ParaBackend for ChonkBackend {
             "drafter_kind": dr.kind.as_str(),
             "drafter_adapter": drafter_adapter,
             "dflash_replay": dflash_replay,
+            "record_dflash_per_request": true,
             "tree_spec_active": self.scheduler.tree_spec_active && self.scheduler.max_mtp_depth >= 2,
             "tree_nodes": MAX_TREE_NODES,
             "max_suffix_draft": MAX_SUFFIX_DRAFT,

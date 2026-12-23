@@ -899,6 +899,50 @@ def acceptance_position_weights(prop_len: int, gamma: float = 0.78) -> mx.array:
     return mx.array([w / mean for w in raw], dtype=mx.float32)
 
 
+def precompute_base_logit_anchors(
+    model: NemoChonkDFlash2Model,
+    head: FrozenHead,
+    spans: Sequence[ReplaySpan],
+    span_kv_cache: Sequence[List[Tuple[mx.array, mx.array]]],
+    examples: Sequence[DraftExample],
+    prop_len: int = 8,
+    max_ctx_len: int = 512,
+    top_k: int = 64,
+) -> List[Tuple[np.ndarray, np.ndarray, np.ndarray]]:
+    """Precompute compact top-K base-drafter probability anchors ONCE before LoRA steps.
+
+    Anchoring LoRA updates with `kl_base_weight * KL(p_base || p_lora)` prevents overfitting
+    to narrow session styles (e.g. heavy `[THINK]` tool turns) so general coding prompts stay
+    fast while repo-specific patterns still gain acceptance.
+    """
+    k = min(max(1, int(top_k)), int(head.lm_w.shape[0]))
+    anchors: List[Tuple[np.ndarray, np.ndarray, np.ndarray]] = []
+    for ex in examples:
+        sp = spans[ex.span_idx]
+        rope_start = int(sp.meta["rope_pos_start"])
+        h_out = model.forward_block(
+            anchor_id=ex.anchor_id,
+            anchor_pos_in_span=ex.anchor_pos,
+            rope_pos_start=rope_start,
+            span_kv=span_kv_cache[ex.span_idx],
+            head=head,
+            max_ctx_len=max_ctx_len,
+            out_slots=prop_len,
+        )
+        logits = head.lm_logits(h_out)  # [prop_len, vocab]
+        top_idx = mx.argpartition(-logits, kth=k - 1, axis=-1)[:, :k]
+        top_vals = mx.take_along_axis(logits, top_idx, axis=-1)
+        top_p = mx.softmax(top_vals, axis=-1)
+        top_lp = mx.log(mx.maximum(top_p, 1e-12))
+        mx.eval(top_idx, top_p, top_lp)
+        anchors.append((
+            np.array(top_idx, dtype=np.int32, copy=True),
+            np.array(top_p, dtype=np.float16, copy=True),
+            np.array(top_lp, dtype=np.float16, copy=True),
+        ))
+    return anchors
+
+
 def compute_example_loss(
     model: NemoChonkDFlash2Model,
     head: FrozenHead,
@@ -910,10 +954,12 @@ def compute_example_loss(
     max_ctx_len: int = 512,
     miss_weight: float = 1.5,
     long_ctx_weight: float = 1.25,
+    batch_anchors: Optional[Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None,
+    kl_base_weight: float = 0.0,
 ) -> mx.array:
     total_loss = mx.array(0.0, dtype=mx.float32)
     total_w = 0.0
-    for ex in batch:
+    for bi, ex in enumerate(batch):
         sp = spans[ex.span_idx]
         rope_start = int(sp.meta["rope_pos_start"])
         h_out = model.forward_block(
@@ -930,7 +976,16 @@ def compute_example_loss(
         mask = mx.array(ex.mask[:prop_len], dtype=mx.float32)
         ce = nn.losses.cross_entropy(logits, targets, reduction="none")  # [prop_len]
         w_vec = pos_weights * mask
-        ex_loss = mx.sum(ce * w_vec) / mx.maximum(mx.sum(w_vec), 1e-6)
+        w_den = mx.maximum(mx.sum(w_vec), 1e-6)
+        ex_loss = mx.sum(ce * w_vec) / w_den
+        if kl_base_weight > 0.0 and batch_anchors is not None:
+            a_idx, a_p, a_lp = batch_anchors[bi]
+            log_z = mx.logsumexp(logits, axis=-1, keepdims=True)
+            cand_top_lp = mx.take_along_axis(logits, mx.array(a_idx), axis=-1) - log_z
+            p_base = mx.array(a_p, dtype=mx.float32)
+            lp_base = mx.array(a_lp, dtype=mx.float32)
+            kl_pos = mx.maximum(mx.sum(p_base * (lp_base - cand_top_lp), axis=-1), 0.0)
+            ex_loss = ex_loss + kl_base_weight * (mx.sum(kl_pos * w_vec) / w_den)
         w = miss_weight if ex.is_miss else 1.0
         if rope_start + ex.anchor_pos >= 8192 and long_ctx_weight > 0.0:
             w *= long_ctx_weight
@@ -1124,6 +1179,8 @@ def train_drafter_lora(
     gamma: float = 0.78,
     miss_weight: float = 1.5,
     long_ctx_weight: float = 1.25,
+    kl_base_weight: float = 0.35,
+    kl_top_k: int = 64,
     prop_len: int = 8,
     val_frac: float = 0.2,
     max_ctx_len: int = 512,
@@ -1228,15 +1285,33 @@ def train_drafter_lora(
         flush=True,
     )
 
+    base_anchors: Optional[List[Tuple[np.ndarray, np.ndarray, np.ndarray]]] = None
+    if kl_base_weight > 0.0:
+        t_kl = time.time()
+        base_anchors = precompute_base_logit_anchors(
+            model, head, spans, span_kv_cache, train_examples,
+            prop_len=prop_len, max_ctx_len=max_ctx_len, top_k=kl_top_k,
+        )
+        print(
+            f"[train_dflash2_lora] precomputed top-{kl_top_k} base KL anchors "
+            f"(weight={kl_base_weight:.3f}) for {n_train} examples in {time.time() - t_kl:.2f}s",
+            flush=True,
+        )
+
     pos_weights = acceptance_position_weights(prop_len, gamma=gamma)
     optimizer = optim.AdamW(learning_rate=lr, weight_decay=weight_decay)
     rng = np.random.default_rng(seed)
 
-    def _loss_fn(m: NemoChonkDFlash2Model, batch: Sequence[DraftExample]) -> mx.array:
+    def _loss_fn(
+        m: NemoChonkDFlash2Model,
+        batch: Sequence[DraftExample],
+        batch_anc: Optional[Sequence[Tuple[np.ndarray, np.ndarray, np.ndarray]]],
+    ) -> mx.array:
         return compute_example_loss(
             m, head, spans, span_kv_cache, batch, pos_weights,
             prop_len=prop_len, max_ctx_len=max_ctx_len, miss_weight=miss_weight,
-            long_ctx_weight=long_ctx_weight,
+            long_ctx_weight=long_ctx_weight, batch_anchors=batch_anc,
+            kl_base_weight=kl_base_weight,
         )
 
     loss_and_grad = nn.value_and_grad(model, _loss_fn)
@@ -1261,7 +1336,8 @@ def train_drafter_lora(
 
         idxs = rng.integers(0, n_train, size=min(batch_size, n_train))
         batch = [train_examples[int(i)] for i in idxs]
-        loss, grads = loss_and_grad(model, batch)
+        batch_anc = [base_anchors[int(i)] for i in idxs] if base_anchors is not None else None
+        loss, grads = loss_and_grad(model, batch, batch_anc)
         grads, _ = optim.clip_grad_norm(grads, max_norm=1.0)
         optimizer.update(model, grads)
         mx.eval(model.trainable_parameters(), optimizer.state, loss)
@@ -1638,6 +1714,8 @@ def main() -> None:
     ap.add_argument("--gamma", type=float, default=0.78)
     ap.add_argument("--miss-weight", type=float, default=1.5)
     ap.add_argument("--long-ctx-weight", type=float, default=1.25)
+    ap.add_argument("--kl-base-weight", type=float, default=0.35)
+    ap.add_argument("--kl-top-k", type=int, default=64)
     ap.add_argument("--prop-len", type=int, default=8)
     ap.add_argument("--val-frac", type=float, default=0.2)
     ap.add_argument("--max-ctx-len", type=int, default=512)
@@ -1673,6 +1751,8 @@ def main() -> None:
         gamma=args.gamma,
         miss_weight=args.miss_weight,
         long_ctx_weight=args.long_ctx_weight,
+        kl_base_weight=args.kl_base_weight,
+        kl_top_k=args.kl_top_k,
         prop_len=args.prop_len,
         val_frac=args.val_frac,
         max_ctx_len=args.max_ctx_len,

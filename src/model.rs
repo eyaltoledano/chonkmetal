@@ -828,6 +828,24 @@ struct DsaAttnTreeParams {
 
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
+struct DsaAttnTreeSplitParams {
+    slot: u32,
+    base_pos: u32,
+    num_nodes: u32,
+    num_heads: u32,
+    head_dim: u32,
+    dsa_layer_idx: u32,
+    num_dsa_layers: u32,
+    page_tokens: u32,
+    max_pages_per_slot: u32,
+    use_topk: u32,
+    topk: u32,
+    scale: f32,
+    num_splits: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
 struct CompactTreeKvParams {
     slot: u32,
     base_pos: u32,
@@ -948,6 +966,9 @@ struct Workspace {
     idx_w: Buffer,        // BF16 [max_m, idx_heads]
     idx_scores: Buffer,   // F32  [max_m, max_ctx_scores]
     idx_topk: Buffer,     // U32  [max_m, topk]
+    dsa_tree_pm: Buffer,  // F32  [MAX_TREE_NODES, n_heads, 8]
+    dsa_tree_pl: Buffer,  // F32  [MAX_TREE_NODES, n_heads, 8]
+    dsa_tree_po: Buffer,  // F32  [MAX_TREE_NODES, n_heads, 8, head_dim]
     // FFN / MoE scratch
     dense_hid: Buffer,      // BF16 [max_m, intermediate_size]
     shared_hid: Buffer,     // BF16 [max_m, expert_hidden_dim]
@@ -1046,6 +1067,11 @@ impl Workspace {
             idx_w: ctx.alloc_private(max_m * cfg.dsa.n_heads * 2)?,
             idx_scores: ctx.alloc_private(max_score_elems * 4)?,
             idx_topk: ctx.alloc_private(max_m * cfg.dsa.topk * 4)?,
+            dsa_tree_pm: ctx.alloc_private(MAX_TREE_NODES * cfg.num_attention_heads * 8 * 4)?,
+            dsa_tree_pl: ctx.alloc_private(MAX_TREE_NODES * cfg.num_attention_heads * 8 * 4)?,
+            dsa_tree_po: ctx.alloc_private(
+                MAX_TREE_NODES * cfg.num_attention_heads * 8 * cfg.head_dim * 4,
+            )?,
             dense_hid: ctx.alloc_private(max_m * cfg.intermediate_size * 2)?,
             shared_hid: ctx.alloc_private(max_m * cfg.moe.expert_hidden_dim * 2)?,
             router_logits: ctx.alloc_private(max_m * max_experts * 4)?,
@@ -1716,18 +1742,9 @@ impl ChonkEngine {
              -> Result<()> {
                 self.dispatch_linear_offset(p, lin, xb, xo, yb, yo, m, false)
             };
-            let mut any = false;
-            for &(slot, row_off, start_pos, rows) in items {
-                if rows == 0 {
-                    continue;
-                }
-                if any {
-                    pass.barrier();
-                }
-                df2.encode_absorb_rows(&pass, slot, &df2.tap_buf, row_off, start_pos, rows, &disp)?;
-                any = true;
-            }
-            if any {
+            let total_rows: usize = items.iter().map(|it| it.3).sum();
+            if total_rows > 0 {
+                df2.encode_absorb_multilane(&pass, items, &disp)?;
                 pass.commit_wait();
             }
         }
@@ -1929,6 +1946,117 @@ impl ChonkEngine {
         Ok(tree)
     }
 
+    /// Single-CB batched 5-layer DFlash2 multi-lane linear drafting (`B = 1..=4`, `ml_k = 1..=3`):
+    /// reads all 5 DFlash2 layers and the LM head ONCE across all active lanes instead of `B` times!
+    pub fn dflash2_draft_multilane(
+        &mut self,
+        lanes: &[(usize, u32, usize, f32)], // (slot, anchor_tok, anchor_pos, temperature)
+        ml_k: usize,
+    ) -> Result<Vec<Vec<u32>>> {
+        if self.prime_in_flight {
+            self.wait_pending_async();
+        }
+        let Some(ref df2) = self.dflash2 else {
+            anyhow::bail!("DFlash2 drafter is not loaded");
+        };
+        for &(slot, _, anchor_pos, _) in lanes {
+            ensure!(
+                df2.slot_caches[slot].end == anchor_pos,
+                "DFlash2 slot {slot} context gap: ring end {} != anchor_pos {anchor_pos}",
+                df2.slot_caches[slot].end
+            );
+        }
+
+        let use_full_head = std::env::var("CHONKMETAL_DF2_FULL_HEAD")
+            .ok()
+            .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        let (draft_lm_head, shortlist_lut) = if !use_full_head {
+            if let Some(ref sl) = self.mtp_lm_head_short {
+                (&sl.linear, Some(&sl.id_map))
+            } else {
+                (&self.weights.lm_head, None)
+            }
+        } else {
+            (&self.weights.lm_head, None)
+        };
+
+        let emb_bits = match self.weights.embed_tokens.kind {
+            LinearKind::AffineQ4G64 => 4u32,
+            LinearKind::AffineQ6G64 => 6u32,
+            LinearKind::AffineQ8G64 => 8u32,
+            LinearKind::Bf16 => 16u32,
+        };
+        let h = self.weights.config.hidden_size;
+        let gs = self.weights.embed_tokens.group_size.max(64) as u32;
+        let dummy_sb = self.weights.embed_tokens.weight.buf.as_ref();
+        let (es_buf, es_off) = self
+            .weights
+            .embed_tokens
+            .scales
+            .as_ref()
+            .map_or((dummy_sb, 0), |s| (s.buf.as_ref(), s.offset));
+        let (eb_buf, eb_off) = self
+            .weights
+            .embed_tokens
+            .biases
+            .as_ref()
+            .map_or((dummy_sb, 0), |s| (s.buf.as_ref(), s.offset));
+
+        let disp_embed = |p: &ComputePass<'_>, ids_buf: &Buffer, out_buf: &Buffer, m: usize| -> Result<()> {
+            let ep = EmbedParams {
+                m: m as u32,
+                hidden: h as u32,
+                group_size: gs,
+                bits: emb_bits,
+                num_residuals: 1,
+            };
+            p.dispatch(
+                &self.kernels.embed_affine_bf16,
+                &[
+                    (ids_buf.as_ref(), 0),
+                    (
+                        self.weights.embed_tokens.weight.buf.as_ref(),
+                        self.weights.embed_tokens.weight.offset,
+                    ),
+                    (es_buf, es_off),
+                    (eb_buf, eb_off),
+                    (out_buf.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&ep)],
+                Grid::Threads {
+                    grid: (h, m, 1),
+                    tg: (256.min(h), 1, 1),
+                },
+            )
+        };
+        let disp_lin = |p: &ComputePass<'_>,
+                        lin: &QLinear,
+                        xb: &Buffer,
+                        xo: usize,
+                        yb: &Buffer,
+                        yo: usize,
+                        m: usize|
+         -> Result<()> {
+            self.dispatch_linear_offset(p, lin, xb, xo, yb, yo, m, false)
+        };
+
+        let pass = self.begin_pass()?;
+        df2.encode_draft_blocks_multilane(
+            &pass,
+            lanes,
+            ml_k,
+            draft_lm_head,
+            shortlist_lut,
+            &disp_embed,
+            &disp_lin,
+        )?;
+        pass.commit_wait();
+        let drafts = df2.read_drafted_multilane(lanes.len(), ml_k)?;
+        self.pending_cmd = None;
+        self.prime_in_flight = false;
+        Ok(drafts)
+    }
+
     /// Flush/absorb non-contiguous winning tree rows from `df2.tap_buf` into `slot`'s KV rings
     /// (used when transitioning from a DFlash2 tree step to SuffixDrafter or multi-lane decode).
     pub fn dflash2_absorb_tree_rows(
@@ -2093,7 +2221,7 @@ impl ChonkEngine {
                     },
                 )
             }
-            LinearKind::AffineQ4G64 if m >= 64 && lin.out_dim >= 3072 && lin.in_dim % 64 == 0 => {
+            LinearKind::AffineQ4G64 if m >= 48 && lin.out_dim >= 3072 && lin.in_dim % 64 == 0 => {
                 let s = lin.scales.as_ref().unwrap();
                 let b = lin.biases.as_ref().unwrap();
                 pass.dispatch(
@@ -2112,7 +2240,7 @@ impl ChonkEngine {
                     },
                 )
             }
-            LinearKind::AffineQ4G64 if m >= 64 && lin.in_dim % 64 == 0 => {
+            LinearKind::AffineQ4G64 if m >= 48 && lin.in_dim % 64 == 0 => {
                 let s = lin.scales.as_ref().unwrap();
                 let b = lin.biases.as_ref().unwrap();
                 pass.dispatch(
@@ -4712,6 +4840,17 @@ impl ChonkEngine {
                         &self.kernels.dsa_indexer_scores_tiled,
                         Grid::Threadgroups {
                             groups: (max_seq_len.div_ceil(32), sub_m.div_ceil(32), 1),
+                            tg: (32, 4, 1),
+                        },
+                    )
+                } else if can_tile
+                    && (2..=8).contains(&sub_m)
+                    && std::env::var_os("CHONKMETAL_IDX_MULTI_M").is_some()
+                {
+                    (
+                        &self.kernels.dsa_indexer_scores_multi_m,
+                        Grid::Threadgroups {
+                            groups: (max_seq_len.div_ceil(16), 1, 1),
                             tg: (32, 4, 1),
                         },
                     )
@@ -8553,8 +8692,23 @@ impl ChonkEngine {
                     weight_scale: 1.0 / ((cfg.dsa.n_heads * cfg.dsa.head_dim) as f32).sqrt(),
                     check_tree_b: 0,
                 };
+                let use_multi_m = cfg.dsa.n_heads == 4
+                    && cfg.dsa.head_dim == 128
+                    && (2..=8).contains(&sub_m)
+                    && std::env::var_os("CHONKMETAL_IDX_MULTI_M").is_some();
+                let (idx_kern, idx_grid) = if use_multi_m {
+                    (
+                        &self.kernels.dsa_indexer_scores_multi_m,
+                        Grid::Threadgroups { groups: (base_pos.div_ceil(16), 1, 1), tg: (32, 4, 1) },
+                    )
+                } else {
+                    (
+                        &self.kernels.dsa_indexer_scores,
+                        Grid::Threadgroups { groups: (base_pos.div_ceil(16), sub_m, 1), tg: (32, 4, 1) },
+                    )
+                };
                 pass.dispatch(
-                    &self.kernels.dsa_indexer_scores,
+                    idx_kern,
                     &[
                         (self.ws.idx_q.as_ref(), row0 * idx_q_row_bytes),
                         (self.ws.idx_w.as_ref(), row0 * idx_w_row_bytes),
@@ -8566,7 +8720,7 @@ impl ChonkEngine {
                         (self.ws.tree_b_meta.as_ref(), 0),
                     ],
                     &[bytemuck::bytes_of(&sc_p)],
-                    Grid::Threadgroups { groups: (base_pos.div_ceil(16), sub_m, 1), tg: (32, 4, 1) },
+                    idx_grid,
                 )?;
                 pass.barrier();
                 let tk_p = TopKParams {
@@ -8589,36 +8743,104 @@ impl ChonkEngine {
             }
         }
 
-        let attn_p = DsaAttnTreeParams {
-            slot: slot as u32,
-            base_pos: base_pos as u32,
-            num_nodes: tree_kv_span as u32,
-            num_heads: cfg.num_attention_heads as u32,
-            head_dim: cfg.head_dim as u32,
-            dsa_layer_idx: dsa_layer_idx as u32,
-            num_dsa_layers: num_dsa_total as u32,
-            page_tokens: PAGE_TOKENS as u32,
-            max_pages_per_slot: self.state.mgr.max_pages_per_slot as u32,
-            use_topk: u32::from(use_topk),
-            topk: topk as u32,
-            scale: 1.0 / (cfg.head_dim as f32).sqrt(),
-        };
-        let (tree_attn_kern, tree_attn_grid) = self.select_tree_dsa_kernel(cfg, m, use_topk);
-        pass.dispatch(
-            tree_attn_kern,
-            &[
-                (self.ws.dsa_q.as_ref(), 0),
-                (self.state.k_pool.as_ref(), 0),
-                (self.state.v_pool.as_ref(), 0),
-                (page_table_buf.as_ref(), 0),
-                (self.ws.tree_anc_mask.as_ref(), 0),
-                (self.ws.idx_topk.as_ref(), 0),
-                (self.ws.dsa_o.as_ref(), 0),
-            ],
-            &[bytemuck::bytes_of(&attn_p)],
-            tree_attn_grid,
-        )?;
-        pass.barrier();
+        let pref_count = if use_topk { topk } else { base_pos };
+        let tree_mode_env = std::env::var("CHONKMETAL_TREE_DSA_MODE").ok();
+        let use_split_r4 = cfg.head_dim == 256
+            && cfg.num_attention_heads % 4 == 0
+            && tree_kv_span <= MAX_TREE_NODES
+            && pref_count >= 512
+            && tree_mode_env
+                .as_deref()
+                .map_or(true, |v| v == "split_r4");
+        if use_split_r4 {
+            let default_splits = if pref_count >= 1024 { 4usize } else { 2usize };
+            let num_splits = std::env::var("CHONKMETAL_TREE_DSA_SPLITS")
+                .ok()
+                .and_then(|s| s.parse::<usize>().ok())
+                .unwrap_or(default_splits)
+                .clamp(1, 8);
+            let sp = DsaAttnTreeSplitParams {
+                slot: slot as u32,
+                base_pos: base_pos as u32,
+                num_nodes: tree_kv_span as u32,
+                num_heads: cfg.num_attention_heads as u32,
+                head_dim: cfg.head_dim as u32,
+                dsa_layer_idx: dsa_layer_idx as u32,
+                num_dsa_layers: num_dsa_total as u32,
+                page_tokens: PAGE_TOKENS as u32,
+                max_pages_per_slot: self.state.mgr.max_pages_per_slot as u32,
+                use_topk: u32::from(use_topk),
+                topk: topk as u32,
+                scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+                num_splits: num_splits as u32,
+            };
+            pass.dispatch(
+                &self.kernels.dsa_paged_attention_tree_split_r4,
+                &[
+                    (self.ws.dsa_q.as_ref(), 0),
+                    (self.state.k_pool.as_ref(), 0),
+                    (self.state.v_pool.as_ref(), 0),
+                    (page_table_buf.as_ref(), 0),
+                    (self.ws.tree_anc_mask.as_ref(), 0),
+                    (self.ws.idx_topk.as_ref(), 0),
+                    (self.ws.dsa_tree_pm.as_ref(), 0),
+                    (self.ws.dsa_tree_pl.as_ref(), 0),
+                    (self.ws.dsa_tree_po.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&sp)],
+                Grid::Threadgroups {
+                    groups: (cfg.num_attention_heads / 4, m, num_splits),
+                    tg: (32, 4, 1),
+                },
+            )?;
+            pass.barrier();
+            pass.dispatch(
+                &self.kernels.dsa_paged_attention_tree_merge,
+                &[
+                    (self.ws.dsa_tree_pm.as_ref(), 0),
+                    (self.ws.dsa_tree_pl.as_ref(), 0),
+                    (self.ws.dsa_tree_po.as_ref(), 0),
+                    (self.ws.dsa_o.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&sp)],
+                Grid::Threadgroups {
+                    groups: (cfg.num_attention_heads, m, 1),
+                    tg: (32, 1, 1),
+                },
+            )?;
+            pass.barrier();
+        } else {
+            let attn_p = DsaAttnTreeParams {
+                slot: slot as u32,
+                base_pos: base_pos as u32,
+                num_nodes: tree_kv_span as u32,
+                num_heads: cfg.num_attention_heads as u32,
+                head_dim: cfg.head_dim as u32,
+                dsa_layer_idx: dsa_layer_idx as u32,
+                num_dsa_layers: num_dsa_total as u32,
+                page_tokens: PAGE_TOKENS as u32,
+                max_pages_per_slot: self.state.mgr.max_pages_per_slot as u32,
+                use_topk: u32::from(use_topk),
+                topk: topk as u32,
+                scale: 1.0 / (cfg.head_dim as f32).sqrt(),
+            };
+            let (tree_attn_kern, tree_attn_grid) = self.select_tree_dsa_kernel(cfg, m, use_topk);
+            pass.dispatch(
+                tree_attn_kern,
+                &[
+                    (self.ws.dsa_q.as_ref(), 0),
+                    (self.state.k_pool.as_ref(), 0),
+                    (self.state.v_pool.as_ref(), 0),
+                    (page_table_buf.as_ref(), 0),
+                    (self.ws.tree_anc_mask.as_ref(), 0),
+                    (self.ws.idx_topk.as_ref(), 0),
+                    (self.ws.dsa_o.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&attn_p)],
+                tree_attn_grid,
+            )?;
+            pass.barrier();
+        }
 
         self.dispatch_linear(pass, &dsa.o_proj, &self.ws.dsa_o, y_out, m, false)
     }
@@ -8823,6 +9045,18 @@ impl ChonkEngine {
                         &self.kernels.dsa_indexer_scores_tiled,
                         Grid::Threadgroups {
                             groups: (max_seq_len.div_ceil(32), sub_m.div_ceil(32), 1),
+                            tg: (32, 4, 1),
+                        },
+                    )
+                } else if can_tile
+                    && !check_tree_b
+                    && (2..=8).contains(&sub_m)
+                    && std::env::var_os("CHONKMETAL_IDX_MULTI_M").is_some()
+                {
+                    (
+                        &self.kernels.dsa_indexer_scores_multi_m,
+                        Grid::Threadgroups {
+                            groups: (max_seq_len.div_ceil(16), 1, 1),
                             tg: (32, 4, 1),
                         },
                     )
@@ -10313,6 +10547,110 @@ mod tests {
             }
             eprintln!("M4 Max GPU dsa_indexer_scores (16-pos vec) max abs err = {max_idx_err:.6}");
             assert!(max_idx_err < 1e-4, "dsa_indexer_scores err too high: {max_idx_err}");
+
+            // 7b. Verify `dsa_indexer_scores_multi_m` (M=6, single-slot) is bit-exact vs `dsa_indexer_scores`!
+            {
+                let b_sc_mm = ctx.alloc_shared(dm * seq_len * 4).unwrap();
+                let pass = ctx.begin_serial().unwrap();
+                pass.dispatch(
+                    &kernels.dsa_indexer_scores_multi_m,
+                    &[
+                        (b_qi.as_ref(), 0), (b_wi.as_ref(), 0), (b_ip.as_ref(), 0),
+                        (b_sl.as_ref(), 0), (b_qp.as_ref(), 0), (b_pt.as_ref(), 0),
+                        (b_sc_mm.as_ref(), 0), (b_tb_zero.as_ref(), 0),
+                    ],
+                    &[bytemuck::bytes_of(&sc_p)],
+                    Grid::Threadgroups { groups: (seq_len.div_ceil(16), 1, 1), tg: (32, 4, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                let gpu_sc_mm = buf_as_slice::<f32>(&b_sc_mm, dm * seq_len);
+                let mut max_mm_err = 0.0f32;
+                for idx in 0..(dm * seq_len) {
+                    let a = gpu_sc[idx];
+                    let b = gpu_sc_mm[idx];
+                    if a.is_infinite() {
+                        assert!(b.is_infinite() && b.is_sign_negative(), "multi_m -inf mismatch at {idx}: {b}");
+                    } else {
+                        max_mm_err = max_mm_err.max((a - b).abs());
+                    }
+                }
+                eprintln!("M4 Max GPU dsa_indexer_scores_multi_m vs base max abs err = {max_mm_err:.6}");
+                assert!(max_mm_err < 1e-5, "dsa_indexer_scores_multi_m err too high: {max_mm_err}");
+            }
+
+            // 7c. Verify `dsa_paged_attention_tree_split_r4 + merge` vs `dsa_paged_attention_tree` (sparse + tree ancestors!)
+            {
+                let base_pos = seq_len - dm;
+                let anc_masks: Vec<u32> = (0..dm).map(|r| (1u32 << (r + 1)) - 1).collect();
+                let q_tree: Vec<bf16> = (0..dm * num_heads * head_dim)
+                    .map(|i| bf16::from_f32((((i * 29) % 53) as f32 - 26.0) * 0.03))
+                    .collect();
+                let k_tree: Vec<f16> = (0..pages * page_tokens * head_dim)
+                    .map(|i| f16::from_f32((((i * 17) % 43) as f32 - 21.0) * 0.03))
+                    .collect();
+                let v_tree: Vec<f16> = (0..pages * page_tokens * head_dim)
+                    .map(|i| f16::from_f32((((i * 31) % 47) as f32 - 23.0) * 0.03))
+                    .collect();
+                let tk_n = 28usize;
+                let mut tk_v = vec![0xFFFF_FFFFu32; dm * tk_n];
+                for mi in 0..dm {
+                    for j in 0..23 {
+                        tk_v[mi * tk_n + j] = if j % 6 == 3 { 0xFFFF_FFFF } else { ((j * 3 + mi) % base_pos) as u32 };
+                    }
+                }
+                let b_qt = ctx.alloc_shared_bytes(bytemuck::cast_slice(&q_tree)).unwrap();
+                let b_kt = ctx.alloc_shared_bytes(bytemuck::cast_slice(&k_tree)).unwrap();
+                let b_vt = ctx.alloc_shared_bytes(bytemuck::cast_slice(&v_tree)).unwrap();
+                let b_am = ctx.alloc_shared_bytes(bytemuck::cast_slice(&anc_masks)).unwrap();
+                let b_tk = ctx.alloc_shared_bytes(bytemuck::cast_slice(&tk_v)).unwrap();
+                let b_o_ref = ctx.alloc_shared(dm * num_heads * head_dim * 2).unwrap();
+                let b_o_sp = ctx.alloc_shared(dm * num_heads * head_dim * 2).unwrap();
+                let num_splits = 4usize;
+                let b_pm = ctx.alloc_shared(dm * num_heads * num_splits * 4).unwrap();
+                let b_pl = ctx.alloc_shared(dm * num_heads * num_splits * 4).unwrap();
+                let b_po = ctx.alloc_shared(dm * num_heads * num_splits * head_dim * 4).unwrap();
+
+                let ap_ref = DsaAttnTreeParams {
+                    slot: 0, base_pos: base_pos as u32, num_nodes: dm as u32,
+                    num_heads: num_heads as u32, head_dim: head_dim as u32,
+                    dsa_layer_idx: 0, num_dsa_layers: 1, page_tokens: page_tokens as u32,
+                    max_pages_per_slot: pages as u32, use_topk: 1, topk: tk_n as u32,
+                    scale: 1.0 / (head_dim as f32).sqrt(),
+                };
+                let ap_sp = DsaAttnTreeSplitParams {
+                    slot: 0, base_pos: base_pos as u32, num_nodes: dm as u32,
+                    num_heads: num_heads as u32, head_dim: head_dim as u32,
+                    dsa_layer_idx: 0, num_dsa_layers: 1, page_tokens: page_tokens as u32,
+                    max_pages_per_slot: pages as u32, use_topk: 1, topk: tk_n as u32,
+                    scale: 1.0 / (head_dim as f32).sqrt(), num_splits: num_splits as u32,
+                };
+                let pass = ctx.begin_serial().unwrap();
+                pass.dispatch(
+                    &kernels.dsa_paged_attention_tree,
+                    &[(b_qt.as_ref(), 0), (b_kt.as_ref(), 0), (b_vt.as_ref(), 0), (b_pt.as_ref(), 0), (b_am.as_ref(), 0), (b_tk.as_ref(), 0), (b_o_ref.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&ap_ref)],
+                    Grid::Threadgroups { groups: (num_heads, dm, 1), tg: (32, 1, 1) },
+                ).unwrap();
+                pass.dispatch(
+                    &kernels.dsa_paged_attention_tree_split_r4,
+                    &[(b_qt.as_ref(), 0), (b_kt.as_ref(), 0), (b_vt.as_ref(), 0), (b_pt.as_ref(), 0), (b_am.as_ref(), 0), (b_tk.as_ref(), 0), (b_pm.as_ref(), 0), (b_pl.as_ref(), 0), (b_po.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&ap_sp)],
+                    Grid::Threadgroups { groups: (num_heads / 4, dm, num_splits), tg: (32, 4, 1) },
+                ).unwrap();
+                pass.barrier();
+                pass.dispatch(
+                    &kernels.dsa_paged_attention_tree_merge,
+                    &[(b_pm.as_ref(), 0), (b_pl.as_ref(), 0), (b_po.as_ref(), 0), (b_o_sp.as_ref(), 0)],
+                    &[bytemuck::bytes_of(&ap_sp)],
+                    Grid::Threadgroups { groups: (num_heads, dm, 1), tg: (32, 1, 1) },
+                ).unwrap();
+                pass.commit_wait();
+                let o_ref = buf_as_slice::<bf16>(&b_o_ref, dm * num_heads * head_dim);
+                let o_sp = buf_as_slice::<bf16>(&b_o_sp, dm * num_heads * head_dim);
+                let max_sp_err = o_ref.iter().zip(o_sp.iter()).map(|(a, b)| (a.to_f32() - b.to_f32()).abs()).fold(0.0f32, f32::max);
+                eprintln!("M4 Max GPU dsa_paged_attention_tree_split_r4 vs mqa1 max abs err = {max_sp_err:.6}");
+                assert!(max_sp_err < 2e-3, "dsa_paged_attention_tree_split_r4 err too high: {max_sp_err}");
+            }
 
             // MQA2 & MQA16 parity vs baseline `dsa_paged_attention` (both dense & sparse topk with sentinels!)
             let q_attn: Vec<bf16> = (0..dm * num_heads * head_dim)

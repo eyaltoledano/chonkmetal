@@ -452,9 +452,15 @@ async fn cmd_serve(
     let t0 = Instant::now();
     let skip_mtp_kv_pool = drafter.as_deref().is_some_and(DFlash2Config::is_dflash2_dir)
         && std::env::var_os("CHONKMETAL_PRIME_MTP_WITH_DF2").is_none();
+    let adapters_dir = adapters.or_else(|| {
+        std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chonkmetal").join("adapters"))
+    });
+    if let Some(ref adir) = adapters_dir {
+        let _ = std::fs::create_dir_all(adir);
+    }
     let mut engine = ChonkEngine::load_with_options(
         &model,
-        adapters.as_deref(),
+        adapters_dir.as_deref(),
         slots,
         context,
         skip_mtp_kv_pool,

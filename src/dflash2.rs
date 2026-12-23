@@ -26,7 +26,8 @@ use crate::speculate::{SpecTree, SpecTreeTopology, MAX_TREE_NODES};
 use crate::weights::{pack_affine_q4_g64, LinearKind, QLinear, TensorSlice};
 
 pub const DF2_MSL: &str = include_str!("dflash2.metal");
-pub const DF2_GLOBAL_WINDOW: usize = 16384;
+pub const DF2_GLOBAL_WINDOW: usize = 4096;
+pub const DF2_MAX_GLOBAL_WINDOW: usize = 16384;
 pub const DF2_ABSORB_CHUNK: usize = 512;
 pub const DF2_KEY_BLOCK: usize = 256;
 pub const DF2_HEAD_DIM: usize = 128;
@@ -43,6 +44,7 @@ pub struct DFlash2Config {
     pub intermediate_size: usize,
     pub vocab_size: usize,
     pub sliding_window: usize,
+    pub global_window: usize,
     pub block_size: usize,
     pub mask_token_id: u32,
     pub selector_rank: usize,
@@ -80,25 +82,17 @@ impl DFlash2Config {
 
     pub fn layer_span(&self, layer: usize) -> usize {
         if self.is_global_layer[layer] {
-            DF2_GLOBAL_WINDOW
+            self.global_window
         } else {
             self.sliding_window
         }
     }
 
-    /// Runtime attention window span for `layer`, allowing `CHONKMETAL_DF2_GLOBAL_WINDOW`
-    /// (`256..=16384`) to cap Layer 4 NoPE attention without shrinking the underlying KV ring.
+    /// Runtime attention window span for `layer` (cached from `CHONKMETAL_DF2_GLOBAL_WINDOW`
+    /// at load time; defaults to `4096`, overridable up to `16384`).
+    #[inline]
     pub fn effective_layer_span(&self, layer: usize) -> usize {
-        let base = self.layer_span(layer);
-        if self.is_global_layer[layer] {
-            std::env::var("CHONKMETAL_DF2_GLOBAL_WINDOW")
-                .ok()
-                .and_then(|s| s.parse::<usize>().ok())
-                .map(|w| w.clamp(256, base))
-                .unwrap_or(base)
-        } else {
-            base
-        }
+        self.layer_span(layer)
     }
 
     pub fn layer_ring(&self, layer: usize) -> usize {
@@ -253,6 +247,12 @@ impl DFlash2Config {
             }
         }
 
+        let global_window = std::env::var("CHONKMETAL_DF2_GLOBAL_WINDOW")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .map(|w| w.clamp(256, DF2_MAX_GLOBAL_WINDOW))
+            .unwrap_or(DF2_GLOBAL_WINDOW);
+
         Ok(Self {
             num_layers,
             num_heads,
@@ -261,6 +261,7 @@ impl DFlash2Config {
             intermediate_size,
             vocab_size,
             sliding_window,
+            global_window,
             block_size,
             mask_token_id,
             selector_rank,
@@ -1123,11 +1124,15 @@ pub struct DFlash2Drafter {
     // Target tap capture buffer: [max_m, taps * hidden] BF16 (GPU-private)
     pub tap_buf: Buffer,
     pub tap_max_m: usize,
+    pub max_batch: usize,
     // Lazily-allocated shared readback buffer for `.df2span` replay capture (zero RAM when off!)
     pub replay_stage: Option<(Buffer, usize)>,
-    // Gather scratch for non-contiguous tree winning path rows
-    pub gather_rows: Buffer, // Shared U32 [MAX_TREE_NODES]
-    pub tap_gather: Buffer,  // Private BF16 [MAX_TREE_NODES, tap_width]
+    // Gather scratch for non-contiguous tree winning path rows & multi-lane absorb
+    pub gather_rows: Buffer, // Shared U32 [max(MAX_TREE_NODES, 64)]
+    pub tap_gather: Buffer,  // Private BF16 [max(MAX_TREE_NODES, 64), tap_width]
+    // Gather scratch for batched multi-lane LM-head + CandidateSelector projection (`B * K <= block-1`)
+    pub draft_gather_rows: Buffer, // Shared U32 [block-1]
+    pub x_draft: Buffer,           // Private BF16 [block-1, H]
     // Absorb scratch ([DF2_ABSORB_CHUNK, ...])
     pub fcx: Buffer,
     pub hctx: Buffer,
@@ -1294,6 +1299,9 @@ impl DFlash2Drafter {
         }
 
         let n = cfg.block_size;
+        let max_batch = max_slots.clamp(1, 4);
+        let bn = max_batch * n;
+        let gather_cap = MAX_TREE_NODES.max(64);
         let slots = n - 1;
         let max_chunks = cfg.vocab_size.div_ceil(2048);
         let parts = cfg.num_heads * n * cfg.max_key_blocks();
@@ -1303,7 +1311,7 @@ impl DFlash2Drafter {
         }
 
         eprintln!(
-            "[chonkmetal-dflash2] loaded {} (L={}, block={}, Q{}_G64 layers / Q{} fc, taps={:?}, {} slots) in {:.2}s",
+            "[chonkmetal-dflash2] loaded {} (L={}, block={}, Q{}_G64 layers / Q{} fc, taps={:?}, {} slots, max_batch={}) in {:.2}s",
             st_path.display(),
             cfg.num_layers,
             cfg.block_size,
@@ -1311,41 +1319,45 @@ impl DFlash2Drafter {
             fc_bits,
             cfg.target_layer_ids,
             max_slots,
+            max_batch,
             t0.elapsed().as_secs_f64()
         );
 
         Ok(Self {
             tap_buf: ctx.alloc_private(max_m * cfg.tap_width() * 2)?,
             tap_max_m: max_m,
-            gather_rows: ctx.alloc_shared(MAX_TREE_NODES * 4)?,
-            tap_gather: ctx.alloc_private(MAX_TREE_NODES * cfg.tap_width() * 2)?,
+            max_batch,
+            gather_rows: ctx.alloc_shared(gather_cap * 4)?,
+            tap_gather: ctx.alloc_private(gather_cap * cfg.tap_width() * 2)?,
+            draft_gather_rows: ctx.alloc_shared(slots * 4)?,
+            x_draft: ctx.alloc_private(slots * h * 2)?,
             fcx: ctx.alloc_private(DF2_ABSORB_CHUNK * h * 2)?,
             hctx: ctx.alloc_private(DF2_ABSORB_CHUNK * h * 2)?,
             absorb_kv,
-            ids: ctx.alloc_shared(n * 4)?,
-            emb_bf16: ctx.alloc_private(n * h * 2)?,
-            resid: ctx.alloc_private(n * h * 4)?,
-            x: ctx.alloc_private(n * h * 2)?,
-            xc: ctx.alloc_private(n * h * 2)?,
-            dyn_buf: ctx.alloc_private(n * cfg.dyn_width() * 2)?,
-            qkv: ctx.alloc_private(n * (qw + 2 * kvw) * 2)?,
-            q: ctx.alloc_private(n * qw * 2)?,
-            pm: ctx.alloc_private(parts * 4)?,
-            pl: ctx.alloc_private(parts * 4)?,
-            po: ctx.alloc_private(parts * DF2_HEAD_DIM * 4)?,
-            attn: ctx.alloc_private(n * qw * 2)?,
-            y: ctx.alloc_private(n * h * 2)?,
-            gu: ctx.alloc_private(n * 2 * cfg.intermediate_size * 2)?,
-            act: ctx.alloc_private(n * cfg.intermediate_size * 2)?,
+            ids: ctx.alloc_shared(bn * 4)?,
+            emb_bf16: ctx.alloc_private(bn * h * 2)?,
+            resid: ctx.alloc_private(bn * h * 4)?,
+            x: ctx.alloc_private(bn * h * 2)?,
+            xc: ctx.alloc_private(bn * h * 2)?,
+            dyn_buf: ctx.alloc_private(bn * cfg.dyn_width() * 2)?,
+            qkv: ctx.alloc_private(bn * (qw + 2 * kvw) * 2)?,
+            q: ctx.alloc_private(bn * qw * 2)?,
+            pm: ctx.alloc_private(max_batch * parts * 4)?,
+            pl: ctx.alloc_private(max_batch * parts * 4)?,
+            po: ctx.alloc_private(max_batch * parts * DF2_HEAD_DIM * 4)?,
+            attn: ctx.alloc_private(bn * qw * 2)?,
+            y: ctx.alloc_private(bn * h * 2)?,
+            gu: ctx.alloc_private(bn * 2 * cfg.intermediate_size * 2)?,
+            act: ctx.alloc_private(bn * cfg.intermediate_size * 2)?,
             logits_bf16: ctx.alloc_private(slots * cfg.vocab_size * 2)?,
             hid_proj: ctx.alloc_private(slots * cfg.selector_rank * 2)?,
             pvals: ctx.alloc_private(slots * max_chunks * cfg.selector_top_k * 4)?,
             pids: ctx.alloc_private(slots * max_chunks * cfg.selector_top_k * 4)?,
             tvals: ctx.alloc_private(slots * cfg.selector_top_k * 4)?,
             tids: ctx.alloc_private(slots * cfg.selector_top_k * 4)?,
-            seq: ctx.alloc_shared(n * 4)?,
-            probs: ctx.alloc_shared(slots * 4)?,
-            tree_parents: ctx.alloc_shared(n * 4)?,
+            seq: ctx.alloc_shared(bn * 4)?,
+            probs: ctx.alloc_shared(max_batch * slots * 4)?,
+            tree_parents: ctx.alloc_shared(bn * 4)?,
             config: cfg,
             base_st_path: st_path,
             quant_bits: bits,
@@ -1698,7 +1710,601 @@ impl DFlash2Drafter {
         Ok(())
     }
 
-    /// Encode full 5-layer DFlash2 `block_size=16` draft + `CandidateSelector` tree/chain walk
+    /// Batched multi-lane absorb: reads `fc` (94 MB BF16) and all 5 `kv_fused` weights ONCE
+    /// across all active lanes (`total_rows <= 64`), then writes each lane's KV ring concurrently!
+    pub fn encode_absorb_multilane<F>(
+        &self,
+        pass: &ComputePass<'_>,
+        items: &[(usize, usize, usize, usize)], // (slot, tap_row_off, start_pos, rows)
+        dispatch_lin: &F,
+    ) -> Result<()>
+    where
+        F: Fn(&ComputePass<'_>, &QLinear, &Buffer, usize, &Buffer, usize, usize) -> Result<()>,
+    {
+        let total_rows: usize = items.iter().map(|it| it.3).sum();
+        if total_rows == 0 {
+            return Ok(());
+        }
+        let gather_cap = MAX_TREE_NODES.max(64).min(DF2_ABSORB_CHUNK);
+        if total_rows > gather_cap {
+            let mut any = false;
+            for &(slot, row_off, start_pos, rows) in items {
+                if rows == 0 {
+                    continue;
+                }
+                if any {
+                    pass.barrier();
+                }
+                self.encode_absorb_rows(pass, slot, &self.tap_buf, row_off, start_pos, rows, dispatch_lin)?;
+                any = true;
+            }
+            return Ok(());
+        }
+
+        let cfg = &self.config;
+        let kvw = cfg.kv_width();
+        {
+            let gr = buf_as_mut_slice::<u32>(&self.gather_rows, total_rows);
+            let mut idx = 0usize;
+            for &(_, row_off, _, rows) in items {
+                for r in 0..rows {
+                    gr[idx] = (row_off + r) as u32;
+                    idx += 1;
+                }
+            }
+        }
+
+        // 1. Gather all lanes' accepted tap rows contiguously into `tap_gather`
+        let ga = Df2GatherArgs {
+            count: total_rows as u32,
+            row_elems: cfg.tap_width() as u32,
+        };
+        pass.dispatch(
+            &self.kernels.gather_taps,
+            &[
+                (self.tap_buf.as_ref(), 0),
+                (self.gather_rows.as_ref(), 0),
+                (self.tap_gather.as_ref(), 0),
+            ],
+            &[bytemuck::bytes_of(&ga)],
+            Grid::Threads {
+                grid: (cfg.tap_width() / 4, total_rows, 1),
+                tg: (64, 1, 1),
+            },
+        )?;
+        pass.barrier();
+
+        // 2. ONE batched `fc` + ONE `hidden_norm` + 5 concurrent batched `kv_fused`!
+        dispatch_lin(pass, &self.fc, &self.tap_gather, 0, &self.fcx, 0, total_rows)?;
+        pass.barrier();
+        let na = Df2NormArgs {
+            rows: total_rows as u32,
+            width: cfg.hidden_size as u32,
+            eps: cfg.rms_norm_eps,
+            _pad: 0,
+        };
+        pass.dispatch(
+            &self.kernels.rms_norm,
+            &[
+                (self.fcx.as_ref(), 0),
+                (self.hidden_norm.as_ref(), 0),
+                (self.hctx.as_ref(), 0),
+            ],
+            &[bytemuck::bytes_of(&na)],
+            Grid::Threadgroups {
+                groups: (total_rows, 1, 1),
+                tg: (256, 1, 1),
+            },
+        )?;
+        pass.barrier();
+        for l in 0..cfg.num_layers {
+            dispatch_lin(
+                pass,
+                &self.layers[l].kv_fused,
+                &self.hctx,
+                0,
+                &self.absorb_kv[l],
+                0,
+                total_rows,
+            )?;
+        }
+        pass.barrier();
+
+        // 3. Scatter-write k_norm + optional RoPE + ring K/V across ALL lanes & layers concurrently!
+        let kv_row_bytes = 2 * kvw * 2;
+        let mut cum_row = 0usize;
+        for &(slot, _, start_pos, rows) in items {
+            if rows == 0 {
+                continue;
+            }
+            let sc = &self.slot_caches[slot];
+            let kv_byte_off = cum_row * kv_row_bytes;
+            for l in 0..cfg.num_layers {
+                let pa = Df2PrepArgs {
+                    rows: rows as u32,
+                    heads: 0,
+                    kv_heads: cfg.num_kv_heads as u32,
+                    pos0: start_pos as u32,
+                    stride: (2 * kvw) as u32,
+                    q_off: 0,
+                    k_off: 0,
+                    v_off: kvw as u32,
+                    ring: cfg.layer_ring(l) as u32,
+                    rope: u32::from(cfg.use_rope_layer[l]),
+                    eps: cfg.rms_norm_eps,
+                    theta: cfg.rope_theta,
+                };
+                pass.dispatch(
+                    &self.kernels.prep_qkv,
+                    &[
+                        (self.absorb_kv[l].as_ref(), kv_byte_off),
+                        (self.layers[l].q_norm.as_ref(), 0),
+                        (self.layers[l].k_norm.as_ref(), 0),
+                        (self.q.as_ref(), 0),
+                        (sc.k_rings[l].as_ref(), 0),
+                        (sc.v_rings[l].as_ref(), 0),
+                    ],
+                    &[bytemuck::bytes_of(&pa)],
+                    Grid::Threadgroups {
+                        groups: (cfg.num_kv_heads, rows, 1),
+                        tg: (32, 1, 1),
+                    },
+                )?;
+            }
+            cum_row += rows;
+        }
+        Ok(())
+    }
+
+    /// Encode a SINGLE batched 5-layer DFlash2 forward (`M = B * block_size`) + 1x LM-head +
+    /// concurrent per-lane `CandidateSelector` linear walks for `B` active lanes (`1 <= B <= max_batch`)!
+    /// Reads all 5 DFlash2 layers and the LM head ONCE instead of `B` separate times, in ONE command buffer!
+    #[allow(clippy::too_many_arguments)]
+    pub fn encode_draft_blocks_multilane<F, E>(
+        &self,
+        pass: &ComputePass<'_>,
+        lanes: &[(usize, u32, usize, f32)], // (slot, anchor_tok, anchor_pos, temperature)
+        ml_k: usize,
+        draft_lm_head: &QLinear,
+        shortlist_lut: Option<&Buffer>,
+        dispatch_embed: &E,
+        dispatch_lin: &F,
+    ) -> Result<()>
+    where
+        E: Fn(&ComputePass<'_>, &Buffer, &Buffer, usize) -> Result<()>,
+        F: Fn(&ComputePass<'_>, &QLinear, &Buffer, usize, &Buffer, usize, usize) -> Result<()>,
+    {
+        let b = lanes.len();
+        let cfg = &self.config;
+        let n = cfg.block_size;
+        let slots = n - 1;
+        ensure!((1..=self.max_batch).contains(&b), "df2 batched lanes {b} out of 1..={}", self.max_batch);
+        let k = ml_k.clamp(1, slots);
+        let total_draft_rows = b * k;
+        ensure!(total_draft_rows <= slots, "df2 batched draft rows {total_draft_rows} > {slots}");
+
+        let bn = b * n;
+        let h = cfg.hidden_size;
+        let qw = cfg.q_width();
+        let kvw = cfg.kv_width();
+        let stride = qw + 2 * kvw;
+        let g_div = cfg.conv_group_size;
+        let w4 = h / 4;
+        let parts = cfg.num_heads * n * cfg.max_key_blocks();
+
+        {
+            let ids = buf_as_mut_slice::<u32>(&self.ids, bn);
+            let seq = buf_as_mut_slice::<u32>(&self.seq, bn);
+            let gr = buf_as_mut_slice::<u32>(&self.draft_gather_rows, total_draft_rows);
+            for (bi, &(_, anchor_tok, _, _)) in lanes.iter().enumerate() {
+                ids[bi * n] = anchor_tok;
+                for s in 1..n {
+                    ids[bi * n + s] = cfg.mask_token_id;
+                }
+                seq[bi * n] = anchor_tok;
+                for s in 0..k {
+                    gr[bi * k + s] = (bi * n + 1 + s) as u32;
+                }
+            }
+        }
+
+        // 1. Batched embed + resid_init_norm (`M = B * 16`)
+        dispatch_embed(pass, &self.ids, &self.emb_bf16, bn)?;
+        pass.barrier();
+        let na0 = Df2NormArgs {
+            rows: bn as u32,
+            width: h as u32,
+            eps: cfg.rms_norm_eps,
+            _pad: 0,
+        };
+        pass.dispatch(
+            &self.kernels.resid_init_norm,
+            &[
+                (self.emb_bf16.as_ref(), 0),
+                (self.layers[0].in_norm.as_ref(), 0),
+                (self.resid.as_ref(), 0),
+                (self.x.as_ref(), 0),
+            ],
+            &[bytemuck::bytes_of(&na0)],
+            Grid::Threadgroups {
+                groups: (bn, 1, 1),
+                tg: (256, 1, 1),
+            },
+        )?;
+        pass.barrier();
+
+        let scale = (DF2_HEAD_DIM as f32).sqrt().recip();
+        let g_ratio = cfg.num_heads / cfg.num_kv_heads;
+        let use_r4 = g_ratio == 4
+            && n % 4 == 0
+            && std::env::var_os("CHONKMETAL_NO_DF2_R4").is_none();
+        let qkv_lane_bytes = n * stride * 2;
+        let q_lane_bytes = n * qw * 2;
+        let pm_lane_bytes = parts * 4;
+        let po_lane_bytes = parts * DF2_HEAD_DIM * 4;
+
+        // 2. Five batched hybrid DFlash2 layers (weights read ONCE for all B lanes!)
+        for i in 0..cfg.num_layers {
+            let l = &self.layers[i];
+
+            // 2a. Attn conv prepare (`df2_gdc_prepare` uses `r % block` -> lane-isolated!)
+            dispatch_lin(pass, &l.attn_conv_proj, &self.x, 0, &self.dyn_buf, 0, bn)?;
+            pass.barrier();
+            let ca = Df2ConvArgs {
+                rows: bn as u32,
+                width: h as u32,
+                block: n as u32,
+                groups: cfg.conv_groups() as u32,
+                side: 0,
+                taps: cfg.conv_kernel_size as u32,
+            };
+            pass.dispatch(
+                &self.kernels.gdc_prepare,
+                &[
+                    (self.x.as_ref(), 0),
+                    (self.dyn_buf.as_ref(), 0),
+                    (l.attn_conv_base.as_ref(), 0),
+                    (self.xc.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&ca)],
+                Grid::Threadgroups {
+                    groups: (w4.div_ceil(128), bn, 1),
+                    tg: (128, 1, 1),
+                },
+            )?;
+            pass.barrier();
+
+            // 2b. Batched QKV linear + concurrent per-lane prep_qkv into disjoint KV rings!
+            dispatch_lin(pass, &l.qkv_fused, &self.xc, 0, &self.qkv, 0, bn)?;
+            pass.barrier();
+            for (bi, &(slot, _, anchor_pos, _)) in lanes.iter().enumerate() {
+                let sc = &self.slot_caches[slot];
+                let pa = Df2PrepArgs {
+                    rows: n as u32,
+                    heads: cfg.num_heads as u32,
+                    kv_heads: cfg.num_kv_heads as u32,
+                    pos0: anchor_pos as u32,
+                    stride: stride as u32,
+                    q_off: 0,
+                    k_off: qw as u32,
+                    v_off: (qw + kvw) as u32,
+                    ring: cfg.layer_ring(i) as u32,
+                    rope: u32::from(cfg.use_rope_layer[i]),
+                    eps: cfg.rms_norm_eps,
+                    theta: cfg.rope_theta,
+                };
+                pass.dispatch(
+                    &self.kernels.prep_qkv,
+                    &[
+                        (self.qkv.as_ref(), bi * qkv_lane_bytes),
+                        (l.q_norm.as_ref(), 0),
+                        (l.k_norm.as_ref(), 0),
+                        (self.q.as_ref(), bi * q_lane_bytes),
+                        (sc.k_rings[i].as_ref(), 0),
+                        (sc.v_rings[i].as_ref(), 0),
+                    ],
+                    &[bytemuck::bytes_of(&pa)],
+                    Grid::Threadgroups {
+                        groups: (cfg.num_heads + cfg.num_kv_heads, n, 1),
+                        tg: (32, 1, 1),
+                    },
+                )?;
+            }
+            pass.barrier();
+
+            // 2c. Concurrent per-lane Ring GQA attention into disjoint `pm/pl/po/attn` slices!
+            let span = cfg.effective_layer_span(i);
+            let mut lane_aas: Vec<(usize, Df2AttendArgs)> = Vec::with_capacity(b);
+            let mut any_merge = false;
+            for (bi, &(slot, _, anchor_pos, _)) in lanes.iter().enumerate() {
+                let sc = &self.slot_caches[slot];
+                let hi = anchor_pos + n;
+                let lo = (anchor_pos + 1).saturating_sub(span).max(sc.from);
+                let first = lo / DF2_KEY_BLOCK;
+                let blocks = (hi - 1) / DF2_KEY_BLOCK - first + 1;
+                if blocks > 1 {
+                    any_merge = true;
+                }
+                let aa = Df2AttendArgs {
+                    rows: n as u32,
+                    pos0: anchor_pos as u32,
+                    heads: cfg.num_heads as u32,
+                    groups: cfg.num_kv_heads as u32,
+                    blocks: blocks as u32,
+                    chunk: DF2_KEY_BLOCK as u32,
+                    first: first as u32,
+                    scale,
+                    hi: hi as u32,
+                    window: span as u32,
+                    ring: cfg.layer_ring(i) as u32,
+                    floor: sc.from as u32,
+                };
+                let (att_kern, att_grid) = if use_r4 {
+                    (
+                        &self.kernels.attend_split_r4,
+                        Grid::Threadgroups {
+                            groups: (cfg.num_kv_heads, n / 4, blocks),
+                            tg: (32, 4, 1),
+                        },
+                    )
+                } else {
+                    (
+                        &self.kernels.attend_split,
+                        Grid::Threadgroups {
+                            groups: (cfg.num_kv_heads, n, blocks),
+                            tg: (32, g_ratio, 1),
+                        },
+                    )
+                };
+                pass.dispatch(
+                    att_kern,
+                    &[
+                        (self.q.as_ref(), bi * q_lane_bytes),
+                        (sc.k_rings[i].as_ref(), 0),
+                        (sc.v_rings[i].as_ref(), 0),
+                        (self.pm.as_ref(), bi * pm_lane_bytes),
+                        (self.pl.as_ref(), bi * pm_lane_bytes),
+                        (self.po.as_ref(), bi * po_lane_bytes),
+                        (self.attn.as_ref(), bi * q_lane_bytes),
+                    ],
+                    &[bytemuck::bytes_of(&aa)],
+                    att_grid,
+                )?;
+                lane_aas.push((bi, aa));
+            }
+            pass.barrier();
+            if any_merge {
+                for &(bi, ref aa) in &lane_aas {
+                    if aa.blocks > 1 {
+                        pass.dispatch(
+                            &self.kernels.attend_merge,
+                            &[
+                                (self.pm.as_ref(), bi * pm_lane_bytes),
+                                (self.pl.as_ref(), bi * pm_lane_bytes),
+                                (self.po.as_ref(), bi * po_lane_bytes),
+                                (self.attn.as_ref(), bi * q_lane_bytes),
+                            ],
+                            &[bytemuck::bytes_of(aa)],
+                            Grid::Threadgroups {
+                                groups: (cfg.num_heads, n, 1),
+                                tg: (32, 1, 1),
+                            },
+                        )?;
+                    }
+                }
+                pass.barrier();
+            }
+
+            // 2d. Batched o_proj + fused finish_conv + residual + post_norm
+            dispatch_lin(pass, &l.o_proj, &self.attn, 0, &self.y, 0, bn)?;
+            pass.barrier();
+            let cna = Df2ConvNormArgs {
+                rows: bn as u32,
+                width: h as u32,
+                block: n as u32,
+                groups: (h / g_div) as u32,
+                side: 1,
+                taps: cfg.conv_kernel_size as u32,
+                eps: cfg.rms_norm_eps,
+                _pad: 0,
+            };
+            pass.dispatch(
+                &self.kernels.gdc_finish_add_norm,
+                &[
+                    (self.resid.as_ref(), 0),
+                    (self.y.as_ref(), 0),
+                    (self.dyn_buf.as_ref(), 0),
+                    (l.attn_conv_base.as_ref(), 0),
+                    (l.post_norm.as_ref(), 0),
+                    (self.x.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&cna)],
+                Grid::Threadgroups {
+                    groups: (bn, 1, 1),
+                    tg: (768, 1, 1),
+                },
+            )?;
+            pass.barrier();
+
+            // 2e. Batched MLP conv prepare + gate_up + SwiGLU + down + finish_conv + next norm
+            dispatch_lin(pass, &l.mlp_conv_proj, &self.x, 0, &self.dyn_buf, 0, bn)?;
+            pass.barrier();
+            pass.dispatch(
+                &self.kernels.gdc_prepare,
+                &[
+                    (self.x.as_ref(), 0),
+                    (self.dyn_buf.as_ref(), 0),
+                    (l.mlp_conv_base.as_ref(), 0),
+                    (self.xc.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&ca)],
+                Grid::Threadgroups {
+                    groups: (w4.div_ceil(128), bn, 1),
+                    tg: (128, 1, 1),
+                },
+            )?;
+            pass.barrier();
+
+            dispatch_lin(pass, &l.gate_up_fused, &self.xc, 0, &self.gu, 0, bn)?;
+            pass.barrier();
+            let act_a = Df2ActArgs {
+                rows: bn as u32,
+                width: cfg.intermediate_size as u32,
+            };
+            pass.dispatch(
+                &self.kernels.swiglu,
+                &[(self.gu.as_ref(), 0), (self.act.as_ref(), 0)],
+                &[bytemuck::bytes_of(&act_a)],
+                Grid::Threads {
+                    grid: (cfg.intermediate_size / 4, bn, 1),
+                    tg: (256, 1, 1),
+                },
+            )?;
+            pass.barrier();
+
+            dispatch_lin(pass, &l.down_proj, &self.act, 0, &self.y, 0, bn)?;
+            pass.barrier();
+            let next_nw = if i + 1 < cfg.num_layers {
+                &self.layers[i + 1].in_norm
+            } else {
+                &self.norm
+            };
+            pass.dispatch(
+                &self.kernels.gdc_finish_add_norm,
+                &[
+                    (self.resid.as_ref(), 0),
+                    (self.y.as_ref(), 0),
+                    (self.dyn_buf.as_ref(), 0),
+                    (l.mlp_conv_base.as_ref(), 0),
+                    (next_nw.as_ref(), 0),
+                    (self.x.as_ref(), 0),
+                ],
+                &[bytemuck::bytes_of(&cna)],
+                Grid::Threadgroups {
+                    groups: (bn, 1, 1),
+                    tg: (768, 1, 1),
+                },
+            )?;
+            pass.barrier();
+        }
+
+        // 3. Gather active draft rows `[bi * n + 1 .. bi * n + 1 + k]` -> ONE LM head + h_proj!
+        let ga = Df2GatherArgs {
+            count: total_draft_rows as u32,
+            row_elems: h as u32,
+        };
+        pass.dispatch(
+            &self.kernels.gather_taps,
+            &[
+                (self.x.as_ref(), 0),
+                (self.draft_gather_rows.as_ref(), 0),
+                (self.x_draft.as_ref(), 0),
+            ],
+            &[bytemuck::bytes_of(&ga)],
+            Grid::Threads {
+                grid: (w4, total_draft_rows, 1),
+                tg: (64, 1, 1),
+            },
+        )?;
+        pass.barrier();
+
+        let head_vocab = draft_lm_head.out_dim;
+        dispatch_lin(pass, draft_lm_head, &self.x_draft, 0, &self.logits_bf16, 0, total_draft_rows)?;
+        dispatch_lin(pass, &self.h_proj, &self.x_draft, 0, &self.hid_proj, 0, total_draft_rows)?;
+        pass.barrier();
+
+        // 4. Batched 2-stage Top-32 across all `B * k` rows
+        let chunks = head_vocab.div_ceil(2048);
+        let ta = Df2TopkArgs {
+            rows: total_draft_rows as u32,
+            vocab: head_vocab as u32,
+            k: cfg.selector_top_k as u32,
+            stride: head_vocab as u32,
+            chunks: chunks as u32,
+            has_lut: u32::from(shortlist_lut.is_some()),
+        };
+        let lut_buf = shortlist_lut.unwrap_or(&self.ids);
+        pass.dispatch(
+            &self.kernels.topk32_part,
+            &[
+                (self.logits_bf16.as_ref(), 0),
+                (self.pvals.as_ref(), 0),
+                (self.pids.as_ref(), 0),
+                (lut_buf.as_ref(), 0),
+            ],
+            &[bytemuck::bytes_of(&ta)],
+            Grid::Threadgroups {
+                groups: (chunks, total_draft_rows, 1),
+                tg: (256, 1, 1),
+            },
+        )?;
+        pass.barrier();
+        pass.dispatch(
+            &self.kernels.topk32_join,
+            &[
+                (self.pvals.as_ref(), 0),
+                (self.pids.as_ref(), 0),
+                (self.tvals.as_ref(), 0),
+                (self.tids.as_ref(), 0),
+            ],
+            &[bytemuck::bytes_of(&ta)],
+            Grid::Threadgroups {
+                groups: (total_draft_rows, 1, 1),
+                tg: (256, 1, 1),
+            },
+        )?;
+        pass.barrier();
+
+        // 5. Concurrent per-lane `CandidateSelector` linear walks!
+        let topk_lane_bytes = k * cfg.selector_top_k * 4;
+        let hid_lane_bytes = k * cfg.selector_rank * 2;
+        for (bi, &(_, _, _, temperature)) in lanes.iter().enumerate() {
+            let wa = Df2WalkArgs {
+                slots: k as u32,
+                rank: cfg.selector_rank as u32,
+                top: cfg.selector_top_k as u32,
+                vocab: cfg.vocab_size as u32,
+                softcap: cfg.final_logit_softcapping,
+                inv_t: tree_walk_inv_t(temperature),
+            };
+            pass.dispatch(
+                &self.kernels.walk,
+                &[
+                    (self.tvals.as_ref(), bi * topk_lane_bytes),
+                    (self.tids.as_ref(), bi * topk_lane_bytes),
+                    (self.hid_proj.as_ref(), bi * hid_lane_bytes),
+                    (self.pred_cb.as_ref(), 0),
+                    (self.succ_cb.as_ref(), 0),
+                    (self.seq.as_ref(), bi * n * 4),
+                    (self.probs.as_ref(), bi * slots * 4),
+                ],
+                &[bytemuck::bytes_of(&wa)],
+                Grid::Threadgroups {
+                    groups: (1, 1, 1),
+                    tg: (1024, 1, 1),
+                },
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Read back per-lane linear draft tokens (`B` vectors of length `ml_k`) after `encode_draft_blocks_multilane`.
+    pub fn read_drafted_multilane(&self, num_lanes: usize, ml_k: usize) -> Result<Vec<Vec<u32>>> {
+        let n = self.config.block_size;
+        let vocab = self.config.vocab_size as u32;
+        let seq = buf_as_slice::<u32>(&self.seq, num_lanes * n);
+        let mut out = Vec::with_capacity(num_lanes);
+        for bi in 0..num_lanes {
+            let mut drafts = Vec::with_capacity(ml_k);
+            for s in 0..ml_k {
+                let tok = seq[bi * n + 1 + s];
+                ensure!(tok < vocab, "df2 batched lane {bi} emitted invalid draft token {tok} >= {vocab}");
+                drafts.push(tok);
+            }
+            out.push(drafts);
+        }
+        Ok(out)
+    }
     /// into an open concurrent Metal compute pass!
     #[allow(clippy::too_many_arguments)]
     pub fn encode_draft_block<F, E>(
@@ -2257,7 +2863,7 @@ mod tests {
         assert_eq!(cfg.dyn_width(), 1536);
         assert_eq!(cfg.tap_width(), 15360);
         assert_eq!(cfg.layer_ring(0), 4224);
-        assert_eq!(cfg.layer_ring(4), 16512);
+        assert_eq!(cfg.layer_ring(4), 4224);
         assert!(cfg.use_rope_layer[0] && !cfg.use_rope_layer[4]);
         assert!(!cfg.is_global_layer[0] && cfg.is_global_layer[4]);
         assert_eq!(cfg.tap_slot_of(0), Some(0));

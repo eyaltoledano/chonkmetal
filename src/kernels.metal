@@ -5157,6 +5157,100 @@ kernel void dsa_indexer_scores(
     }
 }
 
+// Multi-M fused Lightning Indexer (`2 <= M <= 8`, single-slot, `idx_heads == 4`, `idx_head_dim == 128`, `check_tree_b == 0`):
+// Stages all M queries ONCE into 8 KB SRAM, then loads each `idx_pool` key vector ONCE and scores all M rows ->
+// M-x (6x for TREE_6) LESS `idx_pool` HBM traffic at long context, 100% bit-exact with `dsa_indexer_scores`!
+// Grid: Threadgroups(((max_seq_len + 15) / 16, 1, 1), tg=(32, 4, 1))
+kernel void dsa_indexer_scores_multi_m(
+    device const bfloat* q_idx      [[buffer(0)]], // [M, 4, 128]
+    device const bfloat* w_idx      [[buffer(1)]], // [M, 4]
+    device const half*   idx_pool   [[buffer(2)]], // [num_phys_pages, num_dsa_layers, page_tokens, 128]
+    device const uint*   slot_ids   [[buffer(3)]], // [M] (all share slot_ids[0])
+    device const uint*   q_pos      [[buffer(4)]], // [M]
+    device const uint*   page_table [[buffer(5)]], // [max_slots, max_pages_per_slot]
+    device       float*  scores_out [[buffer(6)]], // [M, max_seq_len]
+    device const uint*   tree_b_flag [[buffer(7)]], // unused
+    constant IndexerScoreParams& p  [[buffer(8)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint  sg_id [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    uint pos_base = tg_id.x * 16u + sg_id * 4u;
+    if (p.M == 0u || p.M > 8u || tg_id.x * 16u >= p.max_seq_len) return;
+
+    uint tid = sg_id * 32u + lane;
+    threadgroup bfloat q_sh[8][4][128]; // 8,192 B
+    threadgroup float  w_sh[8][4];      // 128 B
+    threadgroup uint   qpos_sh[8];      // 32 B
+    threadgroup uint   sh_max_qp;
+
+    uint total_q4 = p.M * 128u;
+    for (uint idx = tid; idx < total_q4; idx += 128u) {
+        uint mi = idx >> 7u;
+        uint rem = idx & 127u;
+        uint hi = rem >> 5u;
+        uint li = rem & 31u;
+        *reinterpret_cast<threadgroup bfloat4*>(&q_sh[mi][hi][li * 4u]) =
+            *reinterpret_cast<device const bfloat4*>(q_idx + (ulong)idx * 4ul);
+    }
+    if (sg_id == 0u) {
+        uint qp = (lane < p.M) ? q_pos[lane] : 0u;
+        if (lane < p.M) {
+            qpos_sh[lane] = qp;
+            device const bfloat* wr = w_idx + (ulong)lane * 4ul;
+            w_sh[lane][0] = float(wr[0]) * p.weight_scale;
+            w_sh[lane][1] = float(wr[1]) * p.weight_scale;
+            w_sh[lane][2] = float(wr[2]) * p.weight_scale;
+            w_sh[lane][3] = float(wr[3]) * p.weight_scale;
+        }
+        uint mq = simd_max(qp);
+        if (lane == 0u) sh_max_qp = mq;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (pos_base >= p.max_seq_len) return;
+    uint slot = slot_ids[0];
+    device const uint* slot_pages = page_table + (ulong)slot * p.max_pages_per_slot;
+    uint d4 = lane * 4u;
+
+    for (uint pi = 0u; pi < 4u; ++pi) {
+        uint pos = pos_base + pi;
+        if (pos >= p.max_seq_len) break;
+        if (pos > sh_max_qp) {
+            if (lane == 0u) {
+                for (uint m = 0u; m < p.M; ++m) {
+                    scores_out[(ulong)m * p.max_seq_len + pos] = -INFINITY;
+                }
+            }
+            continue;
+        }
+        uint lp = pos / p.page_tokens;
+        uint po = pos % p.page_tokens;
+        uint phys_page = slot_pages[lp];
+        device const half* k_ptr = idx_pool + ((((ulong)phys_page * p.num_dsa_layers + p.dsa_layer_idx) * p.page_tokens + po) * 128ul) + d4;
+        float4 kv = float4(*reinterpret_cast<device const half4*>(k_ptr));
+
+        for (uint m = 0u; m < p.M; ++m) {
+            if (pos > qpos_sh[m]) {
+                if (lane == 0u) scores_out[(ulong)m * p.max_seq_len + pos] = -INFINITY;
+                continue;
+            }
+            float4 q0 = float4(*reinterpret_cast<threadgroup const bfloat4*>(&q_sh[m][0][d4]));
+            float4 q1 = float4(*reinterpret_cast<threadgroup const bfloat4*>(&q_sh[m][1][d4]));
+            float4 q2 = float4(*reinterpret_cast<threadgroup const bfloat4*>(&q_sh[m][2][d4]));
+            float4 q3 = float4(*reinterpret_cast<threadgroup const bfloat4*>(&q_sh[m][3][d4]));
+            float t0 = max(simd_sum(dot(q0, kv)), 0.0f);
+            float t1 = max(simd_sum(dot(q1, kv)), 0.0f);
+            float t2 = max(simd_sum(dot(q2, kv)), 0.0f);
+            float t3 = max(simd_sum(dot(q3, kv)), 0.0f);
+            if (lane == 0u) {
+                scores_out[(ulong)m * p.max_seq_len + pos] =
+                    fma(t0, w_sh[m][0], fma(t1, w_sh[m][1], fma(t2, w_sh[m][2], t3 * w_sh[m][3])));
+            }
+        }
+    }
+}
+
 // Magic Pass #6 32x32 Tiled `simdgroup_matrix<half, 8, 8>` Lightning Indexer for Prefill (`M >= 16`)!
 // - Loads each 32x128 FP16 key half-page ONCE into SRAM -> 32x fewer K_idx HBM reads & 40x+ faster at 32K-512K!
 // - Early causal skip skips entire strictly-future 32x32 blocks (writes -INFINITY in 1 pass, zero HBM key loads!).
@@ -6539,6 +6633,179 @@ kernel void dsa_paged_attention_tree_mqa16(
     *reinterpret_cast<device bfloat4*>(op + 516u) = bfloat4(o21 * il2);
     *reinterpret_cast<device bfloat4*>(op + 768u) = bfloat4(o30 * il3);
     *reinterpret_cast<device bfloat4*>(op + 772u) = bfloat4(o31 * il3);
+}
+
+struct DsaAttnTreeSplitParams {
+    uint  slot;
+    uint  base_pos;
+    uint  num_nodes;
+    uint  num_heads;
+    uint  head_dim;
+    uint  dsa_layer_idx;
+    uint  num_dsa_layers;
+    uint  page_tokens;
+    uint  max_pages_per_slot;
+    uint  use_topk;
+    uint  topk;
+    float scale;
+    uint  num_splits;
+};
+
+// Cooperative 4-SG Split-K MQA Tree Paged Attention (`head_dim == 256`, `num_heads % 4 == 0`):
+// 4 SGs per TG (1 head per SG = ZERO register spill!), cooperatively staging 4 scattered K/V rows into 4 KB SRAM
+// -> 4x LESS HBM K/V traffic + full Split-K GPU core occupancy (96 TGs / 384 SGs at TREE_6, S=4)!
+// Grid: Threadgroups((num_heads / 4, num_nodes, num_splits), tg=(32, 4, 1))
+kernel void dsa_paged_attention_tree_split_r4(
+    device const bfloat* q_in       [[buffer(0)]], // [num_nodes, num_heads, 256]
+    device const half*   k_pool     [[buffer(1)]],
+    device const half*   v_pool     [[buffer(2)]],
+    device const uint*   page_table [[buffer(3)]], // [max_slots, max_pages_per_slot]
+    device const uint*   anc_mask   [[buffer(4)]], // [num_nodes]
+    device const uint*   topk_idx   [[buffer(5)]], // [num_nodes, topk]
+    device       float*  pm_out     [[buffer(6)]], // [num_nodes, num_heads, num_splits] (base-2 max)
+    device       float*  pl_out     [[buffer(7)]], // [num_nodes, num_heads, num_splits]
+    device       float*  po_out     [[buffer(8)]], // [num_nodes, num_heads, num_splits, 256]
+    constant DsaAttnTreeSplitParams& p [[buffer(9)]],
+    uint3 tg_id [[threadgroup_position_in_grid]],
+    uint  sg    [[simdgroup_index_in_threadgroup]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    uint h = tg_id.x * 4u + sg;
+    uint m = tg_id.y;
+    uint z = tg_id.z;
+    if (m >= p.num_nodes || h >= p.num_heads || z >= p.num_splits) return;
+
+    uint d_off = lane * 8u;
+    float qscale = p.scale * 1.4426950408889634f;
+    device const bfloat* q_ptr = q_in + ((ulong)m * p.num_heads + h) * 256ul + d_off;
+    float4 q0 = float4(*reinterpret_cast<device const bfloat4*>(q_ptr)) * qscale;
+    float4 q1 = float4(*reinterpret_cast<device const bfloat4*>(q_ptr + 4u)) * qscale;
+    float4 o0 = float4(0.0f);
+    float4 o1 = float4(0.0f);
+    float m_max = -INFINITY;
+    float l_sum = 0.0f;
+
+    device const uint* slot_pages = page_table + (ulong)p.slot * p.max_pages_per_slot;
+    uint pref_count = (p.use_topk != 0u) ? p.topk : p.base_pos;
+    device const uint* row_topk = topk_idx + (ulong)m * p.topk;
+    uint chunk = (pref_count + p.num_splits - 1u) / p.num_splits;
+    uint split_start = min(z * chunk, pref_count);
+    uint split_end = min(split_start + chunk, pref_count);
+
+    threadgroup half k_sh[4][256]; // 2,048 B
+    threadgroup half v_sh[4][256]; // 2,048 B
+    threadgroup uint valid_sh[4];  // 16 B
+
+    for (uint step0 = split_start; step0 < split_end; step0 += 4u) {
+        uint s_idx = step0 + sg;
+        uint pos = (s_idx < split_end) ? ((p.use_topk != 0u) ? row_topk[s_idx] : s_idx) : 0xFFFFFFFFu;
+        bool ok = (pos != 0xFFFFFFFFu && pos < p.base_pos);
+        if (lane == 0u) valid_sh[sg] = ok ? 1u : 0u;
+        if (ok) {
+            uint lp = pos / p.page_tokens;
+            uint po = pos % p.page_tokens;
+            uint phys = slot_pages[lp];
+            ulong kv_base = (((ulong)phys * p.num_dsa_layers + p.dsa_layer_idx) * p.page_tokens + po) * 256ul + d_off;
+            *reinterpret_cast<threadgroup half4*>(&k_sh[sg][d_off])      = *reinterpret_cast<device const half4*>(k_pool + kv_base);
+            *reinterpret_cast<threadgroup half4*>(&k_sh[sg][d_off + 4u]) = *reinterpret_cast<device const half4*>(k_pool + kv_base + 4u);
+            *reinterpret_cast<threadgroup half4*>(&v_sh[sg][d_off])      = *reinterpret_cast<device const half4*>(v_pool + kv_base);
+            *reinterpret_cast<threadgroup half4*>(&v_sh[sg][d_off + 4u]) = *reinterpret_cast<device const half4*>(v_pool + kv_base + 4u);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        #pragma clang loop unroll(full)
+        for (uint u = 0u; u < 4u; ++u) {
+            if (valid_sh[u] != 0u) {
+                float4 k0 = float4(*reinterpret_cast<threadgroup const half4*>(&k_sh[u][d_off]));
+                float4 k1 = float4(*reinterpret_cast<threadgroup const half4*>(&k_sh[u][d_off + 4u]));
+                float score = simd_sum(dot(q0, k0) + dot(q1, k1));
+                float new_max = max(m_max, score);
+                float alpha = (m_max == -INFINITY) ? 0.0f : exp2(m_max - new_max);
+                float beta = exp2(score - new_max);
+                l_sum = l_sum * alpha + beta;
+                float4 v0 = float4(*reinterpret_cast<threadgroup const half4*>(&v_sh[u][d_off]));
+                float4 v1 = float4(*reinterpret_cast<threadgroup const half4*>(&v_sh[u][d_off + 4u]));
+                o0 = fma(beta, v0, o0 * alpha);
+                o1 = fma(beta, v1, o1 * alpha);
+                m_max = new_max;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    // Last split folds the <=16 tree ancestor nodes directly (hot in L1/SLC, zero extra pass!)
+    if (z + 1u == p.num_splits) {
+        uint mask = anc_mask[m];
+        for (uint j = 0u; j < p.num_nodes; ++j) {
+            if (((mask >> j) & 1u) == 0u) continue;
+            uint pos = p.base_pos + j;
+            uint lp = pos / p.page_tokens;
+            uint po = pos % p.page_tokens;
+            uint phys = slot_pages[lp];
+            ulong kv_base = (((ulong)phys * p.num_dsa_layers + p.dsa_layer_idx) * p.page_tokens + po) * 256ul + d_off;
+
+            float4 k0 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base));
+            float4 k1 = float4(*reinterpret_cast<device const half4*>(k_pool + kv_base + 4u));
+            float score = simd_sum(dot(q0, k0) + dot(q1, k1));
+            float new_max = max(m_max, score);
+            float alpha = (m_max == -INFINITY) ? 0.0f : exp2(m_max - new_max);
+            float beta = exp2(score - new_max);
+            l_sum = l_sum * alpha + beta;
+            float4 v0 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base));
+            float4 v1 = float4(*reinterpret_cast<device const half4*>(v_pool + kv_base + 4u));
+            o0 = fma(beta, v0, o0 * alpha);
+            o1 = fma(beta, v1, o1 * alpha);
+            m_max = new_max;
+        }
+    }
+
+    ulong out_slot = ((ulong)m * p.num_heads + h) * p.num_splits + z;
+    if (lane == 0u) {
+        pm_out[out_slot] = m_max;
+        pl_out[out_slot] = l_sum;
+    }
+    device float* po_ptr = po_out + out_slot * 256ul + d_off;
+    *reinterpret_cast<device float4*>(po_ptr)      = o0;
+    *reinterpret_cast<device float4*>(po_ptr + 4u) = o1;
+}
+
+// Merge Split-K partials from `dsa_paged_attention_tree_split_r4` (`head_dim == 256`).
+// Grid: Threadgroups((num_heads, num_nodes, 1), tg=(32, 1, 1))
+kernel void dsa_paged_attention_tree_merge(
+    device const float*  pm_in  [[buffer(0)]],
+    device const float*  pl_in  [[buffer(1)]],
+    device const float*  po_in  [[buffer(2)]],
+    device       bfloat* out    [[buffer(3)]],
+    constant DsaAttnTreeSplitParams& p [[buffer(4)]],
+    uint2 tg_id [[threadgroup_position_in_grid]],
+    uint  lane  [[thread_index_in_simdgroup]])
+{
+    uint h = tg_id.x;
+    uint m = tg_id.y;
+    if (m >= p.num_nodes || h >= p.num_heads) return;
+
+    ulong base = ((ulong)m * p.num_heads + h) * p.num_splits;
+    float top = -INFINITY;
+    for (uint z = 0u; z < p.num_splits; ++z) {
+        top = max(top, pm_in[base + z]);
+    }
+    uint d_off = lane * 8u;
+    float4 o0 = float4(0.0f);
+    float4 o1 = float4(0.0f);
+    float l_sum = 0.0f;
+    for (uint z = 0u; z < p.num_splits; ++z) {
+        float mz = pm_in[base + z];
+        if (mz == -INFINITY) continue;
+        float w = exp2(mz - top);
+        l_sum = fma(pl_in[base + z], w, l_sum);
+        device const float* po_ptr = po_in + (base + z) * 256ul + d_off;
+        o0 = fma(float4(w), *reinterpret_cast<device const float4*>(po_ptr), o0);
+        o1 = fma(float4(w), *reinterpret_cast<device const float4*>(po_ptr + 4u), o1);
+    }
+    float inv_l = (l_sum > 0.0f) ? (1.0f / l_sum) : 0.0f;
+    device bfloat* o_ptr = out + ((ulong)m * p.num_heads + h) * 256ul + d_off;
+    *reinterpret_cast<device bfloat4*>(o_ptr)      = bfloat4(o0 * inv_l);
+    *reinterpret_cast<device bfloat4*>(o_ptr + 4u) = bfloat4(o1 * inv_l);
 }
 
 struct CompactTreeKvParams {

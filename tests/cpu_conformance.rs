@@ -1446,6 +1446,16 @@ async fn code_only_lanes_suppress_tool_calls_and_record_dflash_and_kv_cache_cont
     });
     let app = build_mock_app(None, Some(script));
 
+    // 0. /health advertises record_dflash_per_request: true for isolated probes/evals
+    let h_resp = app
+        .clone()
+        .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    let (hst, _, hbody) = read_json(h_resp).await;
+    assert_eq!(hst, StatusCode::OK);
+    assert_eq!(hbody["record_dflash_per_request"], true);
+
     // 1. Code-only /v1/chat/completions (no tools) with record_dflash: false -> never finish_reason="tool_calls"
     let no_tools_req = json!({
         "messages": [{"role": "user", "content": "Return raw Rust code only"}],

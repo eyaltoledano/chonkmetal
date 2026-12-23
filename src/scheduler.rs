@@ -865,6 +865,46 @@ fn run_live_engine_loop(
         );
     }
 
+    // Idle boot prefill warmup: runs ONE varied-token prefill chunk on slot 0 right after
+    // HTTP bind so ANE `_1024`, Metal prefill pipelines, and all 512 MXFP4 experts are wired
+    // into RAM/MMU before Turn 1 arrives (eliminating the one-time ~19s cold-start stall!).
+    let warmup_prefill_enabled = std::env::var("CHONKMETAL_WARMUP_PREFILL")
+        .ok()
+        .map_or(true, |v| {
+            let t = v.trim();
+            !(t == "0" || t.eq_ignore_ascii_case("false") || t.eq_ignore_ascii_case("off"))
+        });
+    if warmup_prefill_enabled && cmd_rx.is_empty() {
+        let warm_m = std::env::var("CHONKMETAL_WARMUP_ROWS")
+            .ok()
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or_else(prefill_chunk_size)
+            .min(engine.state.mgr.max_context.saturating_sub(16));
+        if warm_m >= 128 {
+            let t_warm = Instant::now();
+            let vocab = engine.config().vocab_size.min(16384).max(2);
+            let warm_toks: Vec<u32> = (0..warm_m)
+                .map(|i| (((i * 97 + 13) % (vocab - 1)) + 1) as u32)
+                .collect();
+            let empty_adps: Vec<&[(usize, f32)]> = vec![&[]; warm_m];
+            let has_df2 = engine.has_dflash2();
+            let _ = engine.forward_trunk(&warm_toks, &[0], warm_m, has_df2, &empty_adps);
+            if has_df2 {
+                let _ = engine.dflash2_absorb_prefill_chunk(0, 0, warm_m, warm_m);
+            }
+            let _ = engine.reset_slot_all(0);
+            // Also warm the 256-row ANE procedure so Turn-1 short prompts avoid first-call stall.
+            if warm_m > 256 {
+                let _ = engine.forward_trunk(&warm_toks[..256], &[0], 256, false, &empty_adps[..256]);
+                let _ = engine.reset_slot_all(0);
+            }
+            eprintln!(
+                "[chonkmetal-warmup] warmed {warm_m}+256-tok prefill + ANE + DFlash2 + MMU in {:.2}s",
+                t_warm.elapsed().as_secs_f64()
+            );
+        }
+    }
+
     loop {
         if active.is_empty() && pending.is_empty() {
             match cmd_rx.blocking_recv() {
@@ -2289,26 +2329,49 @@ fn run_live_engine_loop(
                             .map_or(true, |b| b.saturating_sub(l.stream.reasoning_tokens) >= t_per_slot))
             });
             if all_ready {
+                let serial_df2 = std::env::var_os("CHONKMETAL_SERIAL_DF2_MULTILANE").is_some();
                 let mut lane_drafts: Vec<Vec<u32>> = Vec::with_capacity(cur_b);
                 let mut draft_ok = true;
-                for lane in &active {
-                    let anchor_pos = engine.state.mgr.trunk_seq[lane.slot].seq_len;
-                    match engine.dflash2_absorb_and_draft_tree(
-                        lane.slot,
-                        None,
-                        anchor_pos,
-                        lane.next_tok,
-                        anchor_pos,
-                        ml_k,
-                        false,
-                        lane.req.sample.temperature,
-                    ) {
-                        Ok(tree) if tree.num_nodes() == t_per_slot => {
-                            lane_drafts.push(tree.active_tokens()[1..].to_vec());
+                if serial_df2 {
+                    for lane in &active {
+                        let anchor_pos = engine.state.mgr.trunk_seq[lane.slot].seq_len;
+                        match engine.dflash2_absorb_and_draft_tree(
+                            lane.slot,
+                            None,
+                            anchor_pos,
+                            lane.next_tok,
+                            anchor_pos,
+                            ml_k,
+                            false,
+                            lane.req.sample.temperature,
+                        ) {
+                            Ok(tree) if tree.num_nodes() == t_per_slot => {
+                                lane_drafts.push(tree.active_tokens()[1..].to_vec());
+                            }
+                            _ => {
+                                draft_ok = false;
+                                break;
+                            }
+                        }
+                    }
+                } else {
+                    let lane_reqs: Vec<(usize, u32, usize, f32)> = active
+                        .iter()
+                        .map(|l| {
+                            (
+                                l.slot,
+                                l.next_tok,
+                                engine.state.mgr.trunk_seq[l.slot].seq_len,
+                                l.req.sample.temperature,
+                            )
+                        })
+                        .collect();
+                    match engine.dflash2_draft_multilane(&lane_reqs, ml_k) {
+                        Ok(drafts) if drafts.len() == cur_b => {
+                            lane_drafts = drafts;
                         }
                         _ => {
                             draft_ok = false;
-                            break;
                         }
                     }
                 }

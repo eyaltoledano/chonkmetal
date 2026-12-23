@@ -9,6 +9,7 @@
 /research/
 /tools/*
 !/tools/train_dflash2_lora.py
+!/tools/train_nano_lora.py
 *.gguf
 *.safetensors
 *.bin
