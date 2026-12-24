@@ -1195,7 +1195,7 @@ def train_drafter_lora(
 ) -> Dict[str, Any]:
     t0 = time.time()
     mx.random.seed(seed)
-    span_paths = sorted(replay_dir.glob("*.df2span"))
+    span_paths = sorted(replay_dir.rglob("*.df2span"))
     if not span_paths:
         raise FileNotFoundError(f"No .df2span files found in {replay_dir}")
 

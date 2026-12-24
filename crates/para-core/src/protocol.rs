@@ -654,6 +654,8 @@ pub struct ThinkLoraScalePayload {
 #[derive(Debug, Deserialize)]
 pub struct DFlashRecordPayload {
     pub enabled: bool,
+    #[serde(default)]
+    pub repo: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]

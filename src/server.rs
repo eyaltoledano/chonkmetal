@@ -306,6 +306,9 @@ impl ParaBackend for ChonkBackend {
 
     fn set_dflash_record(&self, payload: DFlashRecordPayload) -> Value {
         crate::dflash2_replay::set_recording_enabled(payload.enabled);
+        self.scheduler
+            .replay_writer
+            .set_active_repo(payload.repo.as_deref());
         let stats = self.scheduler.replay_writer.stats();
         json!({ "ok": true, "dflash_replay": stats })
     }

@@ -10,7 +10,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc};
+use std::sync::{mpsc, Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{bail, ensure, Result};
@@ -83,11 +83,42 @@ pub fn configured_max_disk_bytes() -> u64 {
     mb * 1024 * 1024
 }
 
+pub fn sanitize_repo_slug(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().to_ascii_lowercase();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let slug: String = trimmed
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '-'
+            }
+        })
+        .take(48)
+        .collect();
+    let cleaned = slug.trim_matches('-').to_string();
+    if cleaned.is_empty() {
+        None
+    } else {
+        Some(cleaned)
+    }
+}
+
+pub fn per_repo_max_bytes(global_max_bytes: u64) -> u64 {
+    let half = global_max_bytes / 2;
+    half.max(64 * 1024 * 1024).min(global_max_bytes)
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct ReplaySpanMeta {
     pub version: u32,
     pub req_id: String,
     pub adapter: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub rope_pos_start: u64,
     pub num_tokens: usize,
     pub hidden_dim: usize,
@@ -102,6 +133,8 @@ pub struct ReplaySpanMeta {
 pub struct ReplayStats {
     pub enabled: bool,
     pub dir: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo: Option<String>,
     pub spans: u64,
     pub total_bytes: u64,
     pub max_bytes: u64,
@@ -287,6 +320,7 @@ impl ActiveReplayTrace {
             version: 1,
             req_id: self.req_id,
             adapter: self.adapter,
+            repo: None,
             rope_pos_start: self.rope_pos_start,
             num_tokens: self.tokens.len(),
             hidden_dim: self.hidden_dim,
@@ -399,23 +433,29 @@ impl ReplaySpan {
     }
 }
 
-/// Scans `dir` for `.df2span` files and prunes oldest files until total size <= `max_bytes`.
-/// Returns `(file_count, total_bytes)`.
-pub fn prune_replay_dir(dir: &Path, max_bytes: u64) -> (u64, u64) {
+fn collect_df2span_files(dir: &Path, out: &mut Vec<(PathBuf, u64, SystemTime)>) {
     let Ok(rd) = std::fs::read_dir(dir) else {
-        return (0, 0);
+        return;
     };
-    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
     for entry in rd.flatten() {
         let p = entry.path();
-        if p.extension().and_then(|e| e.to_str()) != Some("df2span") {
-            continue;
-        }
         if let Ok(md) = entry.metadata() {
-            let mtime = md.modified().unwrap_or(UNIX_EPOCH);
-            files.push((p, md.len(), mtime));
+            if md.is_dir() {
+                collect_df2span_files(&p, out);
+            } else if p.extension().and_then(|e| e.to_str()) == Some("df2span") {
+                let mtime = md.modified().unwrap_or(UNIX_EPOCH);
+                out.push((p, md.len(), mtime));
+            }
         }
     }
+}
+
+/// Recursively scans `dir` for `.df2span` files (flat legacy + `repos/<slug>/`)
+/// and prunes oldest files until total size <= `max_bytes`.
+/// Returns `(file_count, total_bytes)`.
+pub fn prune_replay_dir(dir: &Path, max_bytes: u64) -> (u64, u64) {
+    let mut files: Vec<(PathBuf, u64, SystemTime)> = Vec::new();
+    collect_df2span_files(dir, &mut files);
     files.sort_by_key(|(_, _, t)| *t);
     let mut total: u64 = files.iter().map(|(_, len, _)| *len).sum();
     let mut kept = files.len();
@@ -431,10 +471,11 @@ pub fn prune_replay_dir(dir: &Path, max_bytes: u64) -> (u64, u64) {
     (kept as u64, total)
 }
 
-/// Async background `.df2span` writer with strict circular byte ceiling.
+/// Async background `.df2span` writer with strict circular byte ceiling and optional per-repo buckets.
 pub struct ReplayWriter {
     dir: PathBuf,
     max_bytes: u64,
+    active_repo: Mutex<Option<String>>,
     tx: Option<mpsc::SyncSender<ReplaySpan>>,
     counters: Arc<ReplayCounters>,
 }
@@ -447,6 +488,7 @@ impl ReplayWriter {
             counters.spans.store(spans, Ordering::Relaxed);
             counters.total_bytes.store(bytes, Ordering::Relaxed);
         }
+        let repo_cap = per_repo_max_bytes(max_bytes);
         let (tx, rx) = mpsc::sync_channel::<ReplaySpan>(8);
         let bg_dir = dir.clone();
         let bg_counters = counters.clone();
@@ -454,7 +496,11 @@ impl ReplayWriter {
             .name("chonkmetal-df2-replay".into())
             .spawn(move || {
                 while let Ok(span) = rx.recv() {
-                    if std::fs::create_dir_all(&bg_dir).is_err() {
+                    let target_dir = match span.meta.repo.as_deref().and_then(sanitize_repo_slug) {
+                        Some(slug) => bg_dir.join("repos").join(slug),
+                        None => bg_dir.clone(),
+                    };
+                    if std::fs::create_dir_all(&target_dir).is_err() {
                         continue;
                     }
                     let Ok(bytes) = span.encode_bytes() else {
@@ -474,7 +520,7 @@ impl ReplayWriter {
                         .take(36)
                         .collect();
                     let fname = format!("{}-{}.df2span", span.meta.created_ms, safe_id);
-                    let dst = bg_dir.join(fname);
+                    let dst = target_dir.join(fname);
                     let tmp = dst.with_extension("tmp");
                     if std::fs::write(&tmp, &bytes)
                         .and_then(|_| std::fs::rename(&tmp, &dst))
@@ -486,6 +532,9 @@ impl ReplayWriter {
                         bg_counters
                             .recorded_misses
                             .fetch_add(span.meta.num_misses as u64, Ordering::Relaxed);
+                        if target_dir != bg_dir {
+                            let _ = prune_replay_dir(&target_dir, repo_cap);
+                        }
                         let (count, total) = prune_replay_dir(&bg_dir, max_bytes);
                         bg_counters.spans.store(count, Ordering::Relaxed);
                         bg_counters.total_bytes.store(total, Ordering::Relaxed);
@@ -499,12 +548,31 @@ impl ReplayWriter {
         Self {
             dir,
             max_bytes,
+            active_repo: Mutex::new(None),
             tx: spawned.then_some(tx),
             counters,
         }
     }
 
-    pub fn submit(&self, span: ReplaySpan) {
+    pub fn set_active_repo(&self, repo: Option<&str>) {
+        if let Some(raw) = repo {
+            let next = if raw.trim().is_empty() {
+                None
+            } else {
+                sanitize_repo_slug(raw)
+            };
+            *self.active_repo.lock().unwrap() = next;
+        }
+    }
+
+    pub fn active_repo(&self) -> Option<String> {
+        self.active_repo.lock().unwrap().clone()
+    }
+
+    pub fn submit(&self, mut span: ReplaySpan) {
+        if span.meta.repo.is_none() {
+            span.meta.repo = self.active_repo();
+        }
         if let Some(ref tx) = self.tx {
             let _ = tx.try_send(span);
         }
@@ -514,6 +582,7 @@ impl ReplayWriter {
         ReplayStats {
             enabled: is_recording_enabled(),
             dir: self.dir.display().to_string(),
+            repo: self.active_repo(),
             spans: self.counters.spans.load(Ordering::Relaxed),
             total_bytes: self.counters.total_bytes.load(Ordering::Relaxed),
             max_bytes: self.max_bytes,
@@ -536,6 +605,7 @@ mod tests {
                 version: 1,
                 req_id: "req-nano-1".to_string(),
                 adapter: Some("surgical-editor".to_string()),
+                repo: Some("paracode-a1b2c3".to_string()),
                 rope_pos_start: 128,
                 num_tokens: n,
                 hidden_dim: hdim,
@@ -615,6 +685,34 @@ mod tests {
         assert!(!dir.join("1.df2span").exists());
         assert!(dir.join("2.df2span").exists());
         assert!(dir.join("3.df2span").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sanitize_repo_slug_and_recursive_prune_work_across_buckets() {
+        assert_eq!(
+            sanitize_repo_slug("My Repo/Sub!"),
+            Some("my-repo-sub".to_string())
+        );
+        assert_eq!(sanitize_repo_slug("   ///  "), None);
+
+        let dir = std::env::temp_dir().join(format!("ckdf2-nested-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let r1 = dir.join("repos").join("alpha");
+        let r2 = dir.join("repos").join("beta");
+        std::fs::create_dir_all(&r1).unwrap();
+        std::fs::create_dir_all(&r2).unwrap();
+        std::fs::write(dir.join("legacy.df2span"), vec![0u8; 1024]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(r1.join("a1.df2span"), vec![1u8; 1024]).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(15));
+        std::fs::write(r2.join("b1.df2span"), vec![2u8; 1024]).unwrap();
+        let (kept, total) = prune_replay_dir(&dir, 2048);
+        assert_eq!(kept, 2);
+        assert_eq!(total, 2048);
+        assert!(!dir.join("legacy.df2span").exists());
+        assert!(r1.join("a1.df2span").exists());
+        assert!(r2.join("b1.df2span").exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
