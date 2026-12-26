@@ -28,6 +28,30 @@ use crate::weights::{
 // Pure-CPU Reference Math (ZERO Metal/GPU calls - used by CPU test suite)
 // ============================================================================
 
+const STATE_VEC_BINS: usize = 128;
+
+/// Mean-pool contiguous intervals with boundaries floor(i * len / bins), then L2-normalize.
+pub fn downsample_l2_normalize(hidden: &[f32], bins: usize) -> Vec<f32> {
+    if hidden.is_empty() || bins == 0 {
+        return Vec::new();
+    }
+    let mut pooled = Vec::with_capacity(bins);
+    let mut start = 0;
+    for i in 1..=bins {
+        let end = i * hidden.len() / bins;
+        let sum: f64 = hidden[start..end].iter().map(|&x| f64::from(x)).sum();
+        pooled.push((sum / (end - start).max(1) as f64) as f32);
+        start = end;
+    }
+    let norm = pooled.iter().map(|&x| f64::from(x).powi(2)).sum::<f64>().sqrt();
+    if norm > 0.0 {
+        for x in &mut pooled {
+            *x = (f64::from(*x) / norm) as f32;
+        }
+    }
+    pooled
+}
+
 /// Active prefill chunk size (default 1024, overridable via `CHONKMETAL_PREFILL_CHUNK=64..=2048`).
 pub fn prefill_chunk_size() -> usize {
     std::env::var("CHONKMETAL_PREFILL_CHUNK")
@@ -1269,6 +1293,20 @@ impl ChonkEngine {
     #[inline]
     pub fn dflash2_tap_width(&self) -> usize {
         self.dflash2.as_ref().map_or(0, |d| d.config.tap_width())
+    }
+
+    /// Both prefill paths save the final RMSNorm row fed to lm_head, even without MTP.
+    /// Read just this slot after the prompt and before decode overwrites it.
+    pub(crate) fn prompt_state_vec(&self, slot: usize) -> Result<Vec<f32>> {
+        use half::slice::HalfFloatSliceExt;
+
+        let h = self.weights.config.hidden_size;
+        let bytes = h * 2;
+        let stage = self.ctx.alloc_shared_uninit(bytes)?;
+        self.ctx
+            .blit_copy_regions(&[(&self.state.mtp_last_hidden, slot * bytes, &stage, 0, bytes)])?;
+        let hidden = buf_as_slice::<half::bf16>(&stage, h).to_f32_vec();
+        Ok(downsample_l2_normalize(&hidden, STATE_VEC_BINS))
     }
 
     /// Read `rows` contiguous BF16 tap rows from `df2.tap_buf[row_off .. row_off + rows)` via GPU blit.
@@ -9531,6 +9569,24 @@ impl Drop for ChonkEngine {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn downsample_l2_normalize_contiguous_means() {
+        assert_eq!(downsample_l2_normalize(&[2.0, 4.0, -3.0, -5.0], 2), [0.6, -0.8]);
+        // Five values split 2 + 3, with means 3 and 4.
+        assert_eq!(downsample_l2_normalize(&[2.0, 4.0, 1.0, 3.0, 8.0], 2), [0.6, 0.8]);
+        let v = downsample_l2_normalize(&[1.0; 5120], STATE_VEC_BINS);
+        assert_eq!(v.len(), 128);
+        assert!((v.iter().map(|x| x * x).sum::<f32>().sqrt() - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn downsample_l2_normalize_empty_and_zero() {
+        assert!(downsample_l2_normalize(&[], 128).is_empty());
+        assert!(downsample_l2_normalize(&[1.0], 0).is_empty());
+        assert_eq!(downsample_l2_normalize(&[0.0; 5], 2), [0.0, 0.0]);
+        assert_eq!(downsample_l2_normalize(&[2.0], 2), [0.0, 1.0]);
+    }
 
     #[test]
     fn squared_relu_tanh_clamp_16_exact_math() {

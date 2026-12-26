@@ -429,6 +429,7 @@ impl ParaBackend for ChonkBackend {
                     preclosed_think,
                     allow_tools,
                     record_dflash,
+                    return_state_vec: req.return_state_vec,
                     cache_history,
                     sample,
                     stop_strings,
@@ -563,6 +564,7 @@ impl ParaBackend for ChonkBackend {
                 preclosed_think,
                 allow_tools,
                 record_dflash,
+                return_state_vec: req.return_state_vec,
                 cache_history: false,
                 sample,
                 stop_strings,
@@ -770,6 +772,42 @@ pub fn extract_prediction_text(val: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn state_vec_requests_default_off() {
+        for flag in [None, Some(false), Some(true)] {
+            let mut body = json!({"messages": [], "lanes": []});
+            if let Some(enabled) = flag {
+                body["return_state_vec"] = json!(enabled);
+            }
+            let chat: ChatCompletionRequest = serde_json::from_value(body.clone()).unwrap();
+            let fork: ForkBatchRequest = serde_json::from_value(body).unwrap();
+            assert_eq!(chat.return_state_vec, flag.unwrap_or(false));
+            assert_eq!(fork.return_state_vec, chat.return_state_vec);
+        }
+    }
+
+    #[tokio::test]
+    async fn state_vec_done_round_trip_omits_none() {
+        let mut body = json!({"Done": {
+            "finish_reason": "stop", "full_text": "", "reasoning_text": "", "tool_calls": null,
+            "prompt_tokens": 1, "cached_tokens": 0, "completion_tokens": 1, "reasoning_tokens": 0,
+            "prefill_ms": 0.0, "decode_ms": 0.0, "mean_accept": 1.0
+        }});
+        for enabled in [false, true] {
+            if enabled {
+                body["Done"]["state_vec"] = json!([1.0, 0.0]);
+            }
+            let event: StreamEvent = serde_json::from_value(body.clone()).unwrap();
+            assert_eq!(serde_json::to_value(&event).unwrap(), body);
+            let (tx, rx) = tokio_mpsc::unbounded_channel();
+            tx.send(event).unwrap();
+            let resp = para_core::sse::chat_json_response("id".into(), "model".into(), 0, rx).await;
+            let bytes = axum::body::to_bytes(resp.into_body(), 4096).await.unwrap();
+            let wire: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(wire.get("state_vec"), body["Done"].get("state_vec"));
+        }
+    }
 
     #[test]
     fn extract_prediction_text_supports_openai_shapes() {

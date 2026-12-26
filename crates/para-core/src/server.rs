@@ -29,7 +29,7 @@ use crate::protocol::{
     ReasoningEffort, RoutingPayload, SlotLoopPayload, StreamEvent, ThinkLoraScalePayload,
     VisionPayload,
 };
-use crate::sse::{chat_json_response, chat_sse_response, fork_batch_done_payload};
+use crate::sse::{add_state_vec, chat_json_response, chat_sse_response, fork_batch_done_payload};
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -544,6 +544,7 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
                                 prefill_ms,
                                 decode_ms,
                                 mean_accept,
+                                state_vec,
                             } => {
                                 let dec_toks = completion_tokens.saturating_sub(1);
                                 let tps = if decode_ms > 0.0 {
@@ -551,21 +552,20 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
                                 } else {
                                     0.0
                                 };
-                                let _ = tx_clone.send(
-                                    json!({
-                                        "type": "lane_done",
-                                        "id": lane_id,
-                                        "tokens": completion_tokens,
-                                        "reasoning_tokens": reasoning_tokens,
-                                        "max_tokens": max_tokens,
-                                        "tps": tps,
-                                        "finish_reason": finish_reason,
-                                        "content": full_text,
-                                        "adapter": lane_adapter,
-                                        "loop_passes": eff_lp,
-                                    })
-                                    .to_string(),
-                                );
+                                let mut lane_done = json!({
+                                    "type": "lane_done",
+                                    "id": lane_id,
+                                    "tokens": completion_tokens,
+                                    "reasoning_tokens": reasoning_tokens,
+                                    "max_tokens": max_tokens,
+                                    "tps": tps,
+                                    "finish_reason": finish_reason,
+                                    "content": full_text,
+                                    "adapter": lane_adapter,
+                                    "loop_passes": eff_lp,
+                                });
+                                add_state_vec(&mut lane_done, state_vec.as_deref());
+                                let _ = tx_clone.send(lane_done.to_string());
                                 let mut lane_obj = json!({
                                     "index": idx,
                                     "id": lane_id,
@@ -586,6 +586,7 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
                                 if let Some(tcs) = tool_calls {
                                     lane_obj["tool_calls"] = json!(tcs);
                                 }
+                                add_state_vec(&mut lane_obj, state_vec.as_deref());
                                 return (completion_tokens, lane_obj);
                             }
                             StreamEvent::Error(msg) => {
@@ -697,6 +698,7 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
                     prefill_ms,
                     decode_ms,
                     mean_accept,
+                    state_vec,
                 } => {
                     let dec_toks = completion_tokens.saturating_sub(1);
                     let tps = if decode_ms > 0.0 {
@@ -724,6 +726,7 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
                     if let Some(tcs) = tool_calls {
                         lane_obj["tool_calls"] = json!(tcs);
                     }
+                    add_state_vec(&mut lane_obj, state_vec.as_deref());
                     return (completion_tokens, lane_obj);
                 }
                 StreamEvent::Error(msg) => {

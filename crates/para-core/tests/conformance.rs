@@ -133,6 +133,7 @@ impl ParaBackend for MockBackend {
                     prefill_ms: 4.0,
                     decode_ms: 150.0,
                     mean_accept: 3.5,
+                    state_vec: None,
                 });
             });
             Ok(rx)
@@ -191,6 +192,7 @@ impl ParaBackend for MockBackend {
                     prefill_ms: 2.0,
                     decode_ms: 100.0,
                     mean_accept: 4.0,
+                    state_vec: None,
                 });
             });
         }

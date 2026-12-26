@@ -64,6 +64,7 @@ pub struct ScheduledRequest {
     pub preclosed_think: bool,
     pub allow_tools: bool,
     pub record_dflash: Option<bool>,
+    pub return_state_vec: bool,
     pub cache_history: bool,
     pub sample: SampleParams,
     pub stop_strings: Vec<String>,
@@ -413,6 +414,7 @@ impl SchedulerHandle {
 struct ActiveLane {
     slot: usize,
     req: ScheduledRequest,
+    state_vec: Option<Vec<f32>>,
     stream: ThinkBudgetStream,
     suffix: SuffixDrafter,
     recent_tail: Vec<u32>,
@@ -574,6 +576,7 @@ impl ActiveLane {
 
         let _ = self.req.tx.send(StreamEvent::Done {
             finish_reason: reason.to_string(),
+            state_vec: self.state_vec,
             full_text,
             reasoning_text,
             tool_calls,
@@ -1037,7 +1040,7 @@ fn run_live_engine_loop(
             let model_sig = engine.model_l2_signature();
 
             engine.wait_pending_async();
-            let prep_res = (|| -> Result<(u32, Option<ActiveReplayTrace>)> {
+            let prep_res = (|| -> Result<_> {
                 let mut keep = vec![slot];
                 if let Some((src, _)) = fork_src {
                     keep.push(src);
@@ -1273,13 +1276,18 @@ fn run_live_engine_loop(
                     }
                     ft
                 };
+                let state_vec = if req.return_state_vec && prompt_len > 0 {
+                    Some(engine.prompt_state_vec(slot)?)
+                } else {
+                    None
+                };
                 engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                 engine.state.mgr.active[slot] = true;
-                Ok((first_tok, replay_trace))
+                Ok((first_tok, replay_trace, state_vec))
             })();
 
             match prep_res {
-                Ok((first_tok, replay_trace)) => {
+                Ok((first_tok, replay_trace, state_vec)) => {
                     metrics
                         .cached_tokens
                         .fetch_add(cached as u64, Ordering::Relaxed);
@@ -1303,6 +1311,7 @@ fn run_live_engine_loop(
                     let mut lane = ActiveLane {
                         slot,
                         req,
+                        state_vec,
                         stream,
                         suffix,
                         recent_tail: Vec::new(),
@@ -3432,6 +3441,7 @@ fn run_mock_cpu_loop(
                         });
                         let _ = req.tx.send(StreamEvent::Done {
                             finish_reason: reason.to_string(),
+                            state_vec: None,
                             full_text,
                             reasoning_text,
                             tool_calls,

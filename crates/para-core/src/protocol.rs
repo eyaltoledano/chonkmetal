@@ -261,6 +261,9 @@ pub struct ChatCompletionRequest {
     /// Optional per-request DFlash2 replay recording override (`false` opts out even when global recording is enabled).
     #[serde(default)]
     pub record_dflash: Option<bool>,
+    /// Include the pooled final prompt hidden state in the completion metadata.
+    #[serde(default)]
+    pub return_state_vec: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -348,6 +351,9 @@ pub struct ForkBatchRequest {
     /// Optional per-request DFlash2 replay recording override (`false` opts out for every lane in this batch).
     #[serde(default)]
     pub record_dflash: Option<bool>,
+    /// Include each lane's own final prompt state after its suffix.
+    #[serde(default)]
+    pub return_state_vec: bool,
 }
 
 impl ForkBatchRequest {
@@ -548,7 +554,7 @@ pub struct LastMetrics {
     pub speculative: SpeculativeBreakdown,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum StreamEvent {
     ReasoningDelta(String, usize),
     Delta(String, usize),
@@ -566,6 +572,8 @@ pub enum StreamEvent {
         prefill_ms: f64,
         decode_ms: f64,
         mean_accept: f64,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        state_vec: Option<Vec<f32>>,
     },
     Error(String),
 }

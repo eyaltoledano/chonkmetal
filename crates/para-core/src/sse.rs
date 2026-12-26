@@ -13,6 +13,13 @@ use tokio_stream::wrappers::UnboundedReceiverStream;
 
 use crate::protocol::{unix_ts, StreamEvent};
 
+// Chat and fork builders construct their own JSON objects for the wire.
+pub(crate) fn add_state_vec(payload: &mut Value, state_vec: Option<&[f32]>) {
+    if let Some(v) = state_vec {
+        payload["state_vec"] = json!(v);
+    }
+}
+
 pub fn chat_sse_response(
     req_id: String,
     model_name: String,
@@ -108,6 +115,7 @@ pub fn chat_sse_response(
                 prefill_ms,
                 decode_ms,
                 mean_accept,
+                state_vec,
                 ..
             } => {
                 if let Some(tcs) = tool_calls {
@@ -130,7 +138,7 @@ pub fn chat_sse_response(
                 } else {
                     0.0
                 };
-                let end_chunk = json!({
+                let mut end_chunk = json!({
                     "id": req_id,
                     "object": "chat.completion.chunk",
                     "created": created,
@@ -155,6 +163,7 @@ pub fn chat_sse_response(
                         "cached_tokens": cached_tokens,
                     }
                 });
+                add_state_vec(&mut end_chunk, state_vec.as_deref());
                 frames.push(Ok(Event::default().data(end_chunk.to_string())));
                 frames.push(Ok(Event::default().data("[DONE]")));
             }
@@ -195,6 +204,7 @@ pub async fn chat_json_response(
                 prefill_ms,
                 decode_ms,
                 mean_accept,
+                state_vec,
             } => {
                 let dec_toks = completion_tokens.saturating_sub(1);
                 let tps = if decode_ms > 0.0 {
@@ -212,7 +222,7 @@ pub async fn chat_json_response(
                 if let Some(tcs) = tool_calls {
                     msg["tool_calls"] = Value::Array(tcs);
                 }
-                return Json(json!({
+                let mut response = json!({
                     "id": req_id,
                     "object": "chat.completion",
                     "created": created,
@@ -236,8 +246,9 @@ pub async fn chat_json_response(
                         "mean_accept": mean_accept,
                         "cached_tokens": cached_tokens,
                     }
-                }))
-                .into_response();
+                });
+                add_state_vec(&mut response, state_vec.as_deref());
+                return Json(response).into_response();
             }
             StreamEvent::Error(msg) => {
                 return (
