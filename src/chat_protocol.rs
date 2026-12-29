@@ -11,6 +11,7 @@ use crate::tekken::{IncrementalDecoder, TekkenTokenizer};
 pub struct SanitizedMessage {
     pub role: String,
     pub content: String,
+    pub reasoning: String,
     pub tool_calls: Vec<Value>,
     pub tool_call_id: Option<String>,
     pub name: Option<String>,
@@ -36,12 +37,26 @@ pub fn extract_text_content(val: Option<&Value>) -> String {
     }
 }
 
+/// Read OpenAI reasoning_content first, falling back to the reasoning alias.
+fn assistant_reasoning(msg: &RawChatMessage) -> String {
+    if msg.role != "assistant" {
+        return String::new();
+    }
+    [&msg.reasoning_content, &msg.reasoning]
+        .into_iter()
+        .filter_map(|v| v.as_ref().and_then(Value::as_str))
+        .find(|s| !s.trim().is_empty())
+        .unwrap_or_default()
+        .to_owned()
+}
+
 /// Match mistral-common's text normalization. IDs order parallel results, but
 /// never appear on the v15 wire. Scope the lookup to the preceding call group.
 pub fn sanitize_mistral_turns(messages: &[RawChatMessage]) -> Vec<SanitizedMessage> {
     let mut out: Vec<SanitizedMessage> = Vec::with_capacity(messages.len());
     for msg in messages {
         let content = extract_text_content(msg.content.as_ref());
+        let reasoning = assistant_reasoning(msg);
         let mut tool_calls = msg.tool_calls.clone().unwrap_or_default();
         if let Some(prev) = out.last_mut() {
             if prev.role == msg.role && matches!(msg.role.as_str(), "user" | "assistant") {
@@ -49,6 +64,10 @@ pub fn sanitize_mistral_turns(messages: &[RawChatMessage]) -> Vec<SanitizedMessa
                     prev.content.push_str("\n\n");
                 }
                 prev.content.push_str(&content);
+                if !prev.reasoning.is_empty() && !reasoning.is_empty() {
+                    prev.reasoning.push_str("\n\n");
+                }
+                prev.reasoning.push_str(&reasoning);
                 prev.tool_calls.append(&mut tool_calls);
                 continue;
             }
@@ -56,6 +75,7 @@ pub fn sanitize_mistral_turns(messages: &[RawChatMessage]) -> Vec<SanitizedMessa
         out.push(SanitizedMessage {
             role: msg.role.clone(),
             content,
+            reasoning,
             tool_calls,
             tool_call_id: msg.tool_call_id.clone().or_else(|| msg.id.clone()),
             name: msg.name.clone(),
@@ -149,7 +169,7 @@ pub fn render_mistral_v15_prompt(
     effort: ReasoningEffort,
     add_generation_prompt: bool,
 ) -> Vec<u32> {
-    render_v15_with_format(tok, messages, tools, effort, add_generation_prompt, None)
+    render_v15_with_format(tok, messages, tools, effort, add_generation_prompt, None, true)
 }
 
 pub(crate) fn render_v15_with_format(
@@ -159,12 +179,15 @@ pub(crate) fn render_v15_with_format(
     effort: ReasoningEffort,
     add_generation_prompt: bool,
     response_format: Option<&Value>,
+    preserve_thinking: bool,
 ) -> Vec<u32> {
     let clean = sanitize_mistral_turns(messages);
+    // Opt-out drops closed historical turns, not reasoning in the current tool loop.
+    let last_user = clean.iter().rposition(|m| m.role == "user");
     let sp = &tok.special;
     let mut ids = vec![sp.bos];
     let mut first_user = true;
-    for msg in &clean {
+    for (index, msg) in clean.iter().enumerate() {
         match msg.role.as_str() {
             "system" => {
                 ids.push(sp.system_prompt);
@@ -172,6 +195,14 @@ pub(crate) fn render_v15_with_format(
                 ids.push(sp.system_prompt_end);
             }
             "assistant" => {
+                if !msg.reasoning.is_empty()
+                    && (preserve_thinking || last_user.is_none_or(|last| index > last))
+                {
+                    ids.push(sp.think);
+                    // Literal control-marker text must not become control tokens.
+                    tok.encode_ordinary_into(&msg.reasoning, &mut ids);
+                    ids.push(sp.think_end);
+                }
                 tok.encode_ordinary_into(&msg.content, &mut ids);
                 for call in &msg.tool_calls {
                     let f = call.get("function").unwrap_or(call);
@@ -788,7 +819,7 @@ mod tests {
             role: role.into(),
             content: content.map(|s| Value::String(s.into())),
             reasoning_content: Some(Value::String("secret internal thought".into())),
-            reasoning: Some(Value::String("also stripped".into())),
+            reasoning: Some(Value::String("ignored alias".into())),
             tool_calls: if has_tc {
                 Some(vec![json!({
                     "id": "call_1",

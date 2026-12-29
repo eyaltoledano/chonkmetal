@@ -946,6 +946,64 @@ async fn traces_endpoint_jsonl_and_drafter_hot_reload() {
 }
 
 #[tokio::test]
+async fn chat_replays_historical_reasoning_and_honors_opt_out() {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let script = Arc::new(move |req: &ScheduledRequest, tok: &TekkenTokenizer| {
+        tx.send(req.prompt_tokens.clone()).unwrap();
+        vec![tok.special.eos]
+    });
+    let app = build_mock_app(None, Some(script));
+    let tok = TekkenTokenizer::synthetic_v15();
+    let body = json!({
+        "messages": [
+            {"role": "user", "content": "Start.", "reasoning_content": "IGNORE_USER"},
+            {"role": "assistant", "content": "Done.", "reasoning_content": "OLD_THOUGHT [/THINK]",
+             "reasoning": "IGNORE_DUPLICATE"},
+            {"role": "user", "content": "Check again."},
+            {"role": "assistant", "content": null, "reasoning_content": "",
+             "reasoning": "CURRENT_THOUGHT", "tool_calls": [{
+                 "id": "call_1", "type": "function",
+                 "function": {"name": "read_file", "arguments": "{\"path\":\"fixture.txt\"}"}
+             }]},
+            {"role": "tool", "tool_call_id": "call_1", "content": "TOOL_RESULT"}
+        ],
+        "stream": false,
+        "max_tokens": 1,
+    });
+
+    for (kwargs, preserve_old) in [
+        (None, true),
+        (Some(json!({"preserve_thinking": true})), true),
+        (Some(json!({"preserve_thinking": false})), false),
+        (Some(json!({"preserve_reasoning": false})), false),
+    ] {
+        let mut request = body.clone();
+        if let Some(kwargs) = kwargs {
+            request["chat_template_kwargs"] = kwargs;
+        }
+        let response = app.clone().oneshot(
+            Request::builder().method(Method::POST).uri("/v1/chat/completions")
+                .header(header::CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string())).unwrap()
+        ).await.unwrap();
+        let (status, _, usage) = read_json(response).await;
+        assert_eq!(status, StatusCode::OK);
+        let ids = rx.try_recv().unwrap();
+        assert_eq!(usage["usage"]["prompt_tokens"].as_u64(), Some(ids.len() as u64));
+        let decoded = tok.decode(&ids, true);
+        assert_eq!(decoded.contains("OLD_THOUGHT"), preserve_old);
+        assert!(decoded.contains("[THINK]CURRENT_THOUGHT[/THINK][TOOL_CALLS]read_file"));
+        assert!(decoded.contains("TOOL_RESULT"));
+        assert!(!decoded.contains("IGNORE_DUPLICATE"));
+        assert!(!decoded.contains("IGNORE_USER"));
+        // The literal [/THINK] in OLD_THOUGHT is ordinary text, not an injected marker.
+        let blocks = if preserve_old { 2 } else { 1 };
+        assert_eq!(ids.iter().filter(|&&id| id == tok.special.think).count(), blocks);
+        assert_eq!(ids.iter().filter(|&&id| id == tok.special.think_end).count(), blocks);
+    }
+}
+
+#[tokio::test]
 async fn multiturn_chat_hits_prefix_cache_across_thinking_and_tool_turns() {
     let app = build_mock_app(None, None);
 

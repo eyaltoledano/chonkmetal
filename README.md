@@ -131,6 +131,11 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
 
 Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. To run native MTP-3 without DFlash2, omit `--drafter` and add `--no-tree-spec`.
 
+For multi-turn chat, pass earlier assistant reasoning as `reasoning_content` (or the `reasoning` alias).
+It is replayed inside native `[THINK]...[/THINK]` tokens by default. Set
+`"chat_template_kwargs": {"preserve_thinking": false}` to omit closed historical reasoning
+while retaining reasoning in the current tool-call loop.
+
 ## Local Adaptation: Drafter LoRA & Nano Instinct LoRA
 
 1. **Local-Repo DFlash2 Drafter LoRA (`~4.4 GB` RSS while `chonkmetal` stays live)**:

@@ -20,6 +20,28 @@ async fn check(native: bool) {
     } else {
         TekkenTokenizer::synthetic_v15()
     });
+    // Verify native control token placement for replay using the same pinned tokenizer.
+    let messages: Vec<para_core::RawChatMessage> = serde_json::from_value(serde_json::json!([
+        {"role": "user", "content": "First"},
+        {"role": "assistant", "reasoning_content": "A thought.", "content": "Answer."},
+        {"role": "user", "content": "Again"}
+    ])).unwrap();
+    let with_thought = chonkmetal::scheduler::prepare_prompt_and_budget(
+        &tok, &messages, None, ReasoningEffort::High, None, None,
+    ).0;
+    let without_thought = chonkmetal::scheduler::prepare_prompt_and_budget(
+        &tok, &messages, None, ReasoningEffort::High, None,
+        Some(&serde_json::json!({"preserve_thinking": false})),
+    ).0;
+    let mut expected = vec![tok.special.think];
+    expected.extend(tok.encode_ordinary("A thought."));
+    expected.push(tok.special.think_end);
+    let index = with_thought.iter().position(|&id| id == tok.special.think).unwrap();
+    assert_eq!(&with_thought[index..index + expected.len()], &expected);
+    assert_eq!(
+        [&with_thought[..index], &with_thought[index + expected.len()..]].concat(),
+        without_thought
+    );
     let (tx, rx) = std::sync::mpsc::channel();
     let sched = SchedulerHandle::spawn_mock(
         Default::default(),
