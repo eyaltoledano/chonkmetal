@@ -4,8 +4,8 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 
 ## Highlights
 
-- **Standalone Zero-Copy MLX Checkpoint Loading (`memmap2` + `MTLBuffer` no-copy)**:
-  Loads published MLX safetensors checkpoints directly with zero weight conversion or RAM duplication:
+- **Standalone MLX Checkpoint Loading (block-parallel direct I/O into aligned `MTLBuffer`s)**:
+  Loads published MLX safetensors checkpoints directly with zero weight conversion or RAM duplication. Eight workers read 4 MiB blocks without filling the page cache (`F_NOCACHE`, 32 MiB of read buffers in total) while the ANE program, DFlash2 drafter, shaders, and KV pools are set up; a truncated or changed shard stops startup with its name and offset:
   - `Q4/Q6/Q8-MXFP4-MTP-MLX` (4/6/8-bit affine `group_size=64` dense trunk + untouched native MXFP4 `group_size=32` routed experts + native MTP)
   - `REAP-448`, `REAP-384`, and **`REAP-384-Flex`** (native per-layer non-uniform expert counts via `layer_num_experts` + full 512-expert MTP preservation)
   - Mixed/hybrid trunk quantization maps and unquantized BF16 reference checkpoints
@@ -82,7 +82,8 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | --- | --- |
 | `crates/para-core/` | Vendored Apache-2.0 OpenAI + `/v1/fork_batch` wire protocol, Axum SSE server, prefix handles, suffix drafter |
 | `src/config.rs` | `config.json` / `params.json` parser, `hybrid_layer_pattern`, dynamic & per-layer REAP-Flex `layer_num_experts`, mixed quantization map |
-| `src/safetensors.rs` | Zero-copy `memmap2` sharded safetensors reader & Metal page-aligned `wrap_no_copy` |
+| `src/safetensors.rs` | Sharded safetensors header parser, `memmap2` CPU reads, 256-byte-aligned Metal buffer layout & page-aligned `wrap_no_copy` |
+| `src/shard_load.rs` | Block-parallel direct-I/O weight loader: early-tensor priority, explicit load phases, cancellation |
 | `src/weights.rs` | NemoChonk MLX weight loader + bit-exact MXFP4 (E2M1/UE8M0) & affine Q4/Q6/Q8 g64 CPU reference dequantizers |
 | `src/tekken.rs` | Pure-Rust Mistral Tekken v15 BPE tokenizer & incremental UTF-8 streaming decoder |
 | `src/chat_protocol.rs` | Mistral v15 turn sanitizer, prompt renderer, `[THINK]` budget state machine, `[TOOL_CALLS]` parser |

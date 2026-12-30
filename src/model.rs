@@ -3,7 +3,7 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use bytemuck::{Pod, Zeroable};
 
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
@@ -1182,47 +1182,89 @@ impl ChonkEngine {
         max_slots: usize,
         max_context: usize,
     ) -> Result<Self> {
-        Self::load_with_options(model_dir, adapters_dir, max_slots, max_context, false)
+        Self::load_with_options(model_dir, adapters_dir, max_slots, max_context, false, None)
     }
 
+    /// Load the target model and, if `dflash2_dir` is given, its DFlash2 drafter.
+    ///
+    /// The weight read dominates startup, so everything that can run beside it does: shader
+    /// compilation, state allocation, the ANE program load, and the drafter build.
     pub fn load_with_options(
         model_dir: &Path,
         adapters_dir: Option<&Path>,
         max_slots: usize,
         max_context: usize,
         skip_mtp_kv_pool: bool,
+        dflash2_dir: Option<&Path>,
     ) -> Result<Self> {
+        /// Lets startup threads borrow or return engine parts. Metal objects are thread-safe, and
+        /// no part is mutated while another thread can see it.
+        struct Shared<T>(T);
+        unsafe impl<T> Send for Shared<T> {}
+        unsafe impl<T> Sync for Shared<T> {}
+        impl<T> Shared<T> {
+            fn get(&self) -> &T {
+                &self.0
+            }
+        }
+
         let ctx = MetalContext::new()?;
-        let kernels = ChonkKernels::compile(&ctx)?;
-        let weights = NemoChonkWeights::load(&ctx, model_dir)?;
-        let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
-        let mtp_factor = 1 + usize::from(weights.mtp.is_some() && !skip_mtp_kv_pool);
-        // Size physical KV pool for trunk (plus MTP when not replaced by DFlash2) across ALL slots
-        // with headroom for COW tail pages and speculative verify bursts.
-        let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
-        let state = GpuStatePool::new(&ctx, &weights.config, max_slots, max_context, max_phys_pages)?;
         let max_m = (max_slots * 4).max(prefill_chunk_size()).max(512);
-        let loras = match adapters_dir {
-            Some(dir) => LoraRegistry::load_dir(&ctx, &weights.config, dir, max_m)?,
-            None => LoraRegistry::empty(&ctx, None, max_m)?,
+        let (weights, load) = NemoChonkWeights::start_load(&ctx, model_dir)?;
+        let weights = Shared(weights);
+        let (engine_parts, ane, dflash2) = std::thread::scope(|s| {
+            // Safe before the load finishes: this only reads tensors that `start_load` waited for.
+            let ane = s.spawn(|| Shared(AnePrefillEngine::new(&ctx, weights.get())));
+            let config = &weights.get().config;
+            let dflash2 = dflash2_dir.map(|dir| {
+                let ctx = &ctx;
+                let config = Shared(config);
+                s.spawn(move || {
+                    Shared(DFlash2Drafter::load(ctx, dir, config.get(), max_slots, max_m))
+                })
+            });
+            let engine_parts = (|| -> Result<_> {
+                let kernels = ChonkKernels::compile(&ctx)?;
+                let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
+                let has_mtp = weights.get().mtp.is_some();
+                let mtp_factor = 1 + usize::from(has_mtp && !skip_mtp_kv_pool);
+                // Size physical KV pool for trunk (plus MTP when not replaced by DFlash2) across ALL
+                // slots with headroom for COW tail pages and speculative verify bursts.
+                let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
+                let state =
+                    GpuStatePool::new(&ctx, config, max_slots, max_context, max_phys_pages)?;
+                let loras = match adapters_dir {
+                    Some(dir) => LoraRegistry::load_dir(&ctx, config, dir, max_m)?,
+                    None => LoraRegistry::empty(&ctx, None, max_m)?,
+                };
+                let max_experts = weights.get().max_num_experts();
+                let ws = Workspace::new(&ctx, config, max_m, max_context, max_experts)?;
+                Ok((kernels, state, loras, ws))
+            })();
+            (engine_parts, ane.join(), dflash2.map(|t| t.join()))
+        });
+        let (kernels, state, loras, ws) = engine_parts?;
+        let ane = ane.map_err(|_| anyhow!("ANE startup thread panicked"))?.0;
+        let dflash2 = match dflash2 {
+            Some(joined) => Some(joined.map_err(|_| anyhow!("DFlash2 load thread panicked"))?.0?),
+            None => None,
         };
-        let ane = AnePrefillEngine::new(&ctx, &weights);
-        let ws = Workspace::new(
-            &ctx,
-            &weights.config,
-            max_m,
-            max_context,
-            weights.max_num_experts(),
-        )?;
+        let (bytes, took) = load.finish()?;
+        let gib = bytes as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "[chonkmetal-load] read {gib:.2} GiB of weights in {:.2}s ({:.2} GiB/s)",
+            took.as_secs_f64(),
+            gib / took.as_secs_f64()
+        );
         Ok(Self {
             ctx,
             kernels,
-            weights,
+            weights: weights.0,
             state,
             loras,
             mtp_lm_head_short: None,
             ane,
-            dflash2: None,
+            dflash2,
             ws,
             pending_cmd: None,
             prime_in_flight: false,

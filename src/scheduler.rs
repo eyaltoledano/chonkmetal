@@ -244,7 +244,7 @@ impl SchedulerHandle {
         max_context: usize,
         max_mtp_depth: usize,
         tree_spec_active: bool,
-        initial_drafter: Option<PathBuf>,
+        mut drafter_state: LearnedDrafterState,
         trace_out: Option<PathBuf>,
         replay_dir: Option<PathBuf>,
         static_trie: Option<Arc<StaticCodingTrie>>,
@@ -253,9 +253,11 @@ impl SchedulerHandle {
         let mtp_shortlist_vocab = engine.shortlist_vocab_size();
         let initial_adapter_info = engine.dflash2_adapter_info();
         let catalog = Arc::new(Mutex::new(engine.loras.catalog.clone()));
-        let mut drafter_state = LearnedDrafterState::native(tree_spec_active && max_mtp_depth >= 2);
-        if let Some(ref p) = initial_drafter {
-            let _ = drafter_state.reload(Some(p));
+        let tree_drafts = tree_spec_active && max_mtp_depth >= 2;
+        if drafter_state.drafter_active() {
+            drafter_state.tree_spec_active = tree_drafts;
+        } else {
+            drafter_state = LearnedDrafterState::native(tree_drafts);
         }
         let drafter = Arc::new(Mutex::new(drafter_state));
         let traces = Arc::new(TraceRecorder::new(512, trace_out));

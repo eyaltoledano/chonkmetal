@@ -14,6 +14,7 @@ pub mod model;
 pub mod safetensors;
 pub mod scheduler;
 pub mod server;
+pub mod shard_load;
 pub mod speculate;
 pub mod state;
 pub mod tekken;
