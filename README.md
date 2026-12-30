@@ -134,7 +134,7 @@ Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via 
 
 ### GPU memory hold between requests
 
-macOS unwires a process's GPU memory 1 to 2 s after its last GPU use, so the first request after any pause pays to wire the whole model again. While it is serving, and for a window after the last request, `chonkmetal` keeps the memory wired by re-requesting its residency sets every 500 ms.
+macOS unwires a process's GPU memory 1 to 2 s after its last GPU use, so the first request after any pause pays to wire the whole model again. While it is serving, and for a window after startup and after the last request, `chonkmetal` keeps the memory wired by re-requesting its residency sets every 500 ms. For the Q4 model with 4 slots at 131,072 context that is about 61 GB.
 
 - `CHONKMETAL_GPU_HOLD_SECS` sets the idle window in seconds (default `180`). `0` turns the hold off.
 - Held memory cannot be compressed or swapped. The hold ends early, within 500 ms, when macOS reports memory pressure, and starts again with the next request.
