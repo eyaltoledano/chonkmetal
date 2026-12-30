@@ -20,6 +20,7 @@ use anyhow::{anyhow, bail, ensure, Result};
 use objc2_metal::MTLCommandBuffer;
 
 use crate::config::NemoChonkConfig;
+use crate::lane_drafter::{MtpPosition, MTP_QUEUE_ROWS};
 use crate::metal::{buf_as_mut_slice, Buffer, MetalContext};
 use crate::speculate::{MAX_TREE_NODES, MAX_VERIFY_T};
 
@@ -266,6 +267,14 @@ pub struct SlotPageManager {
     pub mtp_seq: Vec<PagedSequence>,
     pub token_history: Vec<Vec<u32>>,
     pub active: Vec<bool>,
+    /// The MTP layer writes into each slot's trunk pages instead of owning pages (`mtp_seq[_].pages`
+    /// stays empty). Every page already reserves a layer for it, so this costs no memory.
+    ///
+    /// Two slots forked at an exact page boundary share the cell of the last MTP pair. The later
+    /// writer wins, which can only change what a draft proposes, never what the trunk verifies.
+    pub mtp_in_trunk_pages: bool,
+    /// Next tokens of the hidden rows queued per slot (see `lane_drafter::MtpPosition`).
+    pub mtp_queue: Vec<Vec<u32>>,
 }
 
 impl SlotPageManager {
@@ -290,12 +299,33 @@ impl SlotPageManager {
                 .collect(),
             token_history: (0..max_slots).map(|_| Vec::new()).collect(),
             active: vec![false; max_slots],
+            mtp_in_trunk_pages: false,
+            mtp_queue: (0..max_slots).map(|_| Vec::new()).collect(),
+        }
+    }
+
+    /// Where `slot`'s MTP cache stands relative to its trunk cache.
+    pub fn mtp_position(&self, slot: usize) -> MtpPosition {
+        MtpPosition {
+            trunk: self.trunk_seq[slot].seq_len,
+            cached: self.mtp_seq[slot].seq_len,
+            queued: self.mtp_queue[slot].len(),
+        }
+    }
+
+    /// Pages that back `slot`'s MTP entries.
+    pub fn mtp_pages(&self, slot: usize) -> &[u32] {
+        if self.mtp_in_trunk_pages {
+            &self.trunk_seq[slot].pages
+        } else {
+            &self.mtp_seq[slot].pages
         }
     }
 
     pub fn reset_slot(&mut self, slot: usize) {
         self.trunk_seq[slot].clear(&mut self.pool);
         self.mtp_seq[slot].clear(&mut self.pool);
+        self.mtp_queue[slot].clear();
         self.token_history[slot].clear();
     }
 
@@ -321,6 +351,11 @@ impl SlotPageManager {
         add_tokens: usize,
     ) -> Result<Option<PageCopyOp>> {
         ensure!(slot < self.max_slots, "slot {slot} out of bounds");
+        if self.mtp_in_trunk_pages {
+            let end = self.mtp_seq[slot].seq_len.saturating_add(add_tokens);
+            let past_trunk = end.saturating_sub(self.trunk_seq[slot].seq_len);
+            return self.prepare_append_trunk_bounded(slot, past_trunk);
+        }
         self.mtp_seq[slot].ensure_capacity_for_append_bounded(
             &mut self.pool,
             add_tokens,
@@ -477,6 +512,12 @@ impl SlotPageManager {
         let trunk_op = src_trunk.fork_into(&mut self.trunk_seq[dst], &mut self.pool, eager_cow_tail)?;
         let src_mtp = self.mtp_seq[src].clone();
         let mtp_op = src_mtp.fork_into(&mut self.mtp_seq[dst], &mut self.pool, eager_cow_tail)?;
+        if self.mtp_in_trunk_pages {
+            // `fork_into` copies the length only along with pages, and here the pages are the trunk's.
+            self.mtp_seq[dst].seq_len = src_mtp.seq_len;
+        }
+        // Queued rows live in the source slot's GPU queue; callers flush them before forking.
+        self.mtp_queue[dst].clear();
         self.token_history[dst] = self.token_history[src].clone();
         Ok((trunk_op, mtp_op))
     }
@@ -518,6 +559,8 @@ pub struct GpuStatePool {
     pub mtp_page_table_buf: Buffer,
     /// Last trunk normed hidden state per slot `[max_slots, hidden]` BF16 (feeds MTP step 0).
     pub mtp_last_hidden: Buffer,
+    /// Hidden rows waiting for their MTP pass, `[max_slots, MTP_QUEUE_ROWS, hidden]` BF16.
+    pub mtp_queue_hidden: Buffer,
     pub conv_slot_bytes: usize,
     pub ssm_slot_bytes: usize,
     pub kv_page_bytes: usize,
@@ -581,6 +624,7 @@ impl GpuStatePool {
         let trunk_page_table_buf = ctx.alloc_shared(pt_bytes)?;
         let mtp_page_table_buf = ctx.alloc_shared(pt_bytes)?;
         let mtp_last_hidden = ctx.alloc_private(max_slots * config.hidden_size * 2)?;
+        let mtp_queue_hidden = ctx.alloc_private(max_slots * MTP_QUEUE_ROWS * config.hidden_size * 2)?;
 
         Ok(Self {
             config: config.clone(),
@@ -603,6 +647,7 @@ impl GpuStatePool {
             trunk_page_table_buf,
             mtp_page_table_buf,
             mtp_last_hidden,
+            mtp_queue_hidden,
             conv_slot_bytes,
             ssm_slot_bytes,
             kv_page_bytes,
@@ -626,11 +671,11 @@ impl GpuStatePool {
         let m_slice = buf_as_mut_slice::<u32>(&self.mtp_page_table_buf, self.max_slots * stride);
         let dst_m = &mut m_slice[slot * stride..(slot + 1) * stride];
         debug_assert!(
-            self.mgr.mtp_seq[slot].pages.len() <= stride,
+            self.mgr.mtp_pages(slot).len() <= stride,
             "mtp page table overflow: {} > {stride}",
-            self.mgr.mtp_seq[slot].pages.len()
+            self.mgr.mtp_pages(slot).len()
         );
-        for (i, &p) in self.mgr.mtp_seq[slot].pages.iter().take(stride).enumerate() {
+        for (i, &p) in self.mgr.mtp_pages(slot).iter().take(stride).enumerate() {
             dst_m[i] = p;
         }
     }
@@ -1130,5 +1175,57 @@ mod tests {
         assert_eq!(mgr.trunk_seq[3].seq_len, 24_000);
         assert_eq!(mgr.mtp_seq[3].seq_len, 24_000);
         assert_eq!(mgr.pool.free_pages(), 2048 - 750);
+    }
+
+    #[test]
+    fn mtp_in_trunk_pages_costs_no_pages_and_survives_forks() {
+        let mut mgr = SlotPageManager::new(4, 4096, 64);
+        mgr.mtp_in_trunk_pages = true;
+        assert!(mgr.mtp_pages(0).is_empty());
+
+        // Prefill order used by the engine: MTP capacity first, then trunk.
+        mgr.prepare_append_mtp_bounded(0, 149).unwrap();
+        mgr.prepare_append_trunk_bounded(0, 150).unwrap();
+        mgr.trunk_seq[0].seq_len = 150;
+        mgr.mtp_seq[0].seq_len = 149;
+        assert_eq!(mgr.pool.used_pages(), 3, "MTP must not allocate its own pages");
+        assert_eq!(mgr.mtp_pages(0), mgr.trunk_seq[0].pages.as_slice());
+
+        // A lockstep draft writes pair 149, which already has a page.
+        assert_eq!(mgr.prepare_append_mtp_bounded(0, 1).unwrap(), None);
+        assert_eq!(mgr.pool.used_pages(), 3);
+
+        // Forks keep the MTP length; the source's queued rows do not follow.
+        mgr.mtp_queue[0] = vec![7, 8];
+        mgr.mtp_queue[1] = vec![9];
+        let (trunk_op, mtp_op) = mgr.fork_slot_pages(0, 1, true).unwrap();
+        assert!(trunk_op.is_some() && mtp_op.is_none(), "one shared tail page copy covers both");
+        assert_eq!(mgr.mtp_seq[1].seq_len, 149);
+        assert!(mgr.mtp_queue[1].is_empty());
+        assert_eq!(mgr.mtp_position(1).state(), crate::lane_drafter::MtpState::Open);
+
+        // A chained draft may run past the trunk; the trunk then owns the extra page.
+        mgr.trunk_seq[0].seq_len = 192;
+        mgr.mtp_seq[0].seq_len = 191;
+        mgr.prepare_append_mtp_bounded(0, 3).unwrap();
+        assert_eq!(mgr.trunk_seq[0].pages.len(), 4);
+        assert!(mgr.mtp_seq[0].pages.is_empty());
+
+        mgr.reset_slot(0);
+        mgr.reset_slot(1);
+        assert_eq!(mgr.pool.free_pages(), 64);
+        assert_eq!(mgr.mtp_position(0), Default::default());
+    }
+
+    #[test]
+    fn mtp_in_trunk_pages_respects_the_context_limit() {
+        let mut mgr = SlotPageManager::new(1, 128, 8);
+        mgr.mtp_in_trunk_pages = true;
+        mgr.prepare_append_trunk_bounded(0, 128).unwrap();
+        mgr.trunk_seq[0].seq_len = 128;
+        mgr.mtp_seq[0].seq_len = 127;
+        assert!(mgr.prepare_append_mtp_bounded(0, 1).is_ok());
+        assert!(mgr.prepare_append_mtp_bounded(0, 2).is_err());
+        assert_eq!(mgr.pool.used_pages(), 2);
     }
 }

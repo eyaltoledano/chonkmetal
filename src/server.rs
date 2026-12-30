@@ -192,6 +192,7 @@ impl ParaBackend for ChonkBackend {
             "mtp_prompt_priming": true,
             "drafter_active": dr.drafter_active(),
             "drafter_kind": dr.kind.as_str(),
+            "lockstep_drafter": self.scheduler.lockstep_drafter,
             "drafter_adapter": drafter_adapter,
             "dflash_replay": dflash_replay,
             "record_dflash_per_request": true,

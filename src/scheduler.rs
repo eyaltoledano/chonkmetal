@@ -33,6 +33,7 @@ use crate::l2_prefix::{
     configured_l2_max_bytes, default_l2_dir, l2_enabled, read_capsule_file, L2PrefixIndex,
     MAX_L2_TOKENS, MIN_L2_TOKENS,
 };
+use crate::lane_drafter::{pick_step_drafter, StepDrafter, StepFacts};
 use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
 use crate::model::{
     adaptive_solo_mtp_depth, mtp_depth_for_concurrency, next_solo_mtp_depth, prefill_chunk_size,
@@ -136,6 +137,8 @@ pub struct SchedulerMetrics {
     pub hybrid_accepted: AtomicU64,
     pub multilane_spec_rounds: AtomicU64,
     pub multilane_spec_accepted: AtomicU64,
+    /// Steps that advanced two or more lanes without speculation.
+    pub multilane_plain_steps: AtomicU64,
     pub l2_files: AtomicUsize,
     pub l2_hits: AtomicU64,
     pub last: Mutex<LastMetrics>,
@@ -201,6 +204,7 @@ impl SchedulerMetrics {
             "mtp_prompt_primed_tokens": self.mtp_prompt_primed_tokens.load(Ordering::Relaxed),
             "multilane_spec_rounds": self.multilane_spec_rounds.load(Ordering::Relaxed),
             "multilane_spec_accepted": self.multilane_spec_accepted.load(Ordering::Relaxed),
+            "multilane_plain_steps": self.multilane_plain_steps.load(Ordering::Relaxed),
             "l2_hits": self.l2_hits.load(Ordering::Relaxed),
             "max_slots": max_slots,
             "last": last,
@@ -231,6 +235,8 @@ pub struct SchedulerHandle {
     pub max_mtp_depth: usize,
     pub mtp_shortlist_vocab: Option<usize>,
     pub tree_spec_active: bool,
+    /// Drafter for steps with 2 to 4 lanes: `mtp`, `dflash2` or `plain`.
+    pub lockstep_drafter: &'static str,
     pub is_mock: bool,
 }
 
@@ -252,6 +258,17 @@ impl SchedulerHandle {
         let config = engine.config().clone();
         let mtp_shortlist_vocab = engine.shortlist_vocab_size();
         let initial_adapter_info = engine.dflash2_adapter_info();
+        let lockstep_drafter = pick_step_drafter(
+            engine.lane_drafter,
+            StepFacts {
+                lanes: 2,
+                has_dflash2: engine.has_dflash2(),
+                mtp_ready: max_mtp_depth > 0
+                    && engine.weights.mtp.is_some()
+                    && (engine.mtp_rides_dflash2() || !engine.dflash2_replaces_mtp()),
+            },
+        )
+        .as_str();
         let catalog = Arc::new(Mutex::new(engine.loras.catalog.clone()));
         let mut drafter_state = LearnedDrafterState::native(tree_spec_active && max_mtp_depth >= 2);
         if let Some(ref p) = initial_drafter {
@@ -315,6 +332,7 @@ impl SchedulerHandle {
             max_mtp_depth,
             mtp_shortlist_vocab,
             tree_spec_active,
+            lockstep_drafter,
             is_mock: false,
         }
     }
@@ -406,6 +424,7 @@ impl SchedulerHandle {
             max_mtp_depth,
             mtp_shortlist_vocab: None,
             tree_spec_active,
+            lockstep_drafter: if max_mtp_depth > 0 { "mtp" } else { "plain" },
             is_mock: true,
         }
     }
@@ -832,6 +851,15 @@ fn prefill_with_mtp_prime(
     Ok(first_tok)
 }
 
+/// Absorb the DFlash2 taps that lanes deferred to their next solo draft, while `tap_buf` holds them.
+fn flush_pending_taps(engine: &mut ChonkEngine, lanes: &mut [ActiveLane]) {
+    for lane in lanes {
+        if let Some((abs_start, abs_rows)) = lane.df2_pending_absorb.take() {
+            let _ = engine.dflash2_absorb_tree_rows(lane.slot, &abs_rows, abs_start);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn run_live_engine_loop(
     mut engine: ChonkEngine,
@@ -930,6 +958,8 @@ fn run_live_engine_loop(
             }
         }
         while let Ok(cmd) = cmd_rx.try_recv() {
+            // A solo lane's last taps still wait in `df2.tap_buf`, and priming a prefix overwrites it.
+            flush_pending_taps(&mut engine, &mut active);
             handle_live_cmd(
                 cmd,
                 &mut engine,
@@ -960,6 +990,11 @@ fn run_live_engine_loop(
             } else {
                 i += 1;
             }
+        }
+
+        // Same for the prefill of a joining request.
+        if !pending.is_empty() && active.len() < max_slots {
+            flush_pending_taps(&mut engine, &mut active);
         }
 
         // Admit pending requests into free slots (zero-copy GPU prefix fork + MTP prompt priming!)
@@ -1420,6 +1455,16 @@ fn run_live_engine_loop(
         } else {
             mtp_depth_for_concurrency(cur_b, max_mtp_depth)
         };
+        let step_drafter = pick_step_drafter(
+            engine.lane_drafter,
+            StepFacts {
+                lanes: cur_b,
+                has_dflash2: engine.has_dflash2(),
+                mtp_ready: eff_mtp >= 1
+                    && (engine.mtp_rides_dflash2() || !engine.dflash2_replaces_mtp())
+                    && active.iter().all(|l| engine.mtp_usable(l.slot)),
+            },
+        );
 
         // ====================================================================
         // Path A: Solo Lane (`B == 1`) Speculative Stack
@@ -1485,7 +1530,11 @@ fn run_live_engine_loop(
                 }
 
                 // Prime MTP with committed `(h(x_{N-1}), x_N)` BEFORE `forward_trunk` overwrites `mtp_last_hidden`!
-                if engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp() {
+                let mtp_rides = engine.mtp_rides_dflash2();
+                if mtp_rides {
+                    let _ = engine.mtp_close(&[(lane.slot, lane.next_tok)]);
+                } else if engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp() {
+                    let _ = engine.mtp_reopen(&[lane.slot]);
                     let _ = engine.forward_mtp_prime_one_from_last_h(lane.slot, lane.next_tok);
                 }
 
@@ -1583,15 +1632,27 @@ fn run_live_engine_loop(
                         } else {
                             &[]
                         };
-                        let _ = engine.commit_and_prime_mtp_async(
-                            lane.slot,
-                            base_pos,
-                            committed_acc,
-                            drafts.len(),
-                            false,
-                            prime_toks,
-                            &prime_rows,
-                        );
+                        if mtp_rides {
+                            let mut follow = drafts[..committed_acc].to_vec();
+                            follow.push(final_bonus);
+                            let _ = engine.commit_suffix_queueing_mtp(
+                                lane.slot,
+                                base_pos,
+                                committed_acc,
+                                drafts.len(),
+                                &follow,
+                            );
+                        } else {
+                            let _ = engine.commit_and_prime_mtp_async(
+                                lane.slot,
+                                base_pos,
+                                committed_acc,
+                                drafts.len(),
+                                false,
+                                prime_toks,
+                                &prime_rows,
+                            );
+                        }
                         append_committed_history(
                             &mut engine.state.mgr,
                             lane.slot,
@@ -1659,6 +1720,7 @@ fn run_live_engine_loop(
                     engine.dflash2_slot_aligned(lane.slot)
                 };
                 if df2_ready {
+                    let _ = engine.mtp_close(&[(lane.slot, lane.next_tok)]);
                     let env_nodes: usize = std::env::var("CHONKMETAL_DF2_MAX_NODES")
                         .ok()
                         .and_then(|s| s.parse::<usize>().ok())
@@ -1743,7 +1805,20 @@ fn run_live_engine_loop(
                                         );
                                     }
                                 }
-                                let _ = engine.commit_tree_verify(lane.slot, base_pos, &outcome);
+                                let final_bonus = if lane.force_inject_think_end {
+                                    lane.force_inject_think_end = false;
+                                    tok.special.think_end
+                                } else {
+                                    outcome.bonus_token
+                                };
+                                let mut follow = outcome.accepted_tokens.clone();
+                                follow.push(final_bonus);
+                                let _ = engine.commit_tree_verify_queueing_mtp(
+                                    lane.slot,
+                                    base_pos,
+                                    &outcome,
+                                    Some(&follow),
+                                );
                                 append_committed_history(
                                     &mut engine.state.mgr,
                                     lane.slot,
@@ -1752,12 +1827,6 @@ fn run_live_engine_loop(
                                 );
 
                                 let accepted = outcome.accepted_tokens.len();
-                                let final_bonus = if lane.force_inject_think_end {
-                                    lane.force_inject_think_end = false;
-                                    tok.special.think_end
-                                } else {
-                                    outcome.bonus_token
-                                };
                                 if !done {
                                     done = lane.emit_token(&tok, final_bonus);
                                     lane.next_tok = final_bonus;
@@ -1813,8 +1882,14 @@ fn run_live_engine_loop(
                 }
             }
 
+            // Native MTP below drafts from an open, fully written cache. When it rides along with
+            // DFlash2 and has fallen behind, plain decode beats drafting from a broken one.
+            let native_mtp_ok = !engine.mtp_rides_dflash2()
+                || (max_rem >= 2 && matches!(engine.mtp_reopen(&[slot0]), Ok(true)));
+
             // A2: 8-Node Branching MTP SpecTree verified in ONE `M=8` trunk pass!
-            if tree_spec_active
+            if native_mtp_ok
+                && tree_spec_active
                 && eff_mtp >= 2
                 && engine.weights.mtp.is_some()
                 && max_rem >= 3
@@ -1935,7 +2010,8 @@ fn run_live_engine_loop(
             // `max_tokens`), skip MTP-1 and fall cleanly into Path C so DFlash2 tap state and
             // `.df2span` replay continuity stay intact across the boundary.
             let chain_cap = max_rem.min(mtp_rem);
-            if eff_mtp > 0
+            if native_mtp_ok
+                && eff_mtp > 0
                 && engine.weights.mtp.is_some()
                 && chain_cap >= 1
                 && !(engine.has_dflash2() && max_rem < 2)
@@ -2306,15 +2382,8 @@ fn run_live_engine_loop(
         //   Drafts K linear tokens per lane (`t_per_slot = 1 + K`, default K=2 -> M <= 12)
         //   verified in ONE coalesced trunk pass + ONE multi-lane DFlash2 absorb + async ReplaySSM!
         // ====================================================================
-        if (2..=4).contains(&cur_b)
-            && engine.has_dflash2()
-            && std::env::var_os("CHONKMETAL_NO_DF2_MULTILANE").is_none()
-        {
-            for lane in &mut active {
-                if let Some((abs_start, abs_rows)) = lane.df2_pending_absorb.take() {
-                    let _ = engine.dflash2_absorb_tree_rows(lane.slot, &abs_rows, abs_start);
-                }
-            }
+        if step_drafter == StepDrafter::DFlash2 {
+            flush_pending_taps(&mut engine, &mut active);
             // Concurrency-adaptive linear DFlash2 depth stays strictly inside M <= 8 sg8 wave:
             //   B=2 -> K=2 (M=6, +26% over Path C)
             //   B=3 -> K=1 (M=6)
@@ -2528,23 +2597,31 @@ fn run_live_engine_loop(
         //   Drafts 1 token/lane (SuffixDrafter or batched depth-1 MTP -> M = 2*B <= 8)
         //   verified in ONE lockstep trunk pass + ONE fused async rollback+prime CB!
         // ====================================================================
-        if (2..=4).contains(&cur_b)
-            && eff_mtp >= 1
-            && engine.weights.mtp.is_some()
-            && !engine.dflash2_replaces_mtp()
+        let lanes_have_room = step_drafter == StepDrafter::Mtp
             && active.iter().all(|l| {
                 !l.force_inject_think_end
                     && l.req.max_tokens.saturating_sub(l.generated) >= 2
                     && engine.state.mgr.trunk_seq[l.slot].seq_len + 2 <= max_context
                     && engine.state.mgr.mtp_seq[l.slot].seq_len + 2 <= max_context
-                    && engine.state.mgr.mtp_seq[l.slot].seq_len + 1
-                        == engine.state.mgr.trunk_seq[l.slot].seq_len
                     && (!l.stream.is_in_think()
                         || l.req
                             .reasoning_budget
                             .map_or(true, |b| b.saturating_sub(l.stream.reasoning_tokens) >= 2))
+            });
+        if lanes_have_room {
+            // Lanes that just decoded alone or took a plain step have pairs queued: write them now.
+            let slots: Vec<usize> = active.iter().map(|l| l.slot).collect();
+            if let Err(e) = engine.mtp_reopen(&slots) {
+                eprintln!("[chonkmetal] MTP catch-up failed, decoding without speculation: {e}");
+            }
+        }
+        if lanes_have_room
+            && active.iter().all(|l| {
+                engine.state.mgr.mtp_seq[l.slot].seq_len + 1
+                    == engine.state.mgr.trunk_seq[l.slot].seq_len
             })
         {
+            flush_pending_taps(&mut engine, &mut active);
             let mut draft_toks = vec![0u32; cur_b];
             let mut draft_probs = vec![1.0f32; cur_b];
             let mut mtp_slots = Vec::new();
@@ -2595,6 +2672,10 @@ fn run_live_engine_loop(
                     step_slots.push(lane.slot as u32);
                     eff_adps.push(lane.effective_adapters());
                 }
+                let base_positions: Vec<usize> = active
+                    .iter()
+                    .map(|l| engine.state.mgr.trunk_seq[l.slot].seq_len)
+                    .collect();
                 let mut adp_refs: Vec<&[(usize, f32)]> = Vec::with_capacity(cur_b * 2);
                 for a in &eff_adps {
                     adp_refs.push(a.as_slice());
@@ -2606,6 +2687,8 @@ fn run_live_engine_loop(
                         let mut completed_indices = Vec::new();
                         let mut commit_lanes: Vec<(usize, usize, usize)> = Vec::with_capacity(cur_b);
                         let mut async_prime_items: Vec<(usize, u32, u32)> = Vec::with_capacity(cur_b);
+                        let mut absorb_items: Vec<(usize, usize, usize, usize)> = Vec::new();
+                        let mtp_rides = engine.mtp_rides_dflash2();
                         for (bi, lane) in active.iter_mut().enumerate() {
                             let base_row = bi * 2;
                             let (accepted, bonus) = if lane.req.sample.is_greedy() {
@@ -2652,7 +2735,15 @@ fn run_live_engine_loop(
                                 done = lane.emit_token(&tok, fb);
                                 lane.next_tok = fb;
                             }
+                            // Keep DFlash2 aligned so the lane can go back to it when it is alone.
                             if !done
+                                && engine.dflash2.as_ref().is_some_and(|d| {
+                                    d.slot_caches[lane.slot].end == base_positions[bi]
+                                })
+                            {
+                                absorb_items.push((lane.slot, base_row, base_positions[bi], 1 + accepted));
+                            }
+                            if (!done || mtp_rides)
                                 && accepted > 0
                                 && engine.state.mgr.mtp_seq[lane.slot].seq_len + 1 <= max_context
                             {
@@ -2674,6 +2765,7 @@ fn run_live_engine_loop(
                                 completed_indices.push(bi);
                             }
                         }
+                        let _ = engine.dflash2_absorb_multilane_async(&absorb_items);
                         let _ = engine.commit_and_prime_multilane_mtp_async(
                             &commit_lanes,
                             cur_b,
@@ -2712,13 +2804,7 @@ fn run_live_engine_loop(
         // If solo or multi-lane falls through here (e.g. `force_inject_think_end` or `max_rem == 1`),
         // flush any deferred DFlash2 taps before `forward_trunk` overwrites `df2.tap_buf` so
         // DFlash2 stays synchronized across `[/THINK]` transitions and replay keeps full ctx.
-        if engine.has_dflash2() {
-            for lane in &mut active {
-                if let Some((abs_start, abs_rows)) = lane.df2_pending_absorb.take() {
-                    let _ = engine.dflash2_absorb_tree_rows(lane.slot, &abs_rows, abs_start);
-                }
-            }
-        }
+        flush_pending_taps(&mut engine, &mut active);
         let mut step_toks = Vec::with_capacity(cur_b);
         let mut step_slots = Vec::with_capacity(cur_b);
         let mut eff_adps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(cur_b);
@@ -2745,9 +2831,15 @@ fn run_live_engine_loop(
             false
         };
         let adp_refs: Vec<&[(usize, f32)]> = eff_adps.iter().map(|v| v.as_slice()).collect();
+        let close_items: Vec<(usize, u32)> =
+            active.iter().map(|l| (l.slot, l.next_tok)).collect();
+        let _ = engine.mtp_close(&close_items);
 
         match engine.forward_trunk(&step_toks, &step_slots, 1, false, &adp_refs) {
             Ok(argmax_ids) => {
+                if cur_b > 1 {
+                    metrics.multilane_plain_steps.fetch_add(1, Ordering::Relaxed);
+                }
                 if let Some(base_pos) = solo_base_pos {
                     if engine.has_dflash2() && active[0].should_record_dflash() {
                         if let Ok(rows_bf16) = engine.read_dflash2_tap_slice(0, 1) {
@@ -2793,6 +2885,12 @@ fn run_live_engine_loop(
                         completed_indices.push(bi);
                     }
                 }
+                let queue_items: Vec<(usize, usize, u32, u32)> = active
+                    .iter()
+                    .enumerate()
+                    .map(|(bi, l)| (l.slot, base_positions[bi], bi as u32, l.next_tok))
+                    .collect();
+                let _ = engine.mtp_queue_rows_async(&queue_items);
                 if let Some(base_pos) = solo_base_pos {
                     if engine.has_dflash2() && !completed_indices.contains(&0) {
                         active[0].df2_pending_absorb = Some((base_pos, vec![0]));
