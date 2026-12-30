@@ -19,6 +19,7 @@
 use anyhow::{anyhow, bail, ensure, Result};
 use objc2_metal::MTLCommandBuffer;
 
+use crate::checkpoints::PrefixKey;
 use crate::config::NemoChonkConfig;
 use crate::metal::{buf_as_mut_slice, Buffer, MetalContext};
 use crate::speculate::{MAX_TREE_NODES, MAX_VERIFY_T};
@@ -265,6 +266,8 @@ pub struct SlotPageManager {
     pub trunk_seq: Vec<PagedSequence>,
     pub mtp_seq: Vec<PagedSequence>,
     pub token_history: Vec<Vec<u32>>,
+    /// Which adapters produced each slot's state.
+    pub prefix_key: Vec<PrefixKey>,
     pub active: Vec<bool>,
 }
 
@@ -289,6 +292,7 @@ impl SlotPageManager {
                 })
                 .collect(),
             token_history: (0..max_slots).map(|_| Vec::new()).collect(),
+            prefix_key: vec![PrefixKey::Base; max_slots],
             active: vec![false; max_slots],
         }
     }
@@ -297,6 +301,7 @@ impl SlotPageManager {
         self.trunk_seq[slot].clear(&mut self.pool);
         self.mtp_seq[slot].clear(&mut self.pool);
         self.token_history[slot].clear();
+        self.prefix_key[slot] = PrefixKey::Base;
     }
 
     /// Pure-CPU context-bounded trunk append check + page allocation (atomic on overflow).
@@ -424,13 +429,14 @@ impl SlotPageManager {
     /// Because Gated DeltaNet (GDP) recurrent states cannot rewind past `trunk_seq[slot].seq_len`,
     /// a slot is only reusable when `common == trunk_seq[slot].seq_len` (and strictly `< prompt.len()`
     /// so at least 1 token is freshly evaluated to produce logits and `last_h`).
-    pub fn find_best_prefix_slot(&self, prompt: &[u32]) -> Option<(usize, usize)> {
+    /// `key` names the adapters the caller will prefill with; state built under others is skipped.
+    pub fn find_best_prefix_slot(&self, prompt: &[u32], key: &PrefixKey) -> Option<(usize, usize)> {
         if prompt.len() < 2 {
             return None;
         }
         let mut best: Option<(usize, usize)> = None;
         for (slot, hist) in self.token_history.iter().enumerate() {
-            if self.active[slot] || hist.is_empty() {
+            if self.active[slot] || hist.is_empty() || !self.prefix_key[slot].serves(key) {
                 continue;
             }
             let slot_len = self.trunk_seq[slot].seq_len;
@@ -478,6 +484,7 @@ impl SlotPageManager {
         let src_mtp = self.mtp_seq[src].clone();
         let mtp_op = src_mtp.fork_into(&mut self.mtp_seq[dst], &mut self.pool, eager_cow_tail)?;
         self.token_history[dst] = self.token_history[src].clone();
+        self.prefix_key[dst] = self.prefix_key[src].clone();
         Ok((trunk_op, mtp_op))
     }
 
@@ -894,7 +901,7 @@ mod tests {
         // Longest prefix search matches slot 0..3 with 150 tokens when prompt extends it
         let mut probe: Vec<u32> = (0..150).collect();
         probe.push(999);
-        let (_, matched) = mgr.find_best_prefix_slot(&probe).unwrap();
+        let (_, matched) = mgr.find_best_prefix_slot(&probe, &PrefixKey::Base).unwrap();
         assert_eq!(matched, 150);
 
         // Partial rollback on slot 1 trims cleanly and releases pages when all slots clear
@@ -1033,8 +1040,15 @@ mod tests {
         let mut turn2: Vec<u32> = (10..138).collect();
         turn2.extend(500..540);
 
-        let hit = mgr.find_best_prefix_slot(&turn2);
+        let hit = mgr.find_best_prefix_slot(&turn2, &PrefixKey::Base);
         assert_eq!(hit, Some((3, 128)));
+
+        // The same tokens built under an adapter are different state.
+        let adapter = PrefixKey::new(0, &[(0, 1.0)]);
+        assert_eq!(mgr.find_best_prefix_slot(&turn2, &adapter), None);
+        mgr.prefix_key[3] = adapter.clone();
+        assert_eq!(mgr.find_best_prefix_slot(&turn2, &PrefixKey::Base), None);
+        assert_eq!(mgr.find_best_prefix_slot(&turn2, &adapter), Some((3, 128)));
     }
 
     #[test]

@@ -9,6 +9,7 @@ use bytemuck::{Pod, Zeroable};
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
 
 use crate::ane::{AnePrefillEngine, ANE_MAX_ROWS, OP_DENSE_W1, OP_DSA_QKV, OP_GDP_IN};
+use crate::checkpoints::GpuCheckpoints;
 use crate::config::{NemoChonkConfig, RenormStrategy, RouterBiasSpace};
 use crate::dflash2::{DFlash2Drafter, Df2GatherArgs, DF2_ABSORB_CHUNK};
 use crate::lora::{LoraRegistry, LoraTarget};
@@ -1166,6 +1167,10 @@ pub struct ChonkEngine {
     pub mtp_lm_head_short: Option<ShortlistLmHead>,
     pub ane: Option<AnePrefillEngine>,
     pub dflash2: Option<DFlash2Drafter>,
+    /// Rewind points of earlier prompts. Disabled until the scheduler sets a budget.
+    pub checkpoints: GpuCheckpoints,
+    /// Bumped by every adapter reload, so state built with the old files is never reused.
+    pub(crate) adapter_epoch: u64,
     ws: Workspace,
     pending_cmd: Option<CommandBuf>,
     prime_in_flight: bool,
@@ -1223,6 +1228,8 @@ impl ChonkEngine {
             mtp_lm_head_short: None,
             ane,
             dflash2: None,
+            checkpoints: GpuCheckpoints::new(0),
+            adapter_epoch: 0,
             ws,
             pending_cmd: None,
             prime_in_flight: false,
@@ -1252,6 +1259,8 @@ impl ChonkEngine {
             self.state.max_slots,
             self.ws.max_m,
         )?;
+        // Saved rings belong to the old drafter, and MTP priming depends on whether one is loaded.
+        self.clear_checkpoints();
         self.dflash2 = Some(df2);
         Ok(())
     }
@@ -1274,6 +1283,7 @@ impl ChonkEngine {
     }
 
     pub fn unload_dflash2(&mut self) {
+        self.clear_checkpoints();
         self.dflash2 = None;
     }
 
@@ -2170,6 +2180,8 @@ impl ChonkEngine {
             return Ok(0);
         };
         self.loras = LoraRegistry::load_dir(&self.ctx, &self.weights.config, &dir, self.ws.max_m)?;
+        self.adapter_epoch += 1;
+        self.checkpoints.drop_adapter_trails(&mut self.state.mgr.pool);
         Ok(self.loras.catalog.adapters.len())
     }
 
@@ -7444,6 +7456,11 @@ impl ChonkEngine {
 
         self.state.mgr.mtp_seq[slot].seq_len += 1;
         Ok(buf_as_slice::<u32>(&self.ws.top2_ids, 2)[0])
+    }
+
+    /// Greedy token of the last prefill chunk (valid until the next forward pass).
+    pub(crate) fn last_row_argmax(&self) -> u32 {
+        buf_as_slice::<u32>(&self.ws.argmax_ids, 1)[0]
     }
 
     pub fn logits_row_f32(&self, row: usize) -> &[f32] {

@@ -3,6 +3,7 @@
 
 pub mod ane;
 pub mod chat_protocol;
+pub mod checkpoints;
 pub mod config;
 pub mod dflash2;
 pub mod dflash2_replay;

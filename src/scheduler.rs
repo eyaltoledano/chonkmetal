@@ -22,6 +22,10 @@ use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 use crate::chat_protocol::{
     render_v15_with_format, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
 };
+use crate::checkpoints::{
+    checkpoint_budget, first_token_seed, reclaim_step, CheckpointStats, GpuCheckpoints,
+    GpuTrailRecorder, PrefixKey, Reclaimed,
+};
 use crate::config::NemoChonkConfig;
 use crate::dflash2::{is_dflash2_lora_file, DFlash2Config, DrafterLoraPatch};
 use crate::dflash2_replay::{
@@ -138,6 +142,7 @@ pub struct SchedulerMetrics {
     pub multilane_spec_accepted: AtomicU64,
     pub l2_files: AtomicUsize,
     pub l2_hits: AtomicU64,
+    pub checkpoints: Mutex<CheckpointStats>,
     pub last: Mutex<LastMetrics>,
     pub last_fork_ms: Mutex<f64>,
     pub last_live: Mutex<LiveSchedulerMetrics>,
@@ -202,6 +207,7 @@ impl SchedulerMetrics {
             "multilane_spec_rounds": self.multilane_spec_rounds.load(Ordering::Relaxed),
             "multilane_spec_accepted": self.multilane_spec_accepted.load(Ordering::Relaxed),
             "l2_hits": self.l2_hits.load(Ordering::Relaxed),
+            "prefix_checkpoints": *self.checkpoints.lock().unwrap(),
             "max_slots": max_slots,
             "last": last,
             "live": live,
@@ -668,14 +674,44 @@ fn pick_prompt_cache_slot(
         .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
 }
 
-/// Evict idle cached slots (including stale/orphaned fork pins) until the shared physical KV pool
-/// has at least `min_free_pages` free pages. Never touches `active` or `keep_slots`.
+/// Make the prompt end in `slot` reusable: in the checkpoint store, or in one idle slot when the
+/// store is off. Best effort; a miss only costs a later prefill.
+#[allow(clippy::too_many_arguments)]
+fn save_prompt_checkpoint(
+    engine: &mut ChonkEngine,
+    slot: usize,
+    trail: Option<GpuTrailRecorder>,
+    tokens: &[u32],
+    with_exit: bool,
+    active: &[ActiveLane],
+    pinned_slots: &HashMap<String, usize>,
+    max_slots: usize,
+    last_cache_slot: &mut Option<usize>,
+) {
+    if let Some(rec) = trail {
+        let _ = engine.publish_trail(rec, slot, tokens, with_exit);
+    } else if !engine.checkpoints.enabled() {
+        let mgr = &engine.state.mgr;
+        if let Some(dst) =
+            pick_prompt_cache_slot(max_slots, active, pinned_slots, mgr, slot, *last_cache_slot)
+        {
+            if engine.fork_slot_all(slot, dst).is_ok() {
+                *last_cache_slot = Some(dst);
+            }
+        }
+    }
+}
+
+/// Free KV pages until the pool has at least `min_free_pages`, in the order `reclaim_step` sets.
+/// Never touches `active`, `keep_slots` or `keep_trail`.
+#[allow(clippy::too_many_arguments)]
 fn evict_idle_cached_slots_for_pages(
     engine: &mut ChonkEngine,
     active: &[ActiveLane],
     pending: &[ScheduledRequest],
     batch_prime_slot: &mut HashMap<String, usize>,
     keep_slots: &[usize],
+    keep_trail: Option<u64>,
     min_free_pages: usize,
 ) {
     if engine.state.mgr.pool.free_pages() >= min_free_pages {
@@ -692,15 +728,21 @@ fn evict_idle_cached_slots_for_pages(
         .map(|(_, &s)| s)
         .collect();
     while engine.state.mgr.pool.free_pages() < min_free_pages {
-        let Some(v) = engine
-            .state
-            .mgr
-            .pick_eviction_victim(&active_slots, &live_pinned, keep_slots)
-        else {
-            break;
-        };
-        let _ = engine.reset_slot_all(v);
-        batch_prime_slot.retain(|_, &mut s| s != v);
+        match reclaim_step(
+            &mut engine.state.mgr,
+            &mut engine.checkpoints,
+            &active_slots,
+            &live_pinned,
+            keep_slots,
+            keep_trail,
+        ) {
+            Reclaimed::Slot(v) => {
+                let _ = engine.reset_slot_all(v);
+                batch_prime_slot.retain(|_, &mut s| s != v);
+            }
+            Reclaimed::Trail => {}
+            Reclaimed::Nothing => break,
+        }
     }
 }
 
@@ -733,6 +775,18 @@ fn prefill_chunks(
     prefill_chunks_with(pos, len, PREFILL_CHUNK, cancelled, forward)
 }
 
+/// The client left between two chunks: every token evaluated so far is committed and reusable.
+#[derive(Debug)]
+struct PrefillCancelled;
+
+impl std::fmt::Display for PrefillCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("prefill cancelled")
+    }
+}
+
+impl std::error::Error for PrefillCancelled {}
+
 fn prefill_chunks_with(
     mut pos: usize,
     len: usize,
@@ -742,7 +796,9 @@ fn prefill_chunks_with(
 ) -> Result<()> {
     let step = chunk.max(64);
     loop {
-        anyhow::ensure!(!cancelled(), "prefill cancelled");
+        if cancelled() {
+            return Err(PrefillCancelled.into());
+        }
         if pos >= len {
             return Ok(());
         }
@@ -782,6 +838,7 @@ fn prefill_with_mtp_prime(
     sample: &SampleParams,
     metrics: &SchedulerMetrics,
     mut replay_trace: Option<&mut ActiveReplayTrace>,
+    mut trail: Option<&mut GpuTrailRecorder>,
     cancelled: impl Fn() -> bool,
 ) -> Result<u32> {
     let prompt_len = prompt_tokens.len();
@@ -813,6 +870,9 @@ fn prefill_with_mtp_prime(
                 }
             }
         }
+        if let Some(rec) = trail.as_deref_mut() {
+            let _ = engine.record_point(rec, slot); // Out of memory only means a later re-prefill.
+        }
         if primed > 0 {
             metrics
                 .mtp_prompt_primed_tokens
@@ -822,7 +882,7 @@ fn prefill_with_mtp_prime(
             first_tok = if sample.is_greedy() {
                 tok_opt.unwrap()
             } else {
-                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (prompt_len as u64);
+                let mut rng = first_token_seed(prompt_len);
                 sample_from_logits(engine.logits_row_f32(0), sample, &[], &mut rng)
             };
         }
@@ -851,6 +911,7 @@ fn run_live_engine_loop(
     let mut active: Vec<ActiveLane> = Vec::new();
     let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
     let mut last_prompt_cache_slot: Option<usize> = None;
+    engine.checkpoints = GpuCheckpoints::new(checkpoint_budget(&engine.ctx));
     let mut session_suffix_segs: Vec<Vec<u32>> = Vec::new();
     let mut session_suffix_total: usize = 0;
     let use_session_suffix = std::env::var("CHONKMETAL_NO_SESSION_SUFFIX")
@@ -964,6 +1025,8 @@ fn run_live_engine_loop(
 
         // Admit pending requests into free slots (zero-copy GPU prefix fork + MTP prompt priming!)
         while !pending.is_empty() && active.len() < max_slots {
+            let prefill_adapters = scale_adapters(&pending[0].adapters, pending[0].answer_lora_scale);
+            let prefill_key = engine.prefix_key(&prefill_adapters);
             // Find the best warm prefix slot BEFORE picking the target slot so we never evict it.
             let fork_src = {
                 let req_ref = &pending[0];
@@ -983,8 +1046,24 @@ fn run_live_engine_loop(
                             && common == engine.state.mgr.trunk_seq[src].seq_len)
                             .then_some((src, common))
                     })
-                    .or_else(|| engine.state.mgr.find_best_prefix_slot(&req_ref.prompt_tokens))
+                    .or_else(|| {
+                        engine
+                            .state
+                            .mgr
+                            .find_best_prefix_slot(&req_ref.prompt_tokens, &prefill_key)
+                    })
             };
+            // A saved rewind point wins unless a slot reaches further. Primed batch lanes keep
+            // forking from their prime slot.
+            let ram_hit = if fork_src.is_some() && pending[0].batch_id.is_some() {
+                None
+            } else {
+                let slot_len = fork_src.map_or(0, |(_, m)| m);
+                engine
+                    .checkpoints
+                    .find(&pending[0].prompt_tokens, &prefill_key, slot_len, true)
+            };
+            let fork_src = fork_src.filter(|_| ram_hit.is_none());
             // If this is the final pending lane of a primed fork_batch (with at least one
             // sibling already admitted, so all lanes have drained from `cmd_rx`), release the
             // batch prime pin and reuse `prime_slot` in-place (zero-copy) instead of evicting
@@ -1038,6 +1117,7 @@ fn run_live_engine_loop(
             let t_pf = Instant::now();
 
             let mut cached = 0usize;
+            let mut trail: Option<GpuTrailRecorder> = None;
             let model_sig = engine.model_l2_signature();
 
             engine.wait_pending_async();
@@ -1046,8 +1126,8 @@ fn run_live_engine_loop(
                 if let Some((src, _)) = fork_src {
                     keep.push(src);
                 }
-                let ram_matched = fork_src.map_or(0, |(_, m)| m);
-                let l2_hit = if scale_adapters(&req.adapters, req.answer_lora_scale).is_empty() {
+                let ram_matched = ram_hit.map_or(fork_src.map_or(0, |(_, m)| m), |h| h.len);
+                let l2_hit = if prefill_adapters.is_empty() {
                     l2_index
                         .find_longest_prefix(&model_sig, &req.prompt_tokens)
                         .filter(|e| e.prompt_tokens.len() > ram_matched)
@@ -1071,8 +1151,13 @@ fn run_live_engine_loop(
                     &pending,
                     &mut batch_prime_slot,
                     &keep,
+                    ram_hit.map(|h| h.trail),
                     need_pages,
                 );
+                let mut saved_exit = None;
+                let mut parent = None;
+                // Fork-batch lanes run their adapters on top of a base-model prefix by contract.
+                let mut prompt_key = prefill_key.clone();
                 let mut restored_l2 = false;
                 if let Some(ref hit) = l2_hit {
                     match read_capsule_file(&hit.path) {
@@ -1091,8 +1176,19 @@ fn run_live_engine_loop(
                         }
                     }
                 }
-                if !restored_l2 {
+                let mut restored_ram = false;
+                if let Some(hit) = ram_hit.filter(|_| !restored_l2) {
+                    if let Ok(exit) = engine.restore_checkpoint(slot, hit, &req.prompt_tokens) {
+                        batch_prime_slot.retain(|_, &mut s| s != slot);
+                        cached = hit.len;
+                        saved_exit = exit;
+                        parent = Some(hit);
+                        restored_ram = true;
+                    }
+                }
+                if !restored_l2 && !restored_ram {
                     if let Some((src, matched)) = fork_src {
+                        prompt_key = engine.state.mgr.prefix_key[src].then(&prefill_key);
                         if matched == engine.state.mgr.trunk_seq[src].seq_len {
                             if src == slot {
                                 // Zero-copy same-slot continuation: warm KV + GDP state already in place!
@@ -1124,10 +1220,14 @@ fn run_live_engine_loop(
                 } else {
                     prompt_len
                 };
-                let want_checkpoint = max_slots >= 2
+                let want_checkpoint = (max_slots >= 2 || engine.checkpoints.enabled())
                     && req.batch_id.is_none()
                     && checkpoint_len >= PAGE_TOKENS
                     && checkpoint_len > cached;
+                engine.state.mgr.prefix_key[slot] = prompt_key.clone();
+                if want_checkpoint {
+                    trail = engine.start_trail(&prefill_key, prompt_len, parent);
+                }
 
                 let record_req = req.record_dflash.unwrap_or_else(is_recording_enabled);
                 let mut replay_trace = if engine.has_dflash2() && record_req {
@@ -1143,7 +1243,6 @@ fn run_live_engine_loop(
 
                 // Auto-persist the reusable `[BOS][SYSTEM_PROMPT]...[AVAILABLE_TOOLS]...[MODEL_SETTINGS]`
                 // prefix right before the first `[INST]` token so every new session starts warm from L2 SSD!
-                let prefill_adapters = scale_adapters(&req.adapters, req.answer_lora_scale);
                 let mut prefill_from = cached;
                 if l2_index.is_enabled() && req.batch_id.is_none() && prefill_adapters.is_empty() {
                     if let Some(sys_end) = req.prompt_tokens.iter().position(|&id| id == tok.special.inst) {
@@ -1162,6 +1261,7 @@ fn run_live_engine_loop(
                                 &req.sample,
                                 &metrics,
                                 replay_trace.as_mut(),
+                                trail.as_mut(),
                                 || req.tx.is_closed(),
                             )?;
                             engine.state.mgr.token_history[slot] =
@@ -1190,6 +1290,7 @@ fn run_live_engine_loop(
                         &req.sample,
                         &metrics,
                         replay_trace.as_mut(),
+                        trail.as_mut(),
                         || req.tx.is_closed(),
                     )?;
                     engine.state.mgr.token_history[slot] =
@@ -1211,18 +1312,17 @@ fn run_live_engine_loop(
                             }
                         }
                     }
-                    if let Some(cache_slot) = pick_prompt_cache_slot(
-                        max_slots,
+                    save_prompt_checkpoint(
+                        &mut engine,
+                        slot,
+                        trail.take(),
+                        &req.prompt_tokens[..checkpoint_len],
+                        false,
                         &active,
                         &batch_prime_slot,
-                        &engine.state.mgr,
-                        slot,
-                        last_prompt_cache_slot,
-                    ) {
-                        if engine.fork_slot_all(slot, cache_slot).is_ok() {
-                            last_prompt_cache_slot = Some(cache_slot);
-                        }
-                    }
+                        max_slots,
+                        &mut last_prompt_cache_slot,
+                    );
                     prefill_with_mtp_prime(
                         &mut engine,
                         slot,
@@ -1232,20 +1332,26 @@ fn run_live_engine_loop(
                         &req.sample,
                         &metrics,
                         replay_trace.as_mut(),
+                        None,
                         || req.tx.is_closed(),
                     )?
                 } else {
-                    let ft = prefill_with_mtp_prime(
-                        &mut engine,
-                        slot,
-                        &req.prompt_tokens,
-                        prefill_from,
-                        &prefill_adapters,
-                        &req.sample,
-                        &metrics,
-                        replay_trace.as_mut(),
-                        || req.tx.is_closed(),
-                    )?;
+                    let ft = match saved_exit {
+                        // The whole prompt was restored, output included: nothing to evaluate.
+                        Some(exit) => exit.first_token(&req.sample, prompt_len),
+                        None => prefill_with_mtp_prime(
+                            &mut engine,
+                            slot,
+                            &req.prompt_tokens,
+                            prefill_from,
+                            &prefill_adapters,
+                            &req.sample,
+                            &metrics,
+                            replay_trace.as_mut(),
+                            trail.as_mut(),
+                            || req.tx.is_closed(),
+                        )?,
+                    };
                     engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                     if req.cache_history
                         && l2_index.is_enabled()
@@ -1263,18 +1369,17 @@ fn run_live_engine_loop(
                         }
                     }
                     if want_checkpoint {
-                        if let Some(cache_slot) = pick_prompt_cache_slot(
-                            max_slots,
+                        save_prompt_checkpoint(
+                            &mut engine,
+                            slot,
+                            trail.take(),
+                            &req.prompt_tokens,
+                            true,
                             &active,
                             &batch_prime_slot,
-                            &engine.state.mgr,
-                            slot,
-                            last_prompt_cache_slot,
-                        ) {
-                            if engine.fork_slot_all(slot, cache_slot).is_ok() {
-                                last_prompt_cache_slot = Some(cache_slot);
-                            }
-                        }
+                            max_slots,
+                            &mut last_prompt_cache_slot,
+                        );
                     }
                     ft
                 };
@@ -1284,9 +1389,13 @@ fn run_live_engine_loop(
                     None
                 };
                 engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
+                // Thinking tokens may run under a different adapter scale than the prompt did.
+                let think_key = engine.prefix_key(&scale_adapters(&req.adapters, req.think_lora_scale));
+                engine.state.mgr.prefix_key[slot] = prompt_key.then(&prefill_key).then(&think_key);
                 engine.state.mgr.active[slot] = true;
                 Ok((first_tok, replay_trace, state_vec))
             })();
+            *metrics.checkpoints.lock().unwrap() = engine.checkpoints.stats();
 
             match prep_res {
                 Ok((first_tok, replay_trace, state_vec)) => {
@@ -1358,6 +1467,14 @@ fn run_live_engine_loop(
                     }
                 }
                 Err(e) => {
+                    // The client left mid-prefill: keep what was evaluated, a retry is likely.
+                    if let Some(rec) = trail.take().filter(|_| e.is::<PrefillCancelled>()) {
+                        let done = engine.state.mgr.trunk_seq[slot].seq_len;
+                        if done > cached.max(PAGE_TOKENS) {
+                            let whole = done == prompt_len;
+                            let _ = engine.publish_trail(rec, slot, &req.prompt_tokens[..done], whole);
+                        }
+                    }
                     let _ = engine.reset_slot_all(slot);
                     engine.state.mgr.active[slot] = false;
                     if req.tx.is_closed() {
@@ -1403,6 +1520,7 @@ fn run_live_engine_loop(
                 &pending,
                 &mut batch_prime_slot,
                 &active_slots,
+                None,
                 decode_headroom,
             );
         }
@@ -2872,7 +2990,11 @@ fn handle_live_cmd(
                         prompt_tokens.len()
                     );
                 }
-                let best_src = engine.state.mgr.find_best_prefix_slot(&prompt_tokens);
+                let key = PrefixKey::Base;
+                let best_src = engine.state.mgr.find_best_prefix_slot(&prompt_tokens, &key);
+                let slot_len = best_src.map_or(0, |(_, m)| m);
+                let ram_hit = engine.checkpoints.find(&prompt_tokens, &key, slot_len, false);
+                let best_src = best_src.filter(|_| ram_hit.is_none());
                 let slot = pick_free_slot(
                     max_slots,
                     active,
@@ -2886,7 +3008,7 @@ fn handle_live_cmd(
                 if let Some((src, _)) = best_src {
                     keep.push(src);
                 }
-                let matched_est = best_src.map_or(0, |(_, m)| m);
+                let matched_est = ram_hit.map_or(slot_len, |h| h.len);
                 let delta_pages = prompt_tokens
                     .len()
                     .saturating_sub(matched_est)
@@ -2898,10 +3020,16 @@ fn handle_live_cmd(
                     pending,
                     batch_prime_slot,
                     &keep,
+                    ram_hit.map(|h| h.trail),
                     delta_pages * mtp_mult + 4,
                 );
                 let mut cached = 0usize;
-                if let Some((src, matched)) = best_src {
+                let restored = ram_hit
+                    .filter(|&h| engine.restore_checkpoint(slot, h, &prompt_tokens).is_ok());
+                if let Some(hit) = restored {
+                    batch_prime_slot.retain(|_, &mut s| s != slot);
+                    cached = hit.len;
+                } else if let Some((src, matched)) = best_src {
                     if matched == engine.state.mgr.trunk_seq[src].seq_len {
                         if src == slot {
                             cached = matched;
@@ -2918,21 +3046,28 @@ fn handle_live_cmd(
                     engine.reset_slot_all(slot)?;
                     batch_prime_slot.retain(|_, &mut s| s != slot);
                 }
-                let _ = prefill_with_mtp_prime(
-                    engine,
-                    slot,
-                    &prompt_tokens,
-                    cached,
-                    &[],
-                    &SampleParams::default(),
-                    metrics,
-                    None,
-                    || reply.is_closed(),
-                )
-                .inspect_err(|_| {
-                    // A partial prime must never become a reusable prefix.
-                    let _ = engine.state.reset_slot(&engine.ctx, slot);
-                })?;
+                if cached < prompt_tokens.len() {
+                    let mut trail = engine.start_trail(&key, prompt_tokens.len(), restored);
+                    let _ = prefill_with_mtp_prime(
+                        engine,
+                        slot,
+                        &prompt_tokens,
+                        cached,
+                        &[],
+                        &SampleParams::default(),
+                        metrics,
+                        None,
+                        trail.as_mut(),
+                        || reply.is_closed(),
+                    )
+                    .inspect_err(|_| {
+                        // A partial prime must never become a reusable prefix.
+                        let _ = engine.state.reset_slot(&engine.ctx, slot);
+                    })?;
+                    if let Some(rec) = trail.filter(|_| prompt_tokens.len() >= PAGE_TOKENS) {
+                        let _ = engine.publish_trail(rec, slot, &prompt_tokens, true);
+                    }
+                }
                 engine.state.mgr.token_history[slot] = prompt_tokens.clone();
                 batch_prime_slot.insert(batch_id, slot);
                 Ok((prompt_tokens.len(), cached))
@@ -3031,6 +3166,8 @@ fn handle_live_cmd(
                     cleared += 1;
                 }
             }
+            cleared += engine.clear_checkpoints();
+            *metrics.checkpoints.lock().unwrap() = engine.checkpoints.stats();
             batch_prime_slot.retain(|_, &mut s| active.iter().any(|l| l.slot == s));
             let _ = reply.send(cleared);
         }
@@ -3108,7 +3245,7 @@ fn run_mock_cpu_loop(
                 }
                 let slot = batch_prime_slot.len() % max_slots;
                 let cached = mgr
-                    .find_best_prefix_slot(&prompt_tokens)
+                    .find_best_prefix_slot(&prompt_tokens, &PrefixKey::Base)
                     .map_or(0, |(_, n)| n);
                 mgr.reset_slot(slot);
                 let _ = mgr.trunk_seq[slot]
@@ -3186,6 +3323,10 @@ fn run_mock_cpu_loop(
                         .fetch_add(prompt_len as u64, Ordering::Relaxed);
 
                     let mut cached = 0usize;
+                    let prefill_key =
+                        PrefixKey::new(0, &scale_adapters(&req.adapters, req.answer_lora_scale));
+                    let think_key =
+                        PrefixKey::new(0, &scale_adapters(&req.adapters, req.think_lora_scale));
                     let batch_src = req
                         .batch_id
                         .as_ref()
@@ -3193,7 +3334,7 @@ fn run_mock_cpu_loop(
                     let prefix_hit = if batch_src.is_some() {
                         None
                     } else {
-                        mgr.find_best_prefix_slot(&req.prompt_tokens)
+                        mgr.find_best_prefix_slot(&req.prompt_tokens, &prefill_key)
                     };
                     let preferred_src = batch_src.or_else(|| prefix_hit.map(|(s, _)| s));
                     let dst_slot = pick_free_slot(
@@ -3238,6 +3379,7 @@ fn run_mock_cpu_loop(
                             .mtp_prompt_primed_tokens
                             .fetch_add(mtp_delta as u64, Ordering::Relaxed);
                         mgr.token_history[dst_slot] = req.prompt_tokens.clone();
+                        mgr.prefix_key[dst_slot] = prefill_key.clone();
 
                         // Mirror live prompt-end checkpointing for multi-turn reuse!
                         let ckpt_len = if req.preclosed_think && prompt_len >= PAGE_TOKENS + 2 {
@@ -3391,6 +3533,8 @@ fn run_mock_cpu_loop(
                                 mgr.trunk_seq[dst_slot].seq_len.saturating_sub(1);
                             mgr.token_history[dst_slot]
                                 .extend_from_slice(&script_tokens[..gen_n]);
+                            mgr.prefix_key[dst_slot] =
+                                mgr.prefix_key[dst_slot].then(&prefill_key).then(&think_key);
                         }
                         let (full_text, reasoning_text, tool_calls) = stream.finish();
                         let reason = if tool_calls.is_some() && finish_reason == "stop" {
