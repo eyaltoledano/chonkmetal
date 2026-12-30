@@ -47,6 +47,7 @@ fn mock_catalog() -> AdapterCatalog {
         gate_size: Some(30),
         gate_metric: Some("pass@1".into()),
         think_lora_scale: Some(scale),
+        answer_lora_scale: Some(1.0),
         objective: Some("coding".into()),
     };
     AdapterCatalog::from_summaries(

@@ -231,6 +231,22 @@ impl AdapterCatalog {
         }
         (w_sum > 1e-5).then_some((acc / w_sum).clamp(0.0, 1.0))
     }
+
+    /// Weight-averaged metadata `answer_lora_scale` (scale outside `[THINK]`) when all adapters declare one.
+    pub fn metadata_answer_lora_scale(&self, adapters: &[(usize, f32)]) -> Option<f32> {
+        if adapters.is_empty() {
+            return None;
+        }
+        let mut w_sum = 0.0f32;
+        let mut acc = 0.0f32;
+        for &(id, w) in adapters {
+            let s = self.adapters.get(id)?.answer_lora_scale?;
+            let aw = w.abs();
+            acc += s.clamp(0.0, 1.0) * aw;
+            w_sum += aw;
+        }
+        (w_sum > 1e-5).then_some((acc / w_sum).clamp(0.0, 1.0))
+    }
 }
 
 /// Discover Para Instincts LoRA files in a directory (`<name>.safetensors` or `<name>/adapters.safetensors`).
@@ -509,6 +525,13 @@ impl LoraRegistry {
                     .and_then(|s| s.parse::<f32>().ok())
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(0.0, 1.0)),
+                answer_lora_scale: lr
+                    .st
+                    .metadata
+                    .get("answer_lora_scale")
+                    .and_then(|s| s.parse::<f32>().ok())
+                    .filter(|v| v.is_finite())
+                    .map(|v| v.clamp(0.0, 1.0)),
                 objective: lr.st.metadata.get("objective").cloned(),
             });
         }
@@ -741,6 +764,7 @@ mod tests {
             gate_size: Some(25),
             gate_metric: Some("pass@1".into()),
             think_lora_scale: think_scale,
+            answer_lora_scale: Some(1.0),
             objective: Some("coding".into()),
         }
     }
@@ -782,6 +806,19 @@ mod tests {
         let avg_scale = cat.metadata_think_lora_scale(&blend).unwrap();
         let expected = (0.4 * 0.0 + 0.3 * 0.5 + 0.2 * 1.0 + 0.1 * 0.5) / 1.0;
         assert!((avg_scale - expected).abs() < 1e-5);
+        let ans_scale = cat.metadata_answer_lora_scale(&blend).unwrap();
+        assert!((ans_scale - 1.0).abs() < 1e-5);
+        let think_only_cat = AdapterCatalog::from_summaries(
+            None,
+            vec![AdapterSummary {
+                think_lora_scale: Some(1.0),
+                answer_lora_scale: Some(0.0),
+                ..mk_summary(0, "thinkingless-r1", Some(1.0))
+            }],
+        );
+        let (to, _) = think_only_cat.resolve_spec(Some("thinkingless-r1")).unwrap();
+        assert_eq!(think_only_cat.metadata_think_lora_scale(&to), Some(1.0));
+        assert_eq!(think_only_cat.metadata_answer_lora_scale(&to), Some(0.0));
     }
 
     #[test]

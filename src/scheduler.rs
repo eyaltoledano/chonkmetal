@@ -71,6 +71,7 @@ pub struct ScheduledRequest {
     pub adapters: Vec<(usize, f32)>,
     pub adapter_label: Option<String>,
     pub think_lora_scale: f32,
+    pub answer_lora_scale: f32,
     pub draft_hints: Vec<Vec<u32>>,
     pub tx: tokio_mpsc::UnboundedSender<StreamEvent>,
 }
@@ -455,7 +456,7 @@ impl ActiveLane {
         if self.stream.is_in_think() {
             scale_adapters(&self.req.adapters, self.req.think_lora_scale)
         } else {
-            self.req.adapters.clone()
+            scale_adapters(&self.req.adapters, self.req.answer_lora_scale)
         }
     }
 
@@ -1046,7 +1047,7 @@ fn run_live_engine_loop(
                     keep.push(src);
                 }
                 let ram_matched = fork_src.map_or(0, |(_, m)| m);
-                let l2_hit = if req.adapters.is_empty() {
+                let l2_hit = if scale_adapters(&req.adapters, req.answer_lora_scale).is_empty() {
                     l2_index
                         .find_longest_prefix(&model_sig, &req.prompt_tokens)
                         .filter(|e| e.prompt_tokens.len() > ram_matched)
@@ -1142,8 +1143,9 @@ fn run_live_engine_loop(
 
                 // Auto-persist the reusable `[BOS][SYSTEM_PROMPT]...[AVAILABLE_TOOLS]...[MODEL_SETTINGS]`
                 // prefix right before the first `[INST]` token so every new session starts warm from L2 SSD!
+                let prefill_adapters = scale_adapters(&req.adapters, req.answer_lora_scale);
                 let mut prefill_from = cached;
-                if l2_index.is_enabled() && req.batch_id.is_none() && req.adapters.is_empty() {
+                if l2_index.is_enabled() && req.batch_id.is_none() && prefill_adapters.is_empty() {
                     if let Some(sys_end) = req.prompt_tokens.iter().position(|&id| id == tok.special.inst) {
                         if sys_end >= MIN_L2_TOKENS
                             && sys_end <= MAX_L2_TOKENS
@@ -1156,7 +1158,7 @@ fn run_live_engine_loop(
                                 slot,
                                 &req.prompt_tokens[..sys_end],
                                 prefill_from,
-                                &req.adapters,
+                                &prefill_adapters,
                                 &req.sample,
                                 &metrics,
                                 replay_trace.as_mut(),
@@ -1184,7 +1186,7 @@ fn run_live_engine_loop(
                         slot,
                         &req.prompt_tokens[..checkpoint_len],
                         prefill_from,
-                        &req.adapters,
+                        &prefill_adapters,
                         &req.sample,
                         &metrics,
                         replay_trace.as_mut(),
@@ -1194,7 +1196,7 @@ fn run_live_engine_loop(
                         req.prompt_tokens[..checkpoint_len].to_vec();
                     if req.cache_history
                         && l2_index.is_enabled()
-                        && req.adapters.is_empty()
+                        && prefill_adapters.is_empty()
                         && checkpoint_len >= MIN_L2_TOKENS
                         && checkpoint_len <= MAX_L2_TOKENS
                         && !l2_index.has_exact(&model_sig, &req.prompt_tokens[..checkpoint_len])
@@ -1226,7 +1228,7 @@ fn run_live_engine_loop(
                         slot,
                         &req.prompt_tokens,
                         checkpoint_len,
-                        &req.adapters,
+                        &prefill_adapters,
                         &req.sample,
                         &metrics,
                         replay_trace.as_mut(),
@@ -1238,7 +1240,7 @@ fn run_live_engine_loop(
                         slot,
                         &req.prompt_tokens,
                         prefill_from,
-                        &req.adapters,
+                        &prefill_adapters,
                         &req.sample,
                         &metrics,
                         replay_trace.as_mut(),
@@ -1247,7 +1249,7 @@ fn run_live_engine_loop(
                     engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                     if req.cache_history
                         && l2_index.is_enabled()
-                        && req.adapters.is_empty()
+                        && prefill_adapters.is_empty()
                         && prompt_len >= MIN_L2_TOKENS
                         && prompt_len <= MAX_L2_TOKENS
                         && !l2_index.has_exact(&model_sig, &req.prompt_tokens)
