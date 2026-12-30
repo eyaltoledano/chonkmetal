@@ -216,6 +216,21 @@ impl AdapterCatalog {
         Some((resolved, display))
     }
 
+    /// Digest of the weights an effective (phase scaled) blend applies: file contents, load scale
+    /// and blend weight, in order. Unlike ids it means the same thing after a reload or a restart.
+    /// `None` when an id is unknown.
+    pub fn blend_digest(&self, adapters: &[(usize, f32)]) -> Option<String> {
+        let mut h = Sha256::new();
+        for &(id, w) in adapters {
+            let a = self.adapters.get(id)?;
+            h.update((a.sha256.len() as u64).to_le_bytes());
+            h.update(a.sha256.as_bytes());
+            h.update(a.scale.to_bits().to_le_bytes());
+            h.update(w.to_bits().to_le_bytes());
+        }
+        Some(format!("{:x}", h.finalize())[..32].to_string())
+    }
+
     /// Weight-averaged metadata `think_lora_scale` when all adapters in `adapters` declare one.
     pub fn metadata_think_lora_scale(&self, adapters: &[(usize, f32)]) -> Option<f32> {
         if adapters.is_empty() {
@@ -819,6 +834,30 @@ mod tests {
         let (to, _) = think_only_cat.resolve_spec(Some("thinkingless-r1")).unwrap();
         assert_eq!(think_only_cat.metadata_think_lora_scale(&to), Some(1.0));
         assert_eq!(think_only_cat.metadata_answer_lora_scale(&to), Some(0.0));
+    }
+
+    #[test]
+    fn blend_digest_follows_weights_not_ids_or_names() {
+        let mk = |id, name: &str, sha: &str, scale| AdapterSummary {
+            sha256: sha.into(),
+            scale,
+            ..mk_summary(id, name, None)
+        };
+        let cat = |v| AdapterCatalog::from_summaries(None, v);
+        let before = cat(vec![mk(0, "edit", "e1", 2.0), mk(1, "review", "r1", 2.0)]);
+        let edit = before.blend_digest(&[(0, 1.0)]).unwrap();
+        assert_eq!(edit.len(), 32);
+
+        // A new file sorted first moves every id; the same weights keep their digest.
+        let shifted = cat(vec![mk(0, "aaa", "a1", 2.0), mk(1, "edit-renamed", "e1", 2.0)]);
+        assert_eq!(shifted.blend_digest(&[(1, 1.0)]).unwrap(), edit);
+        // The same id and name with new contents, another load scale or another weight is not it.
+        assert_ne!(cat(vec![mk(0, "edit", "e2", 2.0)]).blend_digest(&[(0, 1.0)]).unwrap(), edit);
+        assert_ne!(cat(vec![mk(0, "edit", "e1", 1.0)]).blend_digest(&[(0, 1.0)]).unwrap(), edit);
+        assert_ne!(before.blend_digest(&[(0, 0.5)]).unwrap(), edit);
+        assert_ne!(before.blend_digest(&[(1, 1.0)]).unwrap(), edit);
+        assert_ne!(before.blend_digest(&[(0, 1.0), (1, 1.0)]).unwrap(), edit);
+        assert_eq!(before.blend_digest(&[(0, 1.0), (7, 1.0)]), None);
     }
 
     #[test]

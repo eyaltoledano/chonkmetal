@@ -134,6 +134,12 @@ pub fn capsule_key(model_sig: &str, prompt_tokens: &[u32]) -> String {
     hex
 }
 
+/// Signature of capsules whose state was computed under a LoRA blend. Adapters change hidden states,
+/// so these capsules may serve neither the base model nor any other blend.
+pub fn adapter_signature(model_sig: &str, blend_digest: &str) -> String {
+    format!("{model_sig}+lora:{blend_digest}")
+}
+
 pub fn encode_capsule_header(meta: &L2CapsuleMeta) -> Result<Vec<u8>> {
     let meta_bytes = serde_json::to_vec(meta)?;
     let pad = (8 - ((12 + meta_bytes.len()) % 8)) % 8;
@@ -469,6 +475,34 @@ mod tests {
         // Tight LRU cap prunes older capsules cleanly
         let tiny = L2PrefixIndex::open(dir.clone(), 1, true);
         assert_eq!(tiny.len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn save(idx: &mut L2PrefixIndex, sig: &str, toks: &[u32]) -> String {
+        let meta = sample_meta(sig, toks.to_vec());
+        let payload = vec![1u8; meta.payload_bytes().unwrap()];
+        idx.save_capsule(meta, &payload).unwrap();
+        capsule_key(sig, toks)
+    }
+
+    #[test]
+    fn adapter_capsules_serve_only_their_own_blend() {
+        let dir = std::env::temp_dir().join(format!("chonk_l2_lora_{}", uuid::Uuid::new_v4()));
+        let mut idx = L2PrefixIndex::open(dir.clone(), 1 << 20, true);
+        let (a, b) = (adapter_signature("m", "aa"), adapter_signature("m", "bb"));
+        let toks: Vec<u32> = (0..900).collect();
+        let query: Vec<u32> = (0..1000).collect();
+        save(&mut idx, &a, &toks);
+        for foreign in ["m", b.as_str()] {
+            assert!(idx.find_longest_prefix(foreign, &query).is_none());
+            assert!(!idx.has_exact(foreign, &toks));
+        }
+        // The same tokens under the base model are a separate file, and both survive a restart.
+        save(&mut idx, "m", &toks[..700]);
+        let idx = L2PrefixIndex::open(dir.clone(), 1 << 20, true);
+        assert_eq!(idx.find_longest_prefix(&a, &query).unwrap().prompt_tokens.len(), 900);
+        assert_eq!(idx.find_longest_prefix("m", &query).unwrap().prompt_tokens.len(), 700);
+        assert!(idx.find_longest_prefix(&b, &query).is_none());
         let _ = fs::remove_dir_all(&dir);
     }
 }
