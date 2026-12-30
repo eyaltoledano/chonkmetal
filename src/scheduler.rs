@@ -2,6 +2,9 @@
 //! MTP prompt priming, 8-node branching tree verification, unchained 12-token `SuffixDrafter`,
 //! multi-lane (`B=2..3`) lockstep speculative verify, lossless `T > 0` rejection sampling,
 //! hot-reloadable `LearnedDrafter`, online `TraceRecorder`, and 4-way blended LoRA routing.
+//!
+//! Prompts are admitted and prefilled in chunks by [`crate::prefill`], interleaved with decode steps
+//! under the policy in [`crate::lifecycle`], so one long prompt never freezes the other streams.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -25,19 +28,17 @@ use crate::chat_protocol::{
 use crate::config::NemoChonkConfig;
 use crate::dflash2::{is_dflash2_lora_file, DFlash2Config, DrafterLoraPatch};
 use crate::dflash2_replay::{
-    configured_max_disk_bytes, init_recording, is_recording_enabled, ActiveReplayTrace,
-    ReplayWriter, MAX_PROMPT_CTX_CAPTURE,
+    configured_max_disk_bytes, init_recording, is_recording_enabled, ActiveReplayTrace, ReplayWriter,
 };
 use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
-use crate::l2_prefix::{
-    configured_l2_max_bytes, default_l2_dir, l2_enabled, read_capsule_file, L2PrefixIndex,
-    MAX_L2_TOKENS, MIN_L2_TOKENS,
-};
+use crate::l2_prefix::{configured_l2_max_bytes, default_l2_dir, l2_enabled, L2PrefixIndex};
+use crate::lifecycle::{Event, InterleaveConfig, Interleaver, JobView, Phase, Step};
 use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
 use crate::model::{
     adaptive_solo_mtp_depth, mtp_depth_for_concurrency, next_solo_mtp_depth, prefill_chunk_size,
     sample_from_logits, ChonkEngine, SampleParams,
 };
+use crate::prefill::{LaneRef, PrefillJob, Prefiller, Primed, Work};
 use crate::speculate::{
     verify_chain_stochastic, verify_tree_greedy, verify_tree_stochastic, StaticCodingTrie,
     MAX_SUFFIX_DRAFT, MAX_TREE_NODES, MAX_VERIFY_T,
@@ -97,6 +98,13 @@ pub enum SchedulerCmd {
     ClearPrefixes {
         reply: oneshot::Sender<usize>,
     },
+}
+
+impl SchedulerCmd {
+    /// Changes the weights a prompt is computed with.
+    fn is_reload(&self) -> bool {
+        matches!(self, Self::ReloadAdapters { .. } | Self::ReloadDrafter { .. })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -169,6 +177,9 @@ impl SchedulerMetrics {
         let last = self.last.lock().unwrap().clone();
         let mut live = self.last_live.lock().unwrap().clone();
         live.l2_files = self.l2_files.load(Ordering::Relaxed);
+        live.active_decoding = self.active_decoding.load(Ordering::Relaxed);
+        live.active_prefilling = self.active_prefilling.load(Ordering::Relaxed);
+        live.queued = self.queued.load(Ordering::Relaxed);
         let neural = DraftSourceMetrics::from_counts(
             self.mtp_rounds.load(Ordering::Relaxed),
             self.mtp_proposed.load(Ordering::Relaxed),
@@ -414,6 +425,7 @@ impl SchedulerHandle {
 /// Active decoding state for one slot in the continuous batcher.
 struct ActiveLane {
     slot: usize,
+    phase: Phase,
     req: ScheduledRequest,
     state_vec: Option<Vec<f32>>,
     stream: ThinkBudgetStream,
@@ -447,6 +459,21 @@ struct ActiveLane {
 }
 
 impl ActiveLane {
+    fn as_ref(&self) -> LaneRef<'_> {
+        LaneRef { slot: self.slot, batch_id: self.req.batch_id.as_deref() }
+    }
+
+    /// Leave `Decoding`. A lane exits exactly once because every exit consumes it.
+    fn exit(&mut self, event: Event) {
+        let applied = self.phase.apply(event);
+        debug_assert!(applied.is_ok(), "{applied:?}");
+    }
+
+    fn fail_and_send(mut self, message: String) {
+        self.exit(Event::Fail);
+        let _ = self.req.tx.send(StreamEvent::Error(message));
+    }
+
     #[inline]
     fn should_record_dflash(&self) -> bool {
         self.req.record_dflash.unwrap_or_else(is_recording_enabled)
@@ -509,6 +536,7 @@ impl ActiveLane {
         traces: &TraceRecorder,
         replay_writer: &ReplayWriter,
     ) {
+        self.exit(Event::Finish);
         let decode_ms = self.decode_start.elapsed().as_secs_f64() * 1000.0;
         let (full_text, reasoning_text, tool_calls) = self.stream.finish();
         let reason = if tool_calls.is_some() && finish_reason == "stop" {
@@ -592,15 +620,15 @@ impl ActiveLane {
     }
 }
 
-fn pick_free_slot(
+pub(crate) fn pick_free_slot(
     max_slots: usize,
-    active: &[ActiveLane],
+    busy: &[usize],
     pinned_slots: &HashMap<String, usize>,
     mgr: &SlotPageManager,
     preferred_src: Option<usize>,
     protected_cache_slot: Option<usize>,
 ) -> Option<usize> {
-    let is_busy = |s: usize| active.iter().any(|l| l.slot == s);
+    let is_busy = |s: usize| busy.contains(&s);
     let is_pinned = |s: usize| pinned_slots.values().any(|&p| p == s);
     // 1. Prefer an empty idle non-pinned slot that isn't the warm prefix source.
     if let Some(s) = (0..max_slots).find(|&s| {
@@ -644,9 +672,9 @@ fn pick_free_slot(
 
 /// Pick an idle non-pinned slot to store a `<0.1ms` zero-copy prompt-end checkpoint before decode.
 /// Reuses `last_cache_slot` whenever free so at most one idle slot holds the prompt checkpoint.
-fn pick_prompt_cache_slot(
+pub(crate) fn pick_prompt_cache_slot(
     max_slots: usize,
-    active: &[ActiveLane],
+    busy: &[usize],
     pinned_slots: &HashMap<String, usize>,
     mgr: &SlotPageManager,
     exclude_slot: usize,
@@ -655,7 +683,7 @@ fn pick_prompt_cache_slot(
     let eligible = |s: usize| {
         s < max_slots
             && s != exclude_slot
-            && !active.iter().any(|l| l.slot == s)
+            && !busy.contains(&s)
             && !pinned_slots.values().any(|&p| p == s)
     };
     if let Some(prev) = last_cache_slot {
@@ -666,42 +694,6 @@ fn pick_prompt_cache_slot(
     (0..max_slots)
         .filter(|&s| eligible(s))
         .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
-}
-
-/// Evict idle cached slots (including stale/orphaned fork pins) until the shared physical KV pool
-/// has at least `min_free_pages` free pages. Never touches `active` or `keep_slots`.
-fn evict_idle_cached_slots_for_pages(
-    engine: &mut ChonkEngine,
-    active: &[ActiveLane],
-    pending: &[ScheduledRequest],
-    batch_prime_slot: &mut HashMap<String, usize>,
-    keep_slots: &[usize],
-    min_free_pages: usize,
-) {
-    if engine.state.mgr.pool.free_pages() >= min_free_pages {
-        return;
-    }
-    let active_slots: Vec<usize> = active.iter().map(|l| l.slot).collect();
-    // Only treat a `batch_prime_slot` pin as live if an active or pending request still needs it!
-    let live_pinned: Vec<usize> = batch_prime_slot
-        .iter()
-        .filter(|(bid, _)| {
-            active.iter().any(|l| l.req.batch_id.as_deref() == Some(bid.as_str()))
-                || pending.iter().any(|r| r.batch_id.as_deref() == Some(bid.as_str()))
-        })
-        .map(|(_, &s)| s)
-        .collect();
-    while engine.state.mgr.pool.free_pages() < min_free_pages {
-        let Some(v) = engine
-            .state
-            .mgr
-            .pick_eviction_victim(&active_slots, &live_pinned, keep_slots)
-        else {
-            break;
-        };
-        let _ = engine.reset_slot_all(v);
-        batch_prime_slot.retain(|_, &mut s| s != v);
-    }
 }
 
 /// Append newly committed trunk tokens to `token_history[slot]` so `token_history[slot].len()`
@@ -718,37 +710,6 @@ fn append_committed_history(
     let seq_len = mgr.trunk_seq[slot].seq_len;
     if hist.len() > seq_len {
         hist.truncate(seq_len);
-    }
-}
-
-// Each forward waits for its command buffer. Check before the first dispatch
-// and after every completed chunk, including the last, before publishing KV.
-#[cfg(test)]
-fn prefill_chunks(
-    pos: usize,
-    len: usize,
-    cancelled: impl Fn() -> bool,
-    forward: impl FnMut(usize, usize) -> Result<()>,
-) -> Result<()> {
-    prefill_chunks_with(pos, len, PREFILL_CHUNK, cancelled, forward)
-}
-
-fn prefill_chunks_with(
-    mut pos: usize,
-    len: usize,
-    chunk: usize,
-    cancelled: impl Fn() -> bool,
-    mut forward: impl FnMut(usize, usize) -> Result<()>,
-) -> Result<()> {
-    let step = chunk.max(64);
-    loop {
-        anyhow::ensure!(!cancelled(), "prefill cancelled");
-        if pos >= len {
-            return Ok(());
-        }
-        let end = (pos + step).min(len);
-        forward(pos, end)?;
-        pos = end;
     }
 }
 
@@ -770,66 +731,13 @@ fn push_session_suffix_segment(
     }
 }
 
-/// Chunked trunk prefill WITH 1-CB fused synchronized MTP prompt priming
-/// (`(h[0..L-1], prompt[1..L])`) and skipped `lm_head` on all non-final chunks!
-#[allow(clippy::too_many_arguments)]
-fn prefill_with_mtp_prime(
-    engine: &mut ChonkEngine,
-    slot: usize,
-    prompt_tokens: &[u32],
-    start_pos: usize,
-    adapters: &[(usize, f32)],
-    sample: &SampleParams,
-    metrics: &SchedulerMetrics,
-    mut replay_trace: Option<&mut ActiveReplayTrace>,
-    cancelled: impl Fn() -> bool,
-) -> Result<u32> {
-    let prompt_len = prompt_tokens.len();
-    let mut first_tok = 2u32;
-
-    let chunk = prefill_chunk_size();
-    prefill_chunks_with(start_pos, prompt_len, chunk, cancelled, |pos, end| {
-        let chunk = &prompt_tokens[pos..end];
-        let is_last = end == prompt_len;
-        let row_adps: Vec<&[(usize, f32)]> = vec![adapters; chunk.len()];
-
-        let (tok_opt, primed) = engine.forward_prefill_chunk_with_mtp(
-            slot,
-            chunk,
-            pos > 0,
-            is_last,
-            &row_adps,
-        )?;
-        if engine.has_dflash2() {
-            engine.dflash2_absorb_prefill_chunk(slot, pos, chunk.len(), prompt_len)?;
-            if let Some(tr) = replay_trace.as_deref_mut() {
-                let keep_from = prompt_len.saturating_sub(MAX_PROMPT_CTX_CAPTURE);
-                if end > keep_from {
-                    let skip = keep_from.saturating_sub(pos);
-                    let take = end - (pos + skip);
-                    if let Ok(rows_bf16) = engine.read_dflash2_tap_slice(skip, take) {
-                        tr.observe_prefill_tail(pos + skip, &chunk[skip..], &rows_bf16);
-                    }
-                }
-            }
+/// Move deferred DFlash2 taps into their lanes' rings before the shared tap buffer is overwritten.
+fn flush_pending_absorbs(engine: &mut ChonkEngine, active: &mut [ActiveLane]) {
+    for lane in active {
+        if let Some((start, rows)) = lane.df2_pending_absorb.take() {
+            let _ = engine.dflash2_absorb_tree_rows(lane.slot, &rows, start);
         }
-        if primed > 0 {
-            metrics
-                .mtp_prompt_primed_tokens
-                .fetch_add(primed as u64, Ordering::Relaxed);
-        }
-        if is_last {
-            first_tok = if sample.is_greedy() {
-                tok_opt.unwrap()
-            } else {
-                let mut rng = 0x9E37_79B9_7F4A_7C15u64 ^ (prompt_len as u64);
-                sample_from_logits(engine.logits_row_f32(0), sample, &[], &mut rng)
-            };
-        }
-        Ok(())
-    })?;
-
-    Ok(first_tok)
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -847,10 +755,11 @@ fn run_live_engine_loop(
     tree_spec_active: bool,
     static_trie: Option<Arc<StaticCodingTrie>>,
 ) {
-    let mut pending: Vec<ScheduledRequest> = Vec::new();
     let mut active: Vec<ActiveLane> = Vec::new();
-    let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
-    let mut last_prompt_cache_slot: Option<usize> = None;
+    // Reloads that arrived during a prefill. They wait for it, and new prompts wait for them, so a
+    // prompt is never computed with two different sets of weights.
+    let mut deferred_reloads: Vec<SchedulerCmd> = Vec::new();
+    let mut decode_started: Option<Instant> = None;
     let mut session_suffix_segs: Vec<Vec<u32>> = Vec::new();
     let mut session_suffix_total: usize = 0;
     let use_session_suffix = std::env::var("CHONKMETAL_NO_SESSION_SUFFIX")
@@ -859,7 +768,7 @@ fn run_live_engine_loop(
     let fixed_mtp = std::env::var("CHONKMETAL_FIXED_MTP")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
-    let mut l2_index = L2PrefixIndex::open(default_l2_dir(), configured_l2_max_bytes(), l2_enabled());
+    let l2_index = L2PrefixIndex::open(default_l2_dir(), configured_l2_max_bytes(), l2_enabled());
     metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
     if l2_index.is_enabled() && !l2_index.is_empty() {
         eprintln!(
@@ -868,6 +777,15 @@ fn run_live_engine_loop(
             l2_index.dir().display()
         );
     }
+    let interleave =
+        InterleaveConfig::from_lookup(prefill_chunk_size(), |k| std::env::var(k).ok());
+    let mut prefill = Prefiller::new(
+        Interleaver::new(interleave),
+        l2_index,
+        max_slots,
+        tok.special.inst,
+        metrics.clone(),
+    );
 
     // Idle boot prefill warmup: runs ONE varied-token prefill chunk on slot 0 right after
     // HTTP bind so ANE `_1024`, Metal prefill pipelines, and all 512 MXFP4 experts are wired
@@ -910,40 +828,39 @@ fn run_live_engine_loop(
     }
 
     loop {
-        if active.is_empty() && pending.is_empty() {
+        if let Some(t) = decode_started.take() {
+            prefill.policy.on_decode(t.elapsed().as_secs_f64() * 1000.0);
+        }
+        metrics.active_decoding.store(active.len(), Ordering::Relaxed);
+        metrics.active_prefilling.store(prefill.jobs.len(), Ordering::Relaxed);
+        metrics.queued.store(prefill.pending.len(), Ordering::Relaxed);
+
+        let mut next_cmd = if active.is_empty() && prefill.is_idle() {
             match cmd_rx.blocking_recv() {
-                Some(cmd) => handle_live_cmd(
+                Some(cmd) => Some(cmd),
+                None => break,
+            }
+        } else {
+            cmd_rx.try_recv().ok()
+        };
+        while let Some(cmd) = next_cmd {
+            if cmd.is_reload() && !prefill.jobs.is_empty() {
+                deferred_reloads.push(cmd);
+            } else {
+                handle_live_cmd(
                     cmd,
                     &mut engine,
-                    &mut pending,
+                    &mut prefill,
                     &active,
-                    &mut batch_prime_slot,
-                    last_prompt_cache_slot,
                     &mut session_suffix_segs,
                     &mut session_suffix_total,
                     &metrics,
                     &catalog,
                     &drafter,
                     max_slots,
-                ),
-                None => break,
+                );
             }
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
-            handle_live_cmd(
-                cmd,
-                &mut engine,
-                &mut pending,
-                &active,
-                &mut batch_prime_slot,
-                last_prompt_cache_slot,
-                &mut session_suffix_segs,
-                &mut session_suffix_total,
-                &metrics,
-                &catalog,
-                &drafter,
-                max_slots,
-            );
+            next_cmd = cmd_rx.try_recv().ok();
         }
 
         // Instant SSE disconnect cancellation — immediately reclaim trunk + MTP physical KV pages
@@ -952,422 +869,124 @@ fn run_live_engine_loop(
         while i < active.len() {
             if active[i].req.tx.is_closed() {
                 engine.wait_pending_async();
-                let lane = active.remove(i);
+                let mut lane = active.remove(i);
+                lane.exit(Event::Cancel);
                 let _ = engine.reset_slot_all(lane.slot);
                 engine.state.mgr.active[lane.slot] = false;
-                batch_prime_slot.retain(|_, &mut s| s != lane.slot);
+                prefill.unpin(lane.slot);
                 metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
             } else {
                 i += 1;
             }
         }
+        prefill.drop_abandoned(&mut engine);
 
-        // Admit pending requests into free slots (zero-copy GPU prefix fork + MTP prompt priming!)
-        while !pending.is_empty() && active.len() < max_slots {
-            // Find the best warm prefix slot BEFORE picking the target slot so we never evict it.
-            let fork_src = {
-                let req_ref = &pending[0];
-                let prompt_len = req_ref.prompt_tokens.len();
-                req_ref
-                    .batch_id
-                    .as_ref()
-                    .and_then(|bid| batch_prime_slot.get(bid).copied())
-                    .and_then(|src| {
-                        let common = engine.state.mgr.token_history[src]
-                            .iter()
-                            .zip(req_ref.prompt_tokens.iter())
-                            .take_while(|(a, b)| a == b)
-                            .count();
-                        (common > 0
-                            && common < prompt_len
-                            && common == engine.state.mgr.trunk_seq[src].seq_len)
-                            .then_some((src, common))
-                    })
-                    .or_else(|| engine.state.mgr.find_best_prefix_slot(&req_ref.prompt_tokens))
-            };
-            // If this is the final pending lane of a primed fork_batch (with at least one
-            // sibling already admitted, so all lanes have drained from `cmd_rx`), release the
-            // batch prime pin and reuse `prime_slot` in-place (zero-copy) instead of evicting
-            // a warm main-chat prefix checkpoint!
-            let reuse_prime_slot = pending[0].batch_id.as_deref().and_then(|bid| {
-                let prime_slot = batch_prime_slot.get(bid).copied()?;
-                let src_matches = fork_src.is_some_and(|(s, _)| s == prime_slot);
-                let has_active_sibling = active
-                    .iter()
-                    .any(|l| l.req.batch_id.as_deref() == Some(bid));
-                let has_more_pending = pending[1..]
-                    .iter()
-                    .any(|r| r.batch_id.as_deref() == Some(bid));
-                let prime_idle = !active.iter().any(|l| l.slot == prime_slot);
-                (src_matches && has_active_sibling && !has_more_pending && prime_idle)
-                    .then_some((bid.to_string(), prime_slot))
-            });
-            let slot = if let Some((bid, prime_slot)) = reuse_prime_slot {
-                batch_prime_slot.remove(&bid);
-                prime_slot
-            } else {
-                let Some(s) = pick_free_slot(
-                    max_slots,
-                    &active,
-                    &batch_prime_slot,
-                    &engine.state.mgr,
-                    fork_src.map(|(s, _)| s),
-                    last_prompt_cache_slot,
-                ) else {
-                    break;
-                };
-                s
-            };
-            let mut req = pending.remove(0);
-            if req.tx.is_closed() {
-                metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
-                continue;
-            }
-            let max_context = engine.state.mgr.max_context;
-            let prompt_len = req.prompt_tokens.len();
-            if prompt_len >= max_context {
-                let _ = req.tx.send(StreamEvent::Error(format!(
-                    "prompt length ({prompt_len} tokens) exceeds context window ({max_context} tokens); shorten the prompt or increase --context"
-                )));
-                continue;
-            }
-            req.max_tokens = req.max_tokens.min(max_context - prompt_len).max(1);
-            metrics
-                .prompt_tokens
-                .fetch_add(prompt_len as u64, Ordering::Relaxed);
-            let t_pf = Instant::now();
-
-            let mut cached = 0usize;
-            let model_sig = engine.model_l2_signature();
-
-            engine.wait_pending_async();
-            let prep_res = (|| -> Result<_> {
-                let mut keep = vec![slot];
-                if let Some((src, _)) = fork_src {
-                    keep.push(src);
-                }
-                let ram_matched = fork_src.map_or(0, |(_, m)| m);
-                let l2_hit = if scale_adapters(&req.adapters, req.answer_lora_scale).is_empty() {
-                    l2_index
-                        .find_longest_prefix(&model_sig, &req.prompt_tokens)
-                        .filter(|e| e.prompt_tokens.len() > ram_matched)
-                } else {
-                    None
-                };
-                let mtp_mult = 1 + usize::from(engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp());
-                let need_pages = if let Some(ref hit) = l2_hit {
-                    let l2_pages = hit.prompt_tokens.len().div_ceil(PAGE_TOKENS);
-                    let delta_pages = prompt_len
-                        .saturating_sub(hit.prompt_tokens.len())
-                        .div_ceil(PAGE_TOKENS);
-                    (l2_pages + delta_pages) * mtp_mult + 4
-                } else {
-                    let delta_pages = prompt_len.saturating_sub(ram_matched).div_ceil(PAGE_TOKENS);
-                    delta_pages * mtp_mult + 4
-                };
-                evict_idle_cached_slots_for_pages(
+        if prefill.jobs.is_empty() {
+            for cmd in deferred_reloads.drain(..) {
+                handle_live_cmd(
+                    cmd,
                     &mut engine,
+                    &mut prefill,
                     &active,
-                    &pending,
-                    &mut batch_prime_slot,
-                    &keep,
-                    need_pages,
+                    &mut session_suffix_segs,
+                    &mut session_suffix_total,
+                    &metrics,
+                    &catalog,
+                    &drafter,
+                    max_slots,
                 );
-                let mut restored_l2 = false;
-                if let Some(ref hit) = l2_hit {
-                    match read_capsule_file(&hit.path) {
-                        Ok((meta, payload)) => {
-                            if let Ok(restored) = engine.import_slot_from_l2(slot, &meta, &payload) {
-                                batch_prime_slot.retain(|_, &mut s| s != slot);
-                                cached = restored;
-                                restored_l2 = true;
-                                metrics.l2_hits.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Err(_) => {
-                            // Self-heal stale in-memory entry if the capsule was removed externally.
-                            l2_index.remove_key(&hit.key);
-                            metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
-                        }
-                    }
-                }
-                if !restored_l2 {
-                    if let Some((src, matched)) = fork_src {
-                        if matched == engine.state.mgr.trunk_seq[src].seq_len {
-                            if src == slot {
-                                // Zero-copy same-slot continuation: warm KV + GDP state already in place!
-                                cached = matched;
-                            } else {
-                                let t_fork = Instant::now();
-                                engine.fork_slot_all(src, slot)?;
-                                batch_prime_slot.retain(|_, &mut s| s != slot);
-                                let fork_ms = t_fork.elapsed().as_secs_f64() * 1000.0;
-                                *metrics.last_fork_ms.lock().unwrap() = fork_ms;
-                                metrics.prefix_forks.fetch_add(1, Ordering::Relaxed);
-                                cached = matched;
-                            }
-                        } else {
-                            engine.reset_slot_all(slot)?;
-                            batch_prime_slot.retain(|_, &mut s| s != slot);
-                        }
-                    } else {
-                        engine.reset_slot_all(slot)?;
-                        batch_prime_slot.retain(|_, &mut s| s != slot);
-                    }
-                }
-
-                // Multi-turn prompt-end checkpointing:
-                // When `preclosed_think` appends trailing `[THINK][/THINK]`, checkpoint at `prompt_len - 2`
-                // so the next turn (which strips `[THINK][/THINK]`) hits 100% of this turn's prompt!
-                let checkpoint_len = if req.preclosed_think && prompt_len >= PAGE_TOKENS + 2 {
-                    prompt_len - 2
-                } else {
-                    prompt_len
-                };
-                let want_checkpoint = max_slots >= 2
-                    && req.batch_id.is_none()
-                    && checkpoint_len >= PAGE_TOKENS
-                    && checkpoint_len > cached;
-
-                let record_req = req.record_dflash.unwrap_or_else(is_recording_enabled);
-                let mut replay_trace = if engine.has_dflash2() && record_req {
-                    Some(ActiveReplayTrace::new(
-                        req.req_id.clone(),
-                        req.adapter_label.clone(),
-                        cached as u64,
-                        engine.dflash2_tap_width(),
-                    ))
-                } else {
-                    None
-                };
-
-                // Auto-persist the reusable `[BOS][SYSTEM_PROMPT]...[AVAILABLE_TOOLS]...[MODEL_SETTINGS]`
-                // prefix right before the first `[INST]` token so every new session starts warm from L2 SSD!
-                let prefill_adapters = scale_adapters(&req.adapters, req.answer_lora_scale);
-                let mut prefill_from = cached;
-                if l2_index.is_enabled() && req.batch_id.is_none() && prefill_adapters.is_empty() {
-                    if let Some(sys_end) = req.prompt_tokens.iter().position(|&id| id == tok.special.inst) {
-                        if sys_end >= MIN_L2_TOKENS
-                            && sys_end <= MAX_L2_TOKENS
-                            && sys_end < checkpoint_len
-                            && prefill_from < sys_end
-                            && !l2_index.has_exact(&model_sig, &req.prompt_tokens[..sys_end])
-                        {
-                            let _ = prefill_with_mtp_prime(
-                                &mut engine,
-                                slot,
-                                &req.prompt_tokens[..sys_end],
-                                prefill_from,
-                                &prefill_adapters,
-                                &req.sample,
-                                &metrics,
-                                replay_trace.as_mut(),
-                                || req.tx.is_closed(),
-                            )?;
-                            engine.state.mgr.token_history[slot] =
-                                req.prompt_tokens[..sys_end].to_vec();
-                            if let Ok((meta, payload)) = engine.export_slot_to_l2(
-                                slot,
-                                &req.prompt_tokens[..sys_end],
-                                &model_sig,
-                            ) {
-                                if l2_index.save_capsule(meta, &payload).is_ok() {
-                                    metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
-                                }
-                            }
-                            prefill_from = sys_end;
-                        }
-                    }
-                }
-
-                let first_tok = if want_checkpoint && checkpoint_len < prompt_len {
-                    let _ = prefill_with_mtp_prime(
-                        &mut engine,
-                        slot,
-                        &req.prompt_tokens[..checkpoint_len],
-                        prefill_from,
-                        &prefill_adapters,
-                        &req.sample,
-                        &metrics,
-                        replay_trace.as_mut(),
-                        || req.tx.is_closed(),
-                    )?;
-                    engine.state.mgr.token_history[slot] =
-                        req.prompt_tokens[..checkpoint_len].to_vec();
-                    if req.cache_history
-                        && l2_index.is_enabled()
-                        && prefill_adapters.is_empty()
-                        && checkpoint_len >= MIN_L2_TOKENS
-                        && checkpoint_len <= MAX_L2_TOKENS
-                        && !l2_index.has_exact(&model_sig, &req.prompt_tokens[..checkpoint_len])
-                    {
-                        if let Ok((meta, payload)) = engine.export_slot_to_l2(
-                            slot,
-                            &req.prompt_tokens[..checkpoint_len],
-                            &model_sig,
-                        ) {
-                            if l2_index.save_capsule(meta, &payload).is_ok() {
-                                metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    if let Some(cache_slot) = pick_prompt_cache_slot(
-                        max_slots,
-                        &active,
-                        &batch_prime_slot,
-                        &engine.state.mgr,
-                        slot,
-                        last_prompt_cache_slot,
-                    ) {
-                        if engine.fork_slot_all(slot, cache_slot).is_ok() {
-                            last_prompt_cache_slot = Some(cache_slot);
-                        }
-                    }
-                    prefill_with_mtp_prime(
-                        &mut engine,
-                        slot,
-                        &req.prompt_tokens,
-                        checkpoint_len,
-                        &prefill_adapters,
-                        &req.sample,
-                        &metrics,
-                        replay_trace.as_mut(),
-                        || req.tx.is_closed(),
-                    )?
-                } else {
-                    let ft = prefill_with_mtp_prime(
-                        &mut engine,
-                        slot,
-                        &req.prompt_tokens,
-                        prefill_from,
-                        &prefill_adapters,
-                        &req.sample,
-                        &metrics,
-                        replay_trace.as_mut(),
-                        || req.tx.is_closed(),
-                    )?;
-                    engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
-                    if req.cache_history
-                        && l2_index.is_enabled()
-                        && prefill_adapters.is_empty()
-                        && prompt_len >= MIN_L2_TOKENS
-                        && prompt_len <= MAX_L2_TOKENS
-                        && !l2_index.has_exact(&model_sig, &req.prompt_tokens)
-                    {
-                        if let Ok((meta, payload)) =
-                            engine.export_slot_to_l2(slot, &req.prompt_tokens, &model_sig)
-                        {
-                            if l2_index.save_capsule(meta, &payload).is_ok() {
-                                metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
-                            }
-                        }
-                    }
-                    if want_checkpoint {
-                        if let Some(cache_slot) = pick_prompt_cache_slot(
-                            max_slots,
-                            &active,
-                            &batch_prime_slot,
-                            &engine.state.mgr,
-                            slot,
-                            last_prompt_cache_slot,
-                        ) {
-                            if engine.fork_slot_all(slot, cache_slot).is_ok() {
-                                last_prompt_cache_slot = Some(cache_slot);
-                            }
-                        }
-                    }
-                    ft
-                };
-                let state_vec = if req.return_state_vec && prompt_len > 0 {
-                    Some(engine.prompt_state_vec(slot)?)
-                } else {
-                    None
-                };
-                engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
-                engine.state.mgr.active[slot] = true;
-                Ok((first_tok, replay_trace, state_vec))
-            })();
-
-            match prep_res {
-                Ok((first_tok, replay_trace, state_vec)) => {
-                    metrics
-                        .cached_tokens
-                        .fetch_add(cached as u64, Ordering::Relaxed);
-                    let mut suffix = SuffixDrafter::new();
-                    if use_session_suffix && req.record_dflash != Some(false) {
-                        for seg in &session_suffix_segs {
-                            suffix.push_segment(seg);
-                        }
-                    }
-                    for hint in &req.draft_hints {
-                        suffix.push_segment(hint);
-                    }
-                    suffix.push_segment(&req.prompt_tokens);
-                    let stream = ThinkBudgetStream::new_with_tools(
-                        &tok,
-                        req.reasoning_budget,
-                        req.preclosed_think,
-                        req.allow_tools,
-                    );
-                    let tail_start = req.prompt_tokens.len().saturating_sub(16);
-                    let mut lane = ActiveLane {
-                        slot,
-                        req,
-                        state_vec,
-                        stream,
-                        suffix,
-                        recent_tail: Vec::new(),
-                        recent_counts: HashMap::new(),
-                        rng_state: 0xD1B5_4A32_D192_ED03u64 ^ (slot as u64),
-                        next_tok: first_tok,
-                        prompt_tokens: prompt_len,
-                        cached_tokens: cached,
-                        generated: 0,
-                        prefill_ms: t_pf.elapsed().as_secs_f64() * 1000.0,
-                        decode_start: Instant::now(),
-                        steps: 1,
-                        peak_lanes: 1,
-                        mtp_rounds: 0,
-                        mtp_accepted: 0,
-                        mtp_accept_ewma: 0.65,
-                        mtp_cur_depth: 3.min(max_mtp_depth.max(1)),
-                        mtp_miss_streak: 0,
-                        tree_rounds: 0,
-                        tree_accepted: 0,
-                        suffix_rounds: 0,
-                        suffix_accepted: 0,
-                        suffix_burst_cap: 16,
-                        hybrid_rounds: 0,
-                        hybrid_accepted: 0,
-                        force_inject_think_end: false,
-                        df2_pending_absorb: None,
-                        replay_trace,
-                    };
-                    lane.recent_tail
-                        .extend_from_slice(&lane.req.prompt_tokens[tail_start..]);
-                    if lane.emit_token(&tok, first_tok) {
-                        engine.state.mgr.active[slot] = false;
-                        let reason = if lane.generated >= lane.req.max_tokens {
-                            "length"
-                        } else {
-                            "stop"
-                        };
-                        lane.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
-                    } else {
-                        active.push(lane);
-                    }
-                }
-                Err(e) => {
-                    let _ = engine.reset_slot_all(slot);
-                    engine.state.mgr.active[slot] = false;
-                    if req.tx.is_closed() {
-                        metrics.cancelled_requests.fetch_add(1, Ordering::Relaxed);
-                    } else {
-                        let _ = req.tx.send(StreamEvent::Error(e.to_string()));
-                    }
-                }
             }
         }
+
+        // Admit queued prompts into free slots (zero-copy GPU prefix fork), then give the engine to
+        // whoever's turn it is: one prefill chunk or one decode step.
+        let lanes: Vec<LaneRef<'_>> = active.iter().map(ActiveLane::as_ref).collect();
+        if deferred_reloads.is_empty() {
+            prefill.admit(&mut engine, &lanes);
+        }
+        let views: Vec<JobView> = prefill.jobs.iter().map(PrefillJob::view).collect();
+        match prefill.policy.next(lanes.len(), &views) {
+            Step::Idle => continue,
+            Step::Decode => {}
+            Step::Prefill { job, max_rows } => {
+                drop(lanes);
+                flush_pending_absorbs(&mut engine, &mut active);
+                let lanes: Vec<LaneRef<'_>> = active.iter().map(ActiveLane::as_ref).collect();
+                let Some(primed) = prefill.step(&mut engine, job, max_rows, &lanes) else {
+                    continue;
+                };
+                let Primed { slot, phase, req, cached, first_tok, replay_trace, state_vec, prefill_ms } =
+                    primed;
+                let mut suffix = SuffixDrafter::new();
+                if use_session_suffix && req.record_dflash != Some(false) {
+                    for seg in &session_suffix_segs {
+                        suffix.push_segment(seg);
+                    }
+                }
+                for hint in &req.draft_hints {
+                    suffix.push_segment(hint);
+                }
+                suffix.push_segment(&req.prompt_tokens);
+                let stream = ThinkBudgetStream::new_with_tools(
+                    &tok,
+                    req.reasoning_budget,
+                    req.preclosed_think,
+                    req.allow_tools,
+                );
+                let prompt_len = req.prompt_tokens.len();
+                let tail_start = prompt_len.saturating_sub(16);
+                let mut lane = ActiveLane {
+                    slot,
+                    phase,
+                    req,
+                    state_vec,
+                    stream,
+                    suffix,
+                    recent_tail: Vec::new(),
+                    recent_counts: HashMap::new(),
+                    rng_state: 0xD1B5_4A32_D192_ED03u64 ^ (slot as u64),
+                    next_tok: first_tok,
+                    prompt_tokens: prompt_len,
+                    cached_tokens: cached,
+                    generated: 0,
+                    prefill_ms,
+                    decode_start: Instant::now(),
+                    steps: 1,
+                    peak_lanes: 1,
+                    mtp_rounds: 0,
+                    mtp_accepted: 0,
+                    mtp_accept_ewma: 0.65,
+                    mtp_cur_depth: 3.min(max_mtp_depth.max(1)),
+                    mtp_miss_streak: 0,
+                    tree_rounds: 0,
+                    tree_accepted: 0,
+                    suffix_rounds: 0,
+                    suffix_accepted: 0,
+                    suffix_burst_cap: 16,
+                    hybrid_rounds: 0,
+                    hybrid_accepted: 0,
+                    force_inject_think_end: false,
+                    df2_pending_absorb: None,
+                    replay_trace,
+                };
+                lane.recent_tail
+                    .extend_from_slice(&lane.req.prompt_tokens[tail_start..]);
+                if lane.emit_token(&tok, first_tok) {
+                    engine.state.mgr.active[slot] = false;
+                    let reason = if lane.generated >= lane.req.max_tokens {
+                        "length"
+                    } else {
+                        "stop"
+                    };
+                    lane.finish_and_send(reason, &metrics, &drafter, &traces, &replay_writer);
+                } else {
+                    active.push(lane);
+                }
+                continue;
+            }
+        }
+        drop(lanes);
+        decode_started = Some(Instant::now());
 
         // Hard context-window gate before any decode/speculative step: cleanly finish any lane
         // that has already reached `max_context` with `finish_reason = "length"`.
@@ -1386,7 +1005,6 @@ fn run_live_engine_loop(
         }
 
         if active.is_empty() {
-            metrics.active_decoding.store(0, Ordering::Relaxed);
             continue;
         }
 
@@ -1394,23 +1012,12 @@ fn run_live_engine_loop(
         // Ensure active decode/MTP/tree steps always have free physical page headroom by evicting
         // idle or stale-pinned slots before crossing a 64-token page boundary!
         let decode_headroom = cur_b * 4 + 16;
-        if engine.state.mgr.pool.free_pages() < decode_headroom {
-            engine.wait_pending_async();
-            let active_slots: Vec<usize> = active.iter().map(|l| l.slot).collect();
-            evict_idle_cached_slots_for_pages(
-                &mut engine,
-                &active,
-                &pending,
-                &mut batch_prime_slot,
-                &active_slots,
-                decode_headroom,
-            );
-        }
+        let lanes: Vec<LaneRef<'_>> = active.iter().map(ActiveLane::as_ref).collect();
+        prefill.make_room(&mut engine, &lanes, &[], decode_headroom);
+        drop(lanes);
         for l in &mut active {
             l.peak_lanes = l.peak_lanes.max(cur_b);
         }
-        metrics.active_decoding.store(cur_b, Ordering::Relaxed);
-        metrics.queued.store(pending.len(), Ordering::Relaxed);
 
         let b4_mtp_opt = std::env::var("CHONKMETAL_B4_MTP")
             .ok()
@@ -1637,7 +1244,7 @@ fn run_live_engine_loop(
                         let finished = active.remove(0);
                         let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                         engine.state.mgr.active[finished.slot] = false;
-                        let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                        finished.fail_and_send(e.to_string());
                     }
                 }
                 continue;
@@ -1805,7 +1412,7 @@ fn run_live_engine_loop(
                                 let finished = active.remove(0);
                                 let _ = engine.reset_slot_all(finished.slot);
                                 engine.state.mgr.active[finished.slot] = false;
-                                let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                                finished.fail_and_send(e.to_string());
                                 continue;
                             }
                         }
@@ -1923,7 +1530,7 @@ fn run_live_engine_loop(
                             let finished = active.remove(0);
                             let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                             engine.state.mgr.active[finished.slot] = false;
-                            let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                            finished.fail_and_send(e.to_string());
                             continue;
                         }
                     }
@@ -2109,7 +1716,7 @@ fn run_live_engine_loop(
                             let finished = active.remove(0);
                             let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                             engine.state.mgr.active[finished.slot] = false;
-                            let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                            finished.fail_and_send(e.to_string());
                         }
                     }
                     continue;
@@ -2293,7 +1900,7 @@ fn run_live_engine_loop(
                             let finished = active.remove(0);
                             let _ = engine.state.reset_slot(&engine.ctx, finished.slot);
                             engine.state.mgr.active[finished.slot] = false;
-                            let _ = finished.req.tx.send(StreamEvent::Error(e.to_string()));
+                            finished.fail_and_send(e.to_string());
                         }
                     }
                     continue;
@@ -2514,7 +2121,7 @@ fn run_live_engine_loop(
                             for lane in active.drain(..) {
                                 let _ = engine.reset_slot_all(lane.slot);
                                 engine.state.mgr.active[lane.slot] = false;
-                                let _ = lane.req.tx.send(StreamEvent::Error(msg.clone()));
+                                lane.fail_and_send(msg.clone());
                             }
                             continue;
                         }
@@ -2698,7 +2305,7 @@ fn run_live_engine_loop(
                         let msg = e.to_string();
                         for lane in active.drain(..) {
                             engine.state.mgr.active[lane.slot] = false;
-                            let _ = lane.req.tx.send(StreamEvent::Error(msg.clone()));
+                            lane.fail_and_send(msg.clone());
                         }
                         continue;
                     }
@@ -2827,7 +2434,7 @@ fn run_live_engine_loop(
                 let msg = e.to_string();
                 for lane in active.drain(..) {
                     engine.state.mgr.active[lane.slot] = false;
-                    let _ = lane.req.tx.send(StreamEvent::Error(msg.clone()));
+                    lane.fail_and_send(msg.clone());
                 }
             }
         }
@@ -2838,10 +2445,8 @@ fn run_live_engine_loop(
 fn handle_live_cmd(
     cmd: SchedulerCmd,
     engine: &mut ChonkEngine,
-    pending: &mut Vec<ScheduledRequest>,
+    prefill: &mut Prefiller,
     active: &[ActiveLane],
-    batch_prime_slot: &mut HashMap<String, usize>,
-    last_prompt_cache_slot: Option<usize>,
     session_suffix_segs: &mut Vec<Vec<u32>>,
     session_suffix_total: &mut usize,
     metrics: &SchedulerMetrics,
@@ -2853,7 +2458,7 @@ fn handle_live_cmd(
     match cmd {
         SchedulerCmd::Submit(req) => {
             metrics.total_requests.fetch_add(1, Ordering::Relaxed);
-            pending.push(req);
+            prefill.pending.push(Work::Request(req));
         }
         SchedulerCmd::PrimePrefix {
             batch_id,
@@ -2864,80 +2469,11 @@ fn handle_live_cmd(
                 return;
             }
             metrics.fork_batches.fetch_add(1, Ordering::Relaxed);
-            let res = (|| -> Result<(usize, usize)> {
-                let max_context = engine.state.mgr.max_context;
-                if prompt_tokens.len() >= max_context {
-                    anyhow::bail!(
-                        "prefix length ({} tokens) exceeds context window ({max_context} tokens)",
-                        prompt_tokens.len()
-                    );
-                }
-                let best_src = engine.state.mgr.find_best_prefix_slot(&prompt_tokens);
-                let slot = pick_free_slot(
-                    max_slots,
-                    active,
-                    batch_prime_slot,
-                    &engine.state.mgr,
-                    best_src.map(|(s, _)| s),
-                    last_prompt_cache_slot,
-                )
-                .ok_or_else(|| anyhow!("no free slot available to prime fork_batch prefix"))?;
-                let mut keep = vec![slot];
-                if let Some((src, _)) = best_src {
-                    keep.push(src);
-                }
-                let matched_est = best_src.map_or(0, |(_, m)| m);
-                let delta_pages = prompt_tokens
-                    .len()
-                    .saturating_sub(matched_est)
-                    .div_ceil(PAGE_TOKENS);
-                let mtp_mult = 1 + usize::from(engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp());
-                evict_idle_cached_slots_for_pages(
-                    engine,
-                    active,
-                    pending,
-                    batch_prime_slot,
-                    &keep,
-                    delta_pages * mtp_mult + 4,
-                );
-                let mut cached = 0usize;
-                if let Some((src, matched)) = best_src {
-                    if matched == engine.state.mgr.trunk_seq[src].seq_len {
-                        if src == slot {
-                            cached = matched;
-                        } else {
-                            engine.fork_slot_all(src, slot)?;
-                            batch_prime_slot.retain(|_, &mut s| s != slot);
-                            cached = matched;
-                        }
-                    } else {
-                        engine.reset_slot_all(slot)?;
-                        batch_prime_slot.retain(|_, &mut s| s != slot);
-                    }
-                } else {
-                    engine.reset_slot_all(slot)?;
-                    batch_prime_slot.retain(|_, &mut s| s != slot);
-                }
-                let _ = prefill_with_mtp_prime(
-                    engine,
-                    slot,
-                    &prompt_tokens,
-                    cached,
-                    &[],
-                    &SampleParams::default(),
-                    metrics,
-                    None,
-                    || reply.is_closed(),
-                )
-                .inspect_err(|_| {
-                    // A partial prime must never become a reusable prefix.
-                    let _ = engine.state.reset_slot(&engine.ctx, slot);
-                })?;
-                engine.state.mgr.token_history[slot] = prompt_tokens.clone();
-                batch_prime_slot.insert(batch_id, slot);
-                Ok((prompt_tokens.len(), cached))
-            })();
-            let _ = reply.send(res);
+            if active.len() + prefill.jobs.len() >= max_slots {
+                let _ = reply.send(Err(anyhow!("no free slot available to prime fork_batch prefix")));
+                return;
+            }
+            prefill.pending.push(Work::Prime { batch_id, prompt_tokens, reply });
         }
         SchedulerCmd::ReloadAdapters { reply } => {
             let res = engine.reload_adapters().map(|_| {
@@ -3005,7 +2541,8 @@ fn handle_live_cmd(
             for s in 0..max_slots {
                 let len = engine.state.mgr.trunk_seq[s].seq_len;
                 if len > 0 {
-                    let bid = batch_prime_slot
+                    let bid = prefill
+                        .batch_prime_slot
                         .iter()
                         .find_map(|(k, &v)| (v == s).then(|| k.clone()));
                     out.push(CachedPrefixInfo {
@@ -3023,15 +2560,17 @@ fn handle_live_cmd(
         SchedulerCmd::ClearPrefixes { reply } => {
             session_suffix_segs.clear();
             *session_suffix_total = 0;
+            let lanes: Vec<LaneRef<'_>> = active.iter().map(ActiveLane::as_ref).collect();
+            let busy = prefill.busy_slots(&lanes);
             let mut cleared = 0usize;
             for s in 0..max_slots {
-                if !active.iter().any(|l| l.slot == s) && engine.state.mgr.trunk_seq[s].seq_len > 0
+                if !busy.contains(&s) && engine.state.mgr.trunk_seq[s].seq_len > 0
                 {
                     let _ = engine.reset_slot_all(s);
                     cleared += 1;
                 }
             }
-            batch_prime_slot.retain(|_, &mut s| active.iter().any(|l| l.slot == s));
+            prefill.batch_prime_slot.retain(|_, s| busy.contains(s));
             let _ = reply.send(cleared);
         }
     }
@@ -3534,45 +3073,8 @@ pub fn max_blend_slots() -> usize {
 }
 
 #[cfg(test)]
-mod prefill_tests {
+mod slot_tests {
     use super::*;
-
-    #[tokio::test]
-    async fn dropping_chat_body_stops_before_the_next_chunk() {
-        let (tx, rx) = tokio_mpsc::unbounded_channel();
-        let mut body = Some(para_core::sse::chat_sse_response("id".into(), "model".into(), 0, rx));
-        let mut chunks = 0;
-        let result = prefill_chunks(0, 32 * PREFILL_CHUNK, || tx.is_closed(), |_, _| {
-            chunks += 1;
-            drop(body.take()); // Client leaves before the first token.
-            Ok(())
-        });
-        assert!(result.is_err());
-        assert_eq!(chunks, 1);
-    }
-
-    #[test]
-    fn cancelled_prime_never_publishes_even_on_the_final_chunk() {
-        let (reply, rx) = oneshot::channel::<()>();
-        let mut receiver = Some(rx);
-        let result = prefill_chunks(7, 9, || reply.is_closed(), |_, _| {
-            drop(receiver.take());
-            Ok(())
-        });
-        assert!(result.is_err());
-        assert!(prefill_chunks(0, 1, || reply.is_closed(), |_, _| panic!("dispatched")).is_err());
-    }
-
-    #[test]
-    fn connected_prefill_resumes_at_cached_offset_and_finishes_tail() {
-        let mut ranges = Vec::new();
-        let end = 7 + PREFILL_CHUNK;
-        prefill_chunks(7, end + 2, || false, |start, stop| {
-            ranges.push((start, stop));
-            Ok(())
-        }).unwrap();
-        assert_eq!(ranges, [(7, end), (end, end + 2)]);
-    }
 
     #[test]
     fn pick_free_slot_protects_main_chat_checkpoint_until_last_resort() {

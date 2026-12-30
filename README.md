@@ -29,6 +29,11 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - Single batched `MTLBlitCommandEncoder` clones all 32 GDP recurrent states (`28.4 MB` total, `<0.1 ms` GPU DMA on M4 Max)
   - Automatic prompt-end checkpointing and exact-match prefix reuse across multi-turn chats with thinking and tool-call turns
   - Disk-backed L2 prefix cache (`~/.cache/chonkmetal/l2_prefix/*.ckl2`, 4 GiB LRU): automatically persists reusable system + tool prefixes and explicit `cache_history: true` multi-turn checkpoints (full GDP + paged DSA KV/indexer + DFlash2 rings), restoring 5.5K-token sessions in `~75 to 100 ms` across RAM eviction or server restarts (`55x to 73x` faster than cold prefill)
+- **Interleaved Prefill (one long prompt never freezes the other streams)**:
+  - While other streams decode, prompts are prefilled in small chunks between decode steps. Two knobs bound the trade: `CHONKMETAL_PREFILL_MAX_STALL_MS` (default `400`) caps how long prefill may hold the engine between two decode steps, and `CHONKMETAL_PREFILL_DECODE_SHARE` (default `0.25`) is the fraction of engine time decode keeps, so the long prompt's own first token comes later under load. With nothing else decoding, prefill runs in full `1024`-token chunks as before
+  - The cost: small chunks do more total work. With three streams decoding and a 31K-token prompt on an M4 Max, the longest pause fell from `27 to 28 s` to `0.39 s`, the long prompt's first token moved from `28 s` to `52 s`, and finishing all four took `29%` longer. At the default limit that test ran in `256`-token chunks; a higher `CHONKMETAL_PREFILL_MAX_STALL_MS` allows larger, cheaper chunks and longer pauses
+  - Short prompts overtake long ones mid-prefill (the oldest prompt still gets at least one chunk in four). A request that shares a prefix with a prompt in flight waits for it instead of computing it twice. `fork_batch` primes interleave the same way; adapter and drafter reloads wait for prompts in flight
+  - `CHONKMETAL_PREFILL_INTERLEAVE=0` restores run-to-completion prefill in arrival order. `GET /metrics` reports `live.active_decoding`, `live.active_prefilling` and `live.queued`
 - **4-Way Blended KV-Invariant LoRA (`max_blend_slots: 4`) + Local Pure-MLX 95B Trainer**:
   - Auto-discovers `~/.chonkmetal/adapters/*.safetensors` on startup with live `POST /v1/adapters/reload`
   - Per-lane SGMV LoRA on KV-invariant projections (`linear_attn.o_proj`, `self_attn.o_proj`, `mlp.shared_experts.{w1,w2}`, `mlp.routed_expert_up_proj`) with simultaneous multi-adapter weighted blends across concurrent `/v1/fork_batch` lanes plus phase-gated `think_lora_scale`
@@ -98,7 +103,9 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
 | `src/lora.rs` | Adapter loader, 4-way blend parser, per-lane SGMV Metal dispatcher |
 | `src/model.rs` | 40-layer trunk + MTP forward pass, rollback/compaction, sampler |
-| `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
+| `src/lifecycle.rs` | Pure request state machine (`Queued -> Prefilling -> Decoding -> Finished/Cancelled/Failed`), prefill plan and prefill/decode interleaving policy, simulated on the CPU |
+| `src/prefill.rs` | Prompt admission (prefix fork, L2 restore, page eviction), chunked prefill, prompt checkpoints, `fork_batch` primes |
+| `src/scheduler.rs` | Continuous-batching multi-slot scheduler loop, idle boot prefill warmup, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
 | `src/server.rs` | `para-core::ParaBackend` implementation, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters/reload`, constant-time auth & redaction |
 | `src/main.rs` | CLI (`serve`, `inspect`, `generate`, `bench`, `parity`) |
 
