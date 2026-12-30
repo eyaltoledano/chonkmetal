@@ -30,7 +30,7 @@ use crate::dflash2_replay::{
 };
 use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
 use crate::l2_prefix::{
-    configured_l2_max_bytes, default_l2_dir, l2_enabled, read_capsule_file, L2PrefixIndex,
+    configured_l2_max_bytes, default_l2_dir, l2_enabled, L2IndexEntry, L2PrefixIndex,
     MAX_L2_TOKENS, MIN_L2_TOKENS,
 };
 use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
@@ -704,6 +704,39 @@ fn evict_idle_cached_slots_for_pages(
     }
 }
 
+/// Physical KV pages a prompt needs beyond what it can share. A fork shares the pages of its
+/// `ram_matched` tokens; an L2 capsule of `l2_len` tokens needs fresh pages for all of them.
+fn prompt_pages_needed(
+    prompt_len: usize,
+    ram_matched: usize,
+    l2_len: Option<usize>,
+    kv_sequences: usize,
+) -> usize {
+    let restored_pages = l2_len.map_or(0, |n| n.div_ceil(PAGE_TOKENS));
+    let covered = l2_len.unwrap_or(ram_matched);
+    let new_pages = prompt_len.saturating_sub(covered).div_ceil(PAGE_TOKENS);
+    (restored_pages + new_pages) * kv_sequences + 4
+}
+
+/// Restore the L2 capsule `hit` into `slot` and return its token count. On `None` the capsule was
+/// unusable and `slot` may have been reset: fork from RAM or prefill instead.
+fn restore_l2_capsule(
+    engine: &mut ChonkEngine,
+    l2_index: &mut L2PrefixIndex,
+    metrics: &SchedulerMetrics,
+    batch_prime_slot: &mut HashMap<String, usize>,
+    slot: usize,
+    hit: &L2IndexEntry,
+) -> Option<usize> {
+    let loaded = l2_index.load(hit);
+    metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
+    let (meta, payload) = loaded?;
+    let restored = engine.import_slot_from_l2(slot, &meta, &payload).ok()?;
+    batch_prime_slot.retain(|_, &mut s| s != slot);
+    metrics.l2_hits.fetch_add(1, Ordering::Relaxed);
+    Some(restored)
+}
+
 /// Append newly committed trunk tokens to `token_history[slot]` so `token_history[slot].len()`
 /// stays strictly synchronized with `trunk_seq[slot].seq_len`.
 fn append_committed_history(
@@ -915,6 +948,7 @@ fn run_live_engine_loop(
                 Some(cmd) => handle_live_cmd(
                     cmd,
                     &mut engine,
+                    &mut l2_index,
                     &mut pending,
                     &active,
                     &mut batch_prime_slot,
@@ -933,6 +967,7 @@ fn run_live_engine_loop(
             handle_live_cmd(
                 cmd,
                 &mut engine,
+                &mut l2_index,
                 &mut pending,
                 &active,
                 &mut batch_prime_slot,
@@ -1055,16 +1090,12 @@ fn run_live_engine_loop(
                     None
                 };
                 let mtp_mult = 1 + usize::from(engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp());
-                let need_pages = if let Some(ref hit) = l2_hit {
-                    let l2_pages = hit.prompt_tokens.len().div_ceil(PAGE_TOKENS);
-                    let delta_pages = prompt_len
-                        .saturating_sub(hit.prompt_tokens.len())
-                        .div_ceil(PAGE_TOKENS);
-                    (l2_pages + delta_pages) * mtp_mult + 4
-                } else {
-                    let delta_pages = prompt_len.saturating_sub(ram_matched).div_ceil(PAGE_TOKENS);
-                    delta_pages * mtp_mult + 4
-                };
+                let need_pages = prompt_pages_needed(
+                    prompt_len,
+                    ram_matched,
+                    l2_hit.as_ref().map(|e| e.prompt_tokens.len()),
+                    mtp_mult,
+                );
                 evict_idle_cached_slots_for_pages(
                     &mut engine,
                     &active,
@@ -1073,25 +1104,18 @@ fn run_live_engine_loop(
                     &keep,
                     need_pages,
                 );
-                let mut restored_l2 = false;
-                if let Some(ref hit) = l2_hit {
-                    match read_capsule_file(&hit.path) {
-                        Ok((meta, payload)) => {
-                            if let Ok(restored) = engine.import_slot_from_l2(slot, &meta, &payload) {
-                                batch_prime_slot.retain(|_, &mut s| s != slot);
-                                cached = restored;
-                                restored_l2 = true;
-                                metrics.l2_hits.fetch_add(1, Ordering::Relaxed);
-                            }
-                        }
-                        Err(_) => {
-                            // Self-heal stale in-memory entry if the capsule was removed externally.
-                            l2_index.remove_key(&hit.key);
-                            metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
-                        }
-                    }
-                }
-                if !restored_l2 {
+                let restored_l2 = l2_hit.and_then(|hit| {
+                    restore_l2_capsule(
+                        &mut engine,
+                        &mut l2_index,
+                        &metrics,
+                        &mut batch_prime_slot,
+                        slot,
+                        &hit,
+                    )
+                });
+                cached = restored_l2.unwrap_or(0);
+                if restored_l2.is_none() {
                     if let Some((src, matched)) = fork_src {
                         if matched == engine.state.mgr.trunk_seq[src].seq_len {
                             if src == slot {
@@ -2838,6 +2862,7 @@ fn run_live_engine_loop(
 fn handle_live_cmd(
     cmd: SchedulerCmd,
     engine: &mut ChonkEngine,
+    l2_index: &mut L2PrefixIndex,
     pending: &mut Vec<ScheduledRequest>,
     active: &[ActiveLane],
     batch_prime_slot: &mut HashMap<String, usize>,
@@ -2886,11 +2911,12 @@ fn handle_live_cmd(
                 if let Some((src, _)) = best_src {
                     keep.push(src);
                 }
-                let matched_est = best_src.map_or(0, |(_, m)| m);
-                let delta_pages = prompt_tokens
-                    .len()
-                    .saturating_sub(matched_est)
-                    .div_ceil(PAGE_TOKENS);
+                let ram_matched = best_src.map_or(0, |(_, m)| m);
+                // Lanes evaluate their own last token, so a prime needs no logits and a capsule of
+                // the whole prefix leaves nothing to prefill.
+                let l2_hit = l2_index
+                    .find_longest_prefix_or_exact(&engine.model_l2_signature(), &prompt_tokens)
+                    .filter(|e| e.prompt_tokens.len() > ram_matched);
                 let mtp_mult = 1 + usize::from(engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp());
                 evict_idle_cached_slots_for_pages(
                     engine,
@@ -2898,10 +2924,20 @@ fn handle_live_cmd(
                     pending,
                     batch_prime_slot,
                     &keep,
-                    delta_pages * mtp_mult + 4,
+                    prompt_pages_needed(
+                        prompt_tokens.len(),
+                        ram_matched,
+                        l2_hit.as_ref().map(|e| e.prompt_tokens.len()),
+                        mtp_mult,
+                    ),
                 );
                 let mut cached = 0usize;
-                if let Some((src, matched)) = best_src {
+                let restored_l2 = l2_hit.and_then(|hit| {
+                    restore_l2_capsule(engine, l2_index, metrics, batch_prime_slot, slot, &hit)
+                });
+                if let Some(restored) = restored_l2 {
+                    cached = restored;
+                } else if let Some((src, matched)) = best_src {
                     if matched == engine.state.mgr.trunk_seq[src].seq_len {
                         if src == slot {
                             cached = matched;
@@ -3572,6 +3608,61 @@ mod prefill_tests {
             Ok(())
         }).unwrap();
         assert_eq!(ranges, [(7, end), (end, end + 2)]);
+    }
+
+    #[test]
+    fn prime_restored_in_full_runs_no_chunk_but_still_notices_a_hang_up() {
+        let none = |_, _| -> Result<()> { panic!("dispatched") };
+        prefill_chunks(7_000, 7_000, || false, none).unwrap();
+        assert!(prefill_chunks(7_000, 7_000, || true, none).is_err());
+    }
+
+    #[test]
+    fn hang_up_after_a_restore_leaves_nothing_reusable() {
+        let mut mgr = SlotPageManager::new(2, 4096, 128);
+        let prefix: Vec<u32> = (0..2_000).collect();
+        let next: Vec<u32> = (0..3_000).collect();
+        // What `import_slot_from_l2` leaves behind for a 1,000-token capsule.
+        mgr.prepare_append_trunk_bounded(0, 1_000).unwrap();
+        mgr.trunk_seq[0].seq_len = 1_000;
+        mgr.token_history[0] = prefix[..1_000].to_vec();
+        assert_eq!(mgr.find_best_prefix_slot(&next), Some((0, 1_000)));
+
+        let mut chunks = 0;
+        let left = std::cell::Cell::new(false);
+        let res = prefill_chunks(1_000, prefix.len(), || left.get(), |pos, end| {
+            mgr.prepare_append_trunk_bounded(0, end - pos)?;
+            mgr.trunk_seq[0].seq_len = end;
+            chunks += 1;
+            left.set(true); // Client leaves during the first chunk after the restore.
+            Ok(())
+        });
+        assert!(res.is_err());
+        assert_eq!(chunks, 1);
+        // Half a prefix is not offered even before the slot is reset, and the reset frees it all.
+        assert_eq!(mgr.find_best_prefix_slot(&next), None);
+        mgr.reset_slot(0);
+        assert_eq!(mgr.find_best_prefix_slot(&next), None);
+        assert_eq!(mgr.pool.used_pages(), 0);
+    }
+
+    #[test]
+    fn page_estimate_counts_every_restored_page() {
+        // 6,400 = 100 pages, 7,000 - 6,400 = 600 tokens = 10 pages.
+        assert_eq!(prompt_pages_needed(7_000, 0, None, 1), 110 + 4);
+        assert_eq!(prompt_pages_needed(7_000, 6_400, None, 1), 10 + 4); // fork shares 100 pages
+        assert_eq!(prompt_pages_needed(7_000, 640, Some(6_400), 1), 110 + 4); // restore shares none
+        assert_eq!(prompt_pages_needed(7_000, 0, Some(7_000), 2), 110 * 2 + 4); // exact, MTP pages
+
+        // Slot 1 is idle and holds most of a tight pool. The estimate has to push it out for a
+        // capsule that covers the whole prompt, although nothing is left to prefill.
+        let mut mgr = SlotPageManager::new(2, 8_192, 128);
+        mgr.prepare_append_trunk_bounded(1, 6_400).unwrap();
+        mgr.trunk_seq[1].seq_len = 6_400;
+        assert!(mgr.prepare_append_trunk_bounded(0, 7_000).is_err());
+        let need = prompt_pages_needed(7_000, 0, Some(7_000), 1);
+        assert_eq!(mgr.evict_idle_for_pages(&[], &[], &[0], need), [1]);
+        mgr.prepare_append_trunk_bounded(0, 7_000).unwrap();
     }
 
     #[test]
