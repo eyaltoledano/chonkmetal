@@ -34,7 +34,8 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - Per-lane SGMV LoRA on KV-invariant projections (`linear_attn.o_proj`, `self_attn.o_proj`, `mlp.shared_experts.{w1,w2}`, `mlp.routed_expert_up_proj`) with simultaneous multi-adapter weighted blends across concurrent `/v1/fork_batch` lanes plus phase-gated `think_lora_scale`
   - Includes standalone pure-MLX 2-stage trainer (`tools/train_nano_lora.py`) that streams frozen prefix layers at `~5.4 GiB` peak RSS and trains tail layers with vectorized Schur-block WY GDP-H3 + native differentiable `mx.gather_qmm(..., mode="mxfp4")` + top-32 KL-to-base anchoring at `~16.2 GiB` peak RSS
 - **Pure-Rust Mistral v15 Tekken Tokenizer & Protocol**:
-  - Native `tekken.json` BPE tokenizer (262,144 vocab, 1,000 control/special tokens)
+  - Native `tekken.json` BPE tokenizer (262,144 vocab, 1,000 control/special tokens), near-linear on long unbroken runs of digits, spaces or letters
+  - Prompts with more than 4 KB of text are encoded off the async workers, at most 4 at a time, so `/health` and live streams keep moving. A request whose client leaves while it waits is never encoded; one already being encoded runs to the end
   - Mistral v15 turn sanitization, hard `[THINK]` / `[/THINK]` budget enforcement, and structured `[TOOL_CALLS]` parsing resilient to tool markers inside code blocks
 - **Standalone OpenAI + `para-core` HTTP Contract**:
   - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE + instant cancel + non-streaming), `/v1/fork_batch`, `/v1/fork_batch/continue`, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters`, `/v1/adapters/reload`, `/metrics`, `/v1/kv-cache`, `/config/*`, plus constant-time Bearer / `x-api-key` auth
@@ -85,6 +86,7 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/safetensors.rs` | Zero-copy `memmap2` sharded safetensors reader & Metal page-aligned `wrap_no_copy` |
 | `src/weights.rs` | NemoChonk MLX weight loader + bit-exact MXFP4 (E2M1/UE8M0) & affine Q4/Q6/Q8 g64 CPU reference dequantizers |
 | `src/tekken.rs` | Pure-Rust Mistral Tekken v15 BPE tokenizer & incremental UTF-8 streaming decoder |
+| `src/encode_pool.rs` | Bounded pool that runs large prompt encodes off the async workers |
 | `src/chat_protocol.rs` | Mistral v15 turn sanitizer, prompt renderer, `[THINK]` budget state machine, `[TOOL_CALLS]` parser |
 | `src/speculate.rs` | 16-node `SpecTree`, lossless greedy + `T > 0` tree/chain/Leviathan verifiers, CPU reference Tree-GDP / Tree-DSA / Coalesced MXFP4 MoE |
 | `src/drafter.rs` | Hot-reloadable learned drafter state + `TraceRecorder` ring buffer & JSONL logger |
