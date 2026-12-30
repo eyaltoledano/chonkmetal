@@ -38,6 +38,7 @@ use crate::model::{
     adaptive_solo_mtp_depth, mtp_depth_for_concurrency, next_solo_mtp_depth, prefill_chunk_size,
     sample_from_logits, ChonkEngine, SampleParams,
 };
+use crate::residency::GpuResidency;
 use crate::speculate::{
     verify_chain_stochastic, verify_tree_greedy, verify_tree_stochastic, StaticCodingTrie,
     MAX_SUFFIX_DRAFT, MAX_TREE_NODES, MAX_VERIFY_T,
@@ -99,6 +100,13 @@ pub enum SchedulerCmd {
     },
 }
 
+impl SchedulerCmd {
+    /// Whether this runs the model. Polling the prefix list must not extend the memory hold.
+    fn runs_inference(&self) -> bool {
+        matches!(self, Self::Submit(_) | Self::PrimePrefix { .. })
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CachedPrefixInfo {
     pub slot: usize,
@@ -142,6 +150,7 @@ pub struct SchedulerMetrics {
     pub last_fork_ms: Mutex<f64>,
     pub last_live: Mutex<LiveSchedulerMetrics>,
     pub drafter_adapter: Mutex<Option<DrafterAdapterInfo>>,
+    pub gpu_residency: Option<Arc<GpuResidency>>,
 }
 
 impl SchedulerMetrics {
@@ -206,6 +215,7 @@ impl SchedulerMetrics {
             "last": last,
             "live": live,
             "drafter_adapter": self.drafter_adapter.lock().unwrap().clone(),
+            "gpu_residency": self.gpu_residency.as_ref().map(|r| r.snapshot()),
             "speculative": {
                 "neural": neural,
                 "tree": tree,
@@ -270,7 +280,10 @@ impl SchedulerHandle {
                 resolved_replay_dir.display()
             );
         }
-        let metrics = Arc::new(SchedulerMetrics::default());
+        let metrics = Arc::new(SchedulerMetrics {
+            gpu_residency: engine.ctx.residency().cloned(),
+            ..Default::default()
+        });
         *metrics.drafter_adapter.lock().unwrap() = initial_adapter_info;
         let (cmd_tx, cmd_rx) = tokio_mpsc::unbounded_channel();
 
@@ -847,6 +860,9 @@ fn run_live_engine_loop(
     tree_spec_active: bool,
     static_trie: Option<Arc<StaticCodingTrie>>,
 ) {
+    let residency = engine.ctx.residency().cloned();
+    // Some while there is inference to do; dropped on idle, which starts the hold window.
+    let mut gpu_work = residency.as_ref().map(|r| r.begin_work());
     let mut pending: Vec<ScheduledRequest> = Vec::new();
     let mut active: Vec<ActiveLane> = Vec::new();
     let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
@@ -910,26 +926,19 @@ fn run_live_engine_loop(
     }
 
     loop {
-        if active.is_empty() && pending.is_empty() {
+        let mut next_cmd = if active.is_empty() && pending.is_empty() {
+            gpu_work = None;
             match cmd_rx.blocking_recv() {
-                Some(cmd) => handle_live_cmd(
-                    cmd,
-                    &mut engine,
-                    &mut pending,
-                    &active,
-                    &mut batch_prime_slot,
-                    last_prompt_cache_slot,
-                    &mut session_suffix_segs,
-                    &mut session_suffix_total,
-                    &metrics,
-                    &catalog,
-                    &drafter,
-                    max_slots,
-                ),
+                Some(cmd) => Some(cmd),
                 None => break,
             }
-        }
-        while let Ok(cmd) = cmd_rx.try_recv() {
+        } else {
+            cmd_rx.try_recv().ok()
+        };
+        while let Some(cmd) = next_cmd {
+            if gpu_work.is_none() && cmd.runs_inference() {
+                gpu_work = residency.as_ref().map(|r| r.begin_work());
+            }
             handle_live_cmd(
                 cmd,
                 &mut engine,
@@ -944,6 +953,7 @@ fn run_live_engine_loop(
                 &drafter,
                 max_slots,
             );
+            next_cmd = cmd_rx.try_recv().ok();
         }
 
         // Instant SSE disconnect cancellation — immediately reclaim trunk + MTP physical KV pages
