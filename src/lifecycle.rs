@@ -199,7 +199,10 @@ pub struct InterleaveConfig {
 }
 
 pub const DEFAULT_MIN_ROWS: usize = 256;
-pub const DEFAULT_MAX_STALL_MS: f64 = 400.0;
+/// Room for 512-token chunks on an M4 Max, which cost about as much per token as full 1024-token
+/// ones. A lower limit falls back to 256-token chunks at about 1.4x the cost per token; a higher one
+/// only makes the pauses longer.
+pub const DEFAULT_MAX_STALL_MS: f64 = 700.0;
 pub const DEFAULT_DECODE_SHARE: f64 = 0.25;
 /// The oldest prompt gets at least one of every `1 + MAX_BYPASS` chunks, however many shorter
 /// prompts keep arriving.
@@ -684,6 +687,48 @@ mod tests {
         let old_ttft = old.first_token_at[0].unwrap();
         assert!((old_ttft - solo_ms(30_000, 1.0)).abs() < 1e-6, "opt-out runs to completion");
         assert_eq!(old.decode_ends.len(), 1, "opt-out decodes nothing meanwhile");
+    }
+
+    /// Chunk sizes and longest hold for a 31K prompt next to three streams, at the chunk costs
+    /// measured on an M4 Max.
+    fn m4_max_run(max_stall_ms: f64) -> (Vec<usize>, f64) {
+        let ms = |rows: usize| match rows {
+            0..=256 => 1.25 * rows as f64,
+            _ => 0.92 * rows as f64,
+        };
+        let cfg = InterleaveConfig { max_stall_ms, ..InterleaveConfig::new(1024) };
+        let mut p = Interleaver::new(cfg);
+        let (mut left, mut sizes, mut held, mut longest) = (31_093, Vec::new(), 0.0, 0.0f64);
+        while left > 0 {
+            match p.next(3, &[JobView { remaining: left, to_stop: left }]) {
+                Step::Prefill { job, max_rows } => {
+                    let rows = max_rows.min(left);
+                    p.on_prefill(job, rows, ms(rows), ms(rows));
+                    held += ms(rows);
+                    longest = longest.max(held);
+                    left -= rows;
+                    sizes.push(rows);
+                }
+                Step::Decode => {
+                    p.on_decode(42.0);
+                    held = 0.0;
+                }
+                Step::Idle => unreachable!(),
+            }
+        }
+        (sizes, longest)
+    }
+
+    #[test]
+    fn default_limit_is_long_enough_for_512_token_chunks_and_no_longer() {
+        let (sizes, longest) = m4_max_run(DEFAULT_MAX_STALL_MS);
+        let big = sizes.iter().filter(|&&r| r == 512).count();
+        assert!(big * 512 > 31_093 * 9 / 10, "mostly 512-token chunks: {sizes:?}");
+        assert!(sizes.iter().all(|&r| r <= 512));
+        assert!(longest <= DEFAULT_MAX_STALL_MS, "held {longest}");
+        // 512 tokens are only tried once two 256-token chunks would fit.
+        let (sizes, _) = m4_max_run(600.0);
+        assert!(sizes.iter().all(|&r| r <= 256), "{sizes:?}");
     }
 
     #[test]
