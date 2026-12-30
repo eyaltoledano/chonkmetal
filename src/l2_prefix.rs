@@ -280,6 +280,16 @@ impl L2PrefixIndex {
         self.entries.remove(key);
     }
 
+    /// Mark a capsule as just used, so `prune_lru` removes idle capsules first.
+    pub fn touch(&self, key: &str) {
+        if let Some(e) = self.entries.get(key) {
+            let _ = fs::File::options()
+                .append(true)
+                .open(&e.path)
+                .and_then(|f| f.set_modified(SystemTime::now()));
+        }
+    }
+
     pub fn has_exact(&self, model_sig: &str, prompt_tokens: &[u32]) -> bool {
         if !self.enabled {
             return false;
@@ -503,6 +513,25 @@ mod tests {
         assert_eq!(idx.find_longest_prefix(&a, &query).unwrap().prompt_tokens.len(), 900);
         assert_eq!(idx.find_longest_prefix("m", &query).unwrap().prompt_tokens.len(), 700);
         assert!(idx.find_longest_prefix(&b, &query).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_used_capsule_outlives_an_idle_newer_one() {
+        let dir = std::env::temp_dir().join(format!("chonk_l2_touch_{}", uuid::Uuid::new_v4()));
+        let mut idx = L2PrefixIndex::open(dir.clone(), 1 << 20, true);
+        let toks: Vec<u32> = (0..2000).collect();
+        let used = save(&mut idx, "m", &toks[..600]);
+        let idle = save(&mut idx, "m", &toks[..700]);
+        for (key, age_s) in [(&used, 200), (&idle, 100)] {
+            let f = fs::File::options().append(true).open(&idx.entries[key].path).unwrap();
+            f.set_modified(SystemTime::now() - std::time::Duration::from_secs(age_s)).unwrap();
+        }
+        idx.touch(&used);
+        idx.touch("unknown key is ignored");
+        idx.max_bytes = idx.entries.values().map(|e| e.file_bytes).sum::<u64>() - 1;
+        idx.prune_lru();
+        assert!(idx.entries.contains_key(&used) && !idx.entries.contains_key(&idle));
         let _ = fs::remove_dir_all(&dir);
     }
 }

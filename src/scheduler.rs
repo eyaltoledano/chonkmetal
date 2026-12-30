@@ -1172,6 +1172,7 @@ fn run_live_engine_loop(
                                 batch_prime_slot.retain(|_, &mut s| s != slot);
                                 cached = restored;
                                 restored_l2 = true;
+                                l2_index.touch(&hit.key);
                                 metrics.l2_hits.fetch_add(1, Ordering::Relaxed);
                             }
                         }
