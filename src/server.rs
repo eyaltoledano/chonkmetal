@@ -199,6 +199,7 @@ impl ParaBackend for ChonkBackend {
             "tree_nodes": MAX_TREE_NODES,
             "max_suffix_draft": MAX_SUFFIX_DRAFT,
             "coalesced_mxfp4_moe": true,
+            "ane_prefill": self.scheduler.ane_status.to_json(),
             "mtp_adaptive_policy": {
                 "lanes_1": mtp_depth_for_concurrency(1, self.scheduler.max_mtp_depth),
                 "lanes_2": mtp_depth_for_concurrency(2, self.scheduler.max_mtp_depth),

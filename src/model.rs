@@ -8,7 +8,7 @@ use bytemuck::{Pod, Zeroable};
 
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
 
-use crate::ane::{AnePrefillEngine, ANE_MAX_ROWS, OP_DENSE_W1, OP_DSA_QKV, OP_GDP_IN};
+use crate::ane::{AneEvent, AnePrefillEngine, AneStatus, ANE_MAX_ROWS, OP_DENSE_W1, OP_DSA_QKV, OP_GDP_IN};
 use crate::config::{NemoChonkConfig, RenormStrategy, RouterBiasSpace};
 use crate::dflash2::{DFlash2Drafter, Df2GatherArgs, DF2_ABSORB_CHUNK};
 use crate::lora::{LoraRegistry, LoraTarget};
@@ -1165,6 +1165,7 @@ pub struct ChonkEngine {
     pub loras: LoraRegistry,
     pub mtp_lm_head_short: Option<ShortlistLmHead>,
     pub ane: Option<AnePrefillEngine>,
+    pub ane_status: AneStatus,
     pub dflash2: Option<DFlash2Drafter>,
     ws: Workspace,
     pending_cmd: Option<CommandBuf>,
@@ -1206,7 +1207,8 @@ impl ChonkEngine {
             Some(dir) => LoraRegistry::load_dir(&ctx, &weights.config, dir, max_m)?,
             None => LoraRegistry::empty(&ctx, None, max_m)?,
         };
-        let ane = AnePrefillEngine::new(&ctx, &weights);
+        let ane_status = AneStatus::default();
+        let ane = AnePrefillEngine::new(&ctx, &weights, &ane_status);
         let ws = Workspace::new(
             &ctx,
             &weights.config,
@@ -1222,6 +1224,7 @@ impl ChonkEngine {
             loras,
             mtp_lm_head_short: None,
             ane,
+            ane_status,
             dflash2: None,
             ws,
             pending_cmd: None,
@@ -5008,11 +5011,14 @@ impl ChonkEngine {
             mtp_intra,
             mtp_pos0,
         );
-        if !ane.failed() {
-            self.ane = Some(ane);
-        } else {
-            eprintln!("[chonkmetal-ane] ANE runtime failure detected; falling back to GPU-only prefill");
+        if let Some(reason) = ane.failure() {
+            // A failed evaluation still signals its event so the GPU does not hang, which means this
+            // chunk read rows the ANE never wrote. Fail the request instead of returning them.
+            let err = anyhow::anyhow!("ANE prefill failed ({reason}); later requests use the GPU");
+            self.ane_status.apply(AneEvent::RuntimeFailed(reason));
+            return Err(err);
         }
+        self.ane = Some(ane);
         res
     }
 

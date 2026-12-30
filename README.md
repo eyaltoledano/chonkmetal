@@ -14,7 +14,7 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - **3-stream Wide Residual hyper-connections** (`read_weight = sigmoid`, `write_weight = 2*sigmoid`, diagonal `retain_weight = 1 - max_forget * sigmoid(-x)`) with fused `wide_res_read_rmsnorm_dual`
   - **Expert-Coalesced Native MXFP4 `switch_mlp` kernels** with GPU bucketing (`moe_coalesce_experts` + indirect dispatch), zero-spill `template<CNT>` coalesced decode tiles (`M <= 12`, 0 B SRAM, 0 barriers, up to `494 GB/s`), register E2M1 LUT + UE8M0 scaling, and deterministic FP32 top-k reduction + RMSNorm
   - **Fused GDP Megakernel + ReplaySSM + Cooperative Split-K Tree DSA + Mixer/MoE Overlap**: single-dispatch `gdp_fused_core_decode` (`17 KB` SMEM, zero intermediate device bounces, bit-exact `0.000000` layer parity), read-only `ReplaySSM` during verify (`-96` barriers and `11x` less snapshot HBM), cooperative 4-row SRAM Split-K tree attention (`dsa_paged_attention_tree_split_r4` + merge), and Shortcut LatentMoE overlapped directly with GDP and DSA mixers
-  - **Apple Neural Engine (`_ANEClient`) Prefill Acceleration + Idle Boot Warmup**: 1-Phase Shortcut-MoE ANE prefill engine (`IOSurface` + `MTLSharedEvent` overlap across all 40 layers, zero weight changes), automatic `1024+256`-token idle boot prefill warmup (`~2.0s` right after HTTP bind, toggleable via `CHONKMETAL_WARMUP_PREFILL=0`), unlimited-`M` `moe_coalesce_experts` prefill bucketing, register-resident-Q `BK=32` MQA, `simdgroup_matrix` (`steel64x64` at `M >= 48` / `quad_steel64x64`) GEMMs, and `32x32` tiled Lightning Indexer
+  - **Apple Neural Engine (`_ANEClient`) Prefill Acceleration + Idle Boot Warmup**: 1-Phase Shortcut-MoE ANE prefill engine (`IOSurface` + `MTLSharedEvent` overlap across all 40 layers, zero weight changes), automatic `1024+256`-token idle boot prefill warmup (`~2.0s` right after HTTP bind, toggleable via `CHONKMETAL_WARMUP_PREFILL=0`), stale compiled-program recovery with the live state in `/health` (`ane_prefill`), unlimited-`M` `moe_coalesce_experts` prefill bucketing, register-resident-Q `BK=32` MQA, `simdgroup_matrix` (`steel64x64` at `M >= 48` / `quad_steel64x64`) GEMMs, and `32x32` tiled Lightning Indexer
   - **Full Speculative Acceptance Stack**:
     - Native MTP prompt priming and lossless multi-step verification (greedy and stochastic) with fused 1-CB async commit + MTP KV prime (`2` Metal CBs/round, `commandBufferWithUnretainedReferences`)
     - Native pure-Rust Metal 3.2 `DFlash2` + `Tree-DFlash2` 5-layer block-diffusion drafter (`--drafter <DIR>`) with target block-readout tap absorption (`[0, 10, 19, 29, 39]`), 4-row cooperative-tile ring GQA attention with `4096` default global window (`4x` less Layer-4 KV HBM & `+14% to +19%` faster 23K to 45K decode at zero acceptance loss; overridable up to `16384` via `CHONKMETAL_DF2_GLOBAL_WINDOW`), GPU `CandidateSelector` tree walk (`up to 16 nodes`), single-pass batched multi-lane DFlash2 draft + absorb (`B = 2..=4`, `M = B * 16`, up to `173.5 tok/s` bit-exact), automatic MTP prefill/KV skip when active, and exact greedy/stochastic verification (`0` parity mismatches)
@@ -92,7 +92,7 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/dflash2_replay.rs` | Opt-in bounded circular `.df2span` tap replay recorder (`--replay-dir` / `POST /config/dflash-record`, per-request `record_dflash` isolation) |
 | `tools/train_dflash2_lora.py` | Zero-95B-RAM local Apple Silicon MLX rank-16 KL-anchored KV-invariant drafter LoRA trainer (`~4.4 GB` RSS) with whole-span holdout promotion gate |
 | `tools/train_nano_lora.py` | Standalone pure-MLX 2-stage low-RAM KV-invariant 95B Nano LoRA Instinct trainer (Schur-block WY GDP-H3 + native MXFP4 `gather_qmm`, `5.4 GiB` Stage-1 / `16.2 GiB` Stage-2 RSS) |
-| `build.rs` / `src/ane.rs` / `src/chonk_ane_bridge.{h,m}` | Native Apple Neural Engine (`_ANEClient` + `IOSurface` + `MTLSharedEvent`) 1-Phase Shortcut-MoE prefill bridge |
+| `build.rs` / `src/ane.rs` / `src/chonk_ane_bridge.{h,m}` | Native Apple Neural Engine (`_ANEClient` + `IOSurface` + `MTLSharedEvent`) 1-Phase Shortcut-MoE prefill bridge, `AneState` lifecycle |
 | `src/kernels.metal` | Complete Metal 3.2 MSL shader library (coalesced MXFP4 MoE, fused GDP + ReplaySSM, Split-K tree DSA, tiled Lightning Indexer, SGMV LoRA) |
 | `src/metal.rs` | `objc2-metal` 3.2 runtime, compute passes + indirect dispatch, hardware blit encoders, pipeline cache |
 | `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
@@ -101,6 +101,23 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
 | `src/server.rs` | `para-core::ParaBackend` implementation, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters/reload`, constant-time auth & redaction |
 | `src/main.rs` | CLI (`serve`, `inspect`, `generate`, `bench`, `parity`) |
+
+## Neural Engine Prefill Status
+
+The server also runs without the Neural Engine; long prompts then prefill more slowly. To see whether it is in use:
+
+```bash
+curl -s http://127.0.0.1:8080/health | jq .ane_prefill
+# {"state":"ready","detail":"cached program"}
+```
+
+`state` is `ready`, `disabled` (by `CHONKMETAL_NO_ANE`), `unsupported` (GPU generation or model), or `failed`, with the reason in `detail`. Anything but `ready` means GPU-only prefill and logs one `[chonkmetal-ane] prefill is GPU-only` line. If the Neural Engine fails during a request, that request returns an error and later ones use the GPU until the next restart.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CHONKMETAL_ANE_DIR` | `~/.cache/chonkmetal/ane` | Source of the compiled program. Falls back to the user temp dir if it is not writable. |
+| `CHONKMETAL_ANE_TIMEOUT_S` | `30` | Longest startup wait for the ANE service before going GPU-only |
+| `CHONKMETAL_NO_ANE` | unset | Set to turn the Neural Engine off |
 
 ## Build & Verification
 
