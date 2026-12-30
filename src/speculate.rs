@@ -154,6 +154,19 @@ pub struct TreeVerifyOutcome {
     pub emitted_tokens: Vec<u32>,
 }
 
+impl TreeVerifyOutcome {
+    /// Keep only the first `keep` accepted tokens, so that committing this outcome leaves nothing
+    /// after them in KV or recurrent state. The bonus token no longer follows and is not emitted.
+    pub fn truncate_accepted(&mut self, keep: usize) {
+        if keep < self.accepted_tokens.len() {
+            self.accepted_tokens.truncate(keep);
+            self.winning_path.truncate(1 + keep);
+            self.winning_leaf = self.winning_path[keep];
+            self.emitted_tokens.truncate(keep);
+        }
+    }
+}
+
 /// Compact cross-session static coding/tool-call n-gram trie (`CKTRIE01`, ~1.5 MB).
 ///
 /// Mined offline from training traces and loaded once into RAM for O(1) zero-neural
@@ -936,6 +949,17 @@ mod tests {
         let res_c = verify_tree_greedy(&tree, &target_argmax_c);
         assert_eq!(res_c.winning_path, vec![0]);
         assert_eq!(res_c.emitted_tokens, vec![777]);
+
+        // Truncation ends the path at the last kept node; keeping everything changes nothing.
+        let mut cut = res.clone();
+        cut.truncate_accepted(3);
+        assert_eq!(cut, res);
+        cut.truncate_accepted(1);
+        assert_eq!((cut.winning_path.as_slice(), cut.winning_leaf), (&[0, 1][..], 1));
+        assert_eq!((cut.accepted_tokens, cut.emitted_tokens), (vec![20], vec![20]));
+        let mut none = res.clone();
+        none.truncate_accepted(0);
+        assert_eq!((none.winning_path, none.winning_leaf), (vec![0], 0));
 
         // Case D: Stochastic tree verification preserves exact target distribution AND achieves optimal 0.80 acceptance!
         // 4-token vocab: target logits give known probabilities p = [0.1, 0.5, 0.3, 0.1]

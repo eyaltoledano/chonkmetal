@@ -97,6 +97,10 @@ enum Commands {
         /// Opt-in SafeHighK draft routing (`10/4/3/2` on draft rows, exact top-10 on anchor).
         #[arg(long, default_value_t = false)]
         turbo: bool,
+        /// Close `[THINK]` once the reasoning repeats a 10-token sequence for the third time, for
+        /// requests that do not set `think_repeat_close` themselves. Unproven for agent work.
+        #[arg(long, default_value_t = false)]
+        think_repeat_close: bool,
     },
     /// Pure-CPU checkpoint inspection (config, shards, MXFP4 experts, MTP, Tekken) — ZERO GPU calls!
     Inspect {
@@ -216,6 +220,7 @@ async fn main() -> Result<()> {
             mtp_shortlist,
             no_mtp_shortlist,
             turbo,
+            think_repeat_close,
         } => {
             if turbo && std::env::var_os("CHONKMETAL_SAFE_HIGH_K").is_none() {
                 std::env::set_var("CHONKMETAL_SAFE_HIGH_K", "10,4,3,2");
@@ -242,6 +247,7 @@ async fn main() -> Result<()> {
                 suffix_trie,
                 mtp_shortlist,
                 no_mtp_shortlist,
+                think_repeat_close,
             )
             .await
         }
@@ -431,6 +437,7 @@ async fn cmd_serve(
     suffix_trie: Option<PathBuf>,
     mtp_shortlist: Option<PathBuf>,
     no_mtp_shortlist: bool,
+    think_repeat_close: bool,
 ) -> Result<()> {
     let static_trie = match suffix_trie {
         Some(ref p) => {
@@ -525,13 +532,10 @@ async fn cmd_serve(
         replay_dir,
         static_trie,
     ));
-    let backend = Arc::new(ChonkBackend::new(
-        name,
-        max_tokens,
-        effort,
-        api_key.clone(),
-        sched,
-    ));
+    let backend = Arc::new(
+        ChonkBackend::new(name, max_tokens, effort, api_key.clone(), sched)
+            .with_think_repeat_close(think_repeat_close),
+    );
     let app = build_chonk_router(backend, api_key);
     let addr: SocketAddr = format!("{host}:{port}")
         .parse()

@@ -24,7 +24,7 @@ use para_core::{
 use serde_json::{json, Value};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
-use crate::chat_protocol::render_mistral_v15_prompt;
+use crate::chat_protocol::{render_mistral_v15_prompt, resolve_think_repeat_close};
 use crate::lora::MAX_BLEND_SLOTS;
 use crate::model::{mtp_depth_for_concurrency, SampleParams};
 use crate::scheduler::{prepare_prompt_and_budget, ScheduledRequest, SchedulerCmd, SchedulerHandle};
@@ -36,6 +36,7 @@ pub struct ChonkBackend {
     pub scheduler: Arc<SchedulerHandle>,
     default_effort: Mutex<ReasoningEffort>,
     think_lora_scale_bits: AtomicU32,
+    think_repeat_close: bool,
     api_key: Option<String>,
 }
 
@@ -53,8 +54,15 @@ impl ChonkBackend {
             scheduler,
             default_effort: Mutex::new(default_effort),
             think_lora_scale_bits: AtomicU32::new(1.0f32.to_bits()),
+            think_repeat_close: false,
             api_key,
         }
+    }
+
+    /// Close repeating reasoning for requests that do not say either way (off unless set).
+    pub fn with_think_repeat_close(mut self, enabled: bool) -> Self {
+        self.think_repeat_close = enabled;
+        self
     }
 
     pub fn current_effort(&self) -> ReasoningEffort {
@@ -187,6 +195,7 @@ impl ParaBackend for ChonkBackend {
             "max_blend_slots": MAX_BLEND_SLOTS,
             "think_lora_scale": self.current_think_lora_scale(),
             "reasoning_effort": self.current_effort().as_str(),
+            "think_repeat_close": self.think_repeat_close,
             "mtp_max_depth": self.scheduler.max_mtp_depth,
             "mtp_shortlist_vocab": self.scheduler.mtp_shortlist_vocab,
             "mtp_prompt_priming": true,
@@ -432,6 +441,11 @@ impl ParaBackend for ChonkBackend {
                     prompt_tokens,
                     max_tokens,
                     reasoning_budget,
+                    think_repeat_close: resolve_think_repeat_close(
+                        req.think_repeat_close,
+                        req.chat_template_kwargs.as_ref(),
+                        self.think_repeat_close,
+                    ),
                     preclosed_think,
                     allow_tools,
                     record_dflash,
@@ -575,6 +589,11 @@ impl ParaBackend for ChonkBackend {
                 prompt_tokens,
                 max_tokens,
                 reasoning_budget,
+                think_repeat_close: resolve_think_repeat_close(
+                    lane.think_repeat_close.or(req.think_repeat_close),
+                    None,
+                    self.think_repeat_close,
+                ),
                 preclosed_think,
                 allow_tools,
                 record_dflash,

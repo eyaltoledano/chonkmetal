@@ -122,6 +122,7 @@ done
      }' | jq '{finish: .choices[0].finish_reason, usage, timings}'
    ```
    **Pass criteria**: `usage.completion_tokens_details.reasoning_tokens <= 384`, `finish == "stop"`, complete code emitted outside `[THINK]`.
+   Repeat with `"think_repeat_close": true` added: a task whose reasoning never repeats must return the same text and token counts as without it.
 4. Verify 4-lane & 8-lane `/v1/fork_batch` with `x-q4-prefix: save` + `/v1/fork_batch/continue` + 4-way LoRA blend:
    ```bash
    curl -i -s http://127.0.0.1:29500/v1/fork_batch \

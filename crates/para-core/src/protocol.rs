@@ -216,6 +216,9 @@ pub struct ChatCompletionRequest {
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub max_thinking_tokens: Option<usize>,
+    /// Opt in to closing `[THINK]` when the reasoning repeats itself (`None` = server default).
+    #[serde(default)]
+    pub think_repeat_close: Option<bool>,
     #[serde(default)]
     pub max_completion_tokens: Option<usize>,
     #[serde(default)]
@@ -283,6 +286,9 @@ pub struct ForkLaneSpec {
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub max_thinking_tokens: Option<usize>,
+    /// Opt in to closing `[THINK]` when the reasoning repeats itself (`None` = server default).
+    #[serde(default)]
+    pub think_repeat_close: Option<bool>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]
@@ -342,6 +348,9 @@ pub struct ForkBatchRequest {
     pub max_tokens: Option<usize>,
     #[serde(default)]
     pub max_thinking_tokens: Option<usize>,
+    /// Opt in to closing `[THINK]` when the reasoning repeats itself (`None` = server default).
+    #[serde(default)]
+    pub think_repeat_close: Option<bool>,
     #[serde(default)]
     pub temperature: Option<f32>,
     #[serde(default)]

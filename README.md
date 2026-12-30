@@ -36,6 +36,7 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 - **Pure-Rust Mistral v15 Tekken Tokenizer & Protocol**:
   - Native `tekken.json` BPE tokenizer (262,144 vocab, 1,000 control/special tokens)
   - Mistral v15 turn sanitization, hard `[THINK]` / `[/THINK]` budget enforcement, and structured `[TOOL_CALLS]` parsing resilient to tool markers inside code blocks
+  - Opt-in `think_repeat_close`: ends `[THINK]` when the reasoning starts repeating itself (off by default, unproven for agent work, see [Limiting Reasoning](#limiting-reasoning))
 - **Standalone OpenAI + `para-core` HTTP Contract**:
   - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE + instant cancel + non-streaming), `/v1/fork_batch`, `/v1/fork_batch/continue`, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters`, `/v1/adapters/reload`, `/metrics`, `/v1/kv-cache`, `/config/*`, plus constant-time Bearer / `x-api-key` auth
 
@@ -85,7 +86,8 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/safetensors.rs` | Zero-copy `memmap2` sharded safetensors reader & Metal page-aligned `wrap_no_copy` |
 | `src/weights.rs` | NemoChonk MLX weight loader + bit-exact MXFP4 (E2M1/UE8M0) & affine Q4/Q6/Q8 g64 CPU reference dequantizers |
 | `src/tekken.rs` | Pure-Rust Mistral Tekken v15 BPE tokenizer & incremental UTF-8 streaming decoder |
-| `src/chat_protocol.rs` | Mistral v15 turn sanitizer, prompt renderer, `[THINK]` budget state machine, `[TOOL_CALLS]` parser |
+| `src/chat_protocol.rs` | Mistral v15 turn sanitizer, prompt renderer, `[THINK]` stream with reasoning limits, `[TOOL_CALLS]` parser |
+| `src/think_close.rs` | `[THINK]` lifecycle state machine, repeat detector, and the rule for stopping inside a speculative batch |
 | `src/speculate.rs` | 16-node `SpecTree`, lossless greedy + `T > 0` tree/chain/Leviathan verifiers, CPU reference Tree-GDP / Tree-DSA / Coalesced MXFP4 MoE |
 | `src/drafter.rs` | Hot-reloadable learned drafter state + `TraceRecorder` ring buffer & JSONL logger |
 | `src/dflash2.rs` / `src/dflash2.metal` | Native pure-Rust Metal 3.2 5-layer `DFlash2` + `Tree-DFlash2` drafter (`CandidateSelector` tree walk, `4096` ring GQA, batched multi-lane draft/absorb, in-place KV-invariant LoRA folding) |
@@ -130,6 +132,21 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
 ```
 
 Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. To run native MTP-3 without DFlash2, omit `--drafter` and add `--no-tree-spec`.
+
+## Limiting Reasoning
+
+Two per-request limits close `[THINK]` before the model does. Both are off unless set, and if both are set the first one reached wins.
+
+| Request field (or the same key in `chat_template_kwargs`) | Closes `[THINK]` when |
+| --- | --- |
+| `max_thinking_tokens` (`reasoning_budget_tokens` in `chat_template_kwargs`) | this many reasoning tokens have been produced |
+| `think_repeat_close: true` | the same run of 10 tokens appears for the third time |
+
+`/v1/fork_batch` accepts both fields on the batch and on each lane; the lane wins. `serve --think-repeat-close` turns the repeat limit on for requests that do not mention it, and `think_repeat_close: false` still turns it off for one request. `/health` reports the server default.
+
+Sightings may overlap, and runs that are under 12 characters once trimmed (indentation, blank lines, bit strings) are ignored. Runs are compared token by token, so a hash collision cannot close reasoning. Tracking stops at 131,072 distinct runs per lane (about 12 MB; about 1.5 MB at 16K tokens) and is freed when `[THINK]` closes.
+
+**Do not turn this on for agents without testing it.** On 28 single-turn tasks at temperature 0 the rule fired on 3. In a live run those 3 still passed with 2.8x fewer completion tokens (5,475 to 1,942), which is 1.28x fewer across all 28. That is one run per task, and 21 of the 25 tasks where it does not fire were checked by replaying saved output, not by a new run. On saved agent steps the rule often fired before the final command had been drafted (10 of the 15 steps where that could be checked), and the effect on agent results has not been measured.
 
 ## Local Adaptation: Drafter LoRA & Nano Instinct LoRA
 

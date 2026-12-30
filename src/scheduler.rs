@@ -44,6 +44,7 @@ use crate::speculate::{
 };
 use crate::state::{SlotPageManager, PAGE_TOKENS};
 use crate::tekken::TekkenTokenizer;
+use crate::think_close::{emit_accepted, CloseReason, Emitted};
 
 pub const PREFILL_CHUNK: usize = 512;
 
@@ -61,6 +62,7 @@ pub struct ScheduledRequest {
     pub prompt_tokens: Vec<u32>,
     pub max_tokens: usize,
     pub reasoning_budget: Option<usize>,
+    pub think_repeat_close: bool,
     pub preclosed_think: bool,
     pub allow_tools: bool,
     pub record_dflash: Option<bool>,
@@ -1308,7 +1310,8 @@ fn run_live_engine_loop(
                         req.reasoning_budget,
                         req.preclosed_think,
                         req.allow_tools,
-                    );
+                    )
+                    .with_repeat_close(req.think_repeat_close);
                     let tail_start = req.prompt_tokens.len().saturating_sub(16);
                     let mut lane = ActiveLane {
                         slot,
@@ -1827,7 +1830,7 @@ fn run_live_engine_loop(
                     let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; tree.num_nodes()];
                     match engine.forward_trunk_tree(lane.slot, &tree, &row_adps) {
                         Ok((base_pos, argmax_ids)) => {
-                            let outcome = if lane.req.sample.is_greedy() {
+                            let mut outcome = if lane.req.sample.is_greedy() {
                                 verify_tree_greedy(&tree, &argmax_ids)
                             } else {
                                 let rows: Vec<&[f32]> = (0..tree.num_nodes())
@@ -1841,6 +1844,12 @@ fn run_live_engine_loop(
                                 )
                             };
                             let prev_next_tok = lane.next_tok;
+                            // Emit before committing: a repeat close can land inside the path.
+                            let (keep, mut done) = emit_accepted(&outcome.accepted_tokens, |t| Emitted {
+                                done: lane.emit_token(&tok, t),
+                                close: lane.force_inject_think_end,
+                            });
+                            outcome.truncate_accepted(keep);
                             let _ = engine.commit_tree_verify(lane.slot, base_pos, &outcome);
                             append_committed_history(
                                 &mut engine.state.mgr,
@@ -1866,16 +1875,6 @@ fn run_live_engine_loop(
                                 );
                             }
 
-                            let mut done = false;
-                            for &dt in &outcome.accepted_tokens {
-                                if lane.force_inject_think_end {
-                                    break;
-                                }
-                                if lane.emit_token(&tok, dt) {
-                                    done = true;
-                                    break;
-                                }
-                            }
                             let final_bonus = if lane.force_inject_think_end {
                                 lane.force_inject_think_end = false;
                                 tok.special.think_end
@@ -2184,16 +2183,11 @@ fn run_live_engine_loop(
                             };
 
                             let prev_next_tok = lane.next_tok;
-                            let mut done = false;
-                            for &dt in &drafts[..accepted] {
-                                if lane.force_inject_think_end {
-                                    break;
-                                }
-                                if lane.emit_token(&tok, dt) {
-                                    done = true;
-                                    break;
-                                }
-                            }
+                            // A repeat close can land inside the batch: commit only up to it.
+                            let (accepted, mut done) = emit_accepted(&drafts[..accepted], |t| Emitted {
+                                done: lane.emit_token(&tok, t),
+                                close: lane.force_inject_think_end,
+                            });
                             let final_bonus = if lane.force_inject_think_end {
                                 lane.force_inject_think_end = false;
                                 tok.special.think_end
@@ -2724,7 +2718,8 @@ fn run_live_engine_loop(
         let mut eff_adps: Vec<Vec<(usize, f32)>> = Vec::with_capacity(cur_b);
         let mut base_positions: Vec<usize> = Vec::with_capacity(cur_b);
         for lane in &mut active {
-            if lane.force_inject_think_end {
+            // A repeat close feeds its trigger token first; `[/THINK]` replaces the sampled one below.
+            if lane.force_inject_think_end && lane.stream.close_reason() != Some(CloseReason::Repeat) {
                 lane.force_inject_think_end = false;
                 lane.next_tok = tok.special.think_end;
                 let _ = lane.stream.push_token(&tok, tok.special.think_end);
@@ -2772,7 +2767,9 @@ fn run_live_engine_loop(
                 }
                 let mut completed_indices = Vec::new();
                 for (bi, lane) in active.iter_mut().enumerate() {
-                    let chosen = if lane.req.sample.is_greedy() {
+                    let chosen = if std::mem::take(&mut lane.force_inject_think_end) {
+                        tok.special.think_end
+                    } else if lane.req.sample.is_greedy() {
                         argmax_ids[bi]
                     } else {
                         let counts: Vec<(u32, u32)> =
@@ -3339,7 +3336,8 @@ fn run_mock_cpu_loop(
                         req.reasoning_budget,
                         req.preclosed_think,
                         req.allow_tools,
-                    );
+                    )
+                    .with_repeat_close(req.think_repeat_close);
                     let mut generated = 0usize;
                     let mut finish_reason = "stop";
                     let mut force_close = false;

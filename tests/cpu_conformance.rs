@@ -1538,3 +1538,79 @@ async fn code_only_lanes_suppress_tool_calls_and_record_dflash_and_kv_cache_cont
     assert!(kv["l2_capsules"].is_u64(), "expected l2_capsules in /v1/kv-cache: {kv}");
     assert!(kv["l2_hits"].is_u64(), "expected l2_hits in /v1/kv-cache: {kv}");
 }
+
+/// `think_repeat_close` end to end over HTTP: off by default, on per request, per lane or per
+/// server, and always losing to a smaller explicit budget.
+#[tokio::test]
+async fn think_repeat_close_is_opt_in_per_request_and_per_server() {
+    // Ten two-token "hello world"s: 20 reasoning tokens. A 2-token loop closes at 10 + 2 * 2 = 14.
+    let script = Arc::new(|_: &ScheduledRequest, tok: &TekkenTokenizer| -> Vec<u32> {
+        let mut out = vec![tok.special.think];
+        out.extend(tok.encode_ordinary("hello world").repeat(10));
+        out.push(tok.special.think_end);
+        out.extend(tok.encode_ordinary("def"));
+        out.push(tok.special.eos);
+        out
+    });
+    let app = |server_default: bool| {
+        let tok = Arc::new(TekkenTokenizer::synthetic_v15());
+        let sched = Arc::new(SchedulerHandle::spawn_mock(
+            NemoChonkConfig::default(), tok, mock_catalog(), 4, 32768, 3, Some(script.clone()),
+        ));
+        let backend = ChonkBackend::new("m".into(), 1024, ReasoningEffort::Low, None, sched)
+            .with_think_repeat_close(server_default);
+        build_chonk_router(Arc::new(backend), None)
+    };
+    let post = |app: axum::Router, uri: &'static str, body: Value| async move {
+        let req = Request::builder()
+            .method(Method::POST)
+            .uri(uri)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let (status, _, body) = read_json(app.oneshot(req).await.unwrap()).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        body
+    };
+    let messages = json!([{"role": "user", "content": "go"}]);
+    let cases = [
+        (false, json!({}), 20),
+        (false, json!({"think_repeat_close": true}), 14),
+        (false, json!({"chat_template_kwargs": {"think_repeat_close": true}}), 14),
+        (false, json!({"think_repeat_close": true, "max_thinking_tokens": 5}), 5),
+        (false, json!({"think_repeat_close": true, "max_thinking_tokens": 19}), 14),
+        (true, json!({}), 14),
+        (true, json!({"think_repeat_close": false}), 20),
+    ];
+    for (server_default, extra, want) in cases {
+        let mut body = json!({"messages": messages, "stream": false});
+        body.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        let out = post(app(server_default), "/v1/chat/completions", body).await;
+        let got = &out["usage"]["completion_tokens_details"]["reasoning_tokens"];
+        assert_eq!(got, want, "server_default={server_default} {extra}");
+        let text = out["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(text.ends_with("def"), "{extra}: {text}");
+    }
+
+    let (_, _, health) = read_json(
+        app(true)
+            .oneshot(Request::builder().uri("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(health["think_repeat_close"], true);
+
+    // Fork lanes: a lane's own setting wins over the batch's.
+    let fork = json!({
+        "prefix_messages": messages,
+        "reasoning_effort": "low",
+        "think_repeat_close": true,
+        "lanes": [{"id": "a", "prompt": "x"}, {"id": "b", "prompt": "y", "think_repeat_close": false}]
+    });
+    let out = post(app(false), "/v1/fork_batch", fork).await;
+    let lens: Vec<usize> = out["lanes"].as_array().unwrap().iter()
+        .map(|l| l["reasoning_content"].as_str().or(l["reasoning"].as_str()).unwrap_or("").len())
+        .collect();
+    assert_eq!(lens, vec![7 * "hello world".len(), 10 * "hello world".len()], "{out}");
+}

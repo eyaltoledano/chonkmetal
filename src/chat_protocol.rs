@@ -5,6 +5,9 @@ use para_core::{RawChatMessage, ReasoningEffort};
 use serde_json::{json, Value};
 
 use crate::tekken::{IncrementalDecoder, TekkenTokenizer};
+use crate::think_close::{
+    CloseReason, Gram, RepeatDetector, ThinkEvent, ThinkPhase, REPEAT_MIN_CHARS,
+};
 
 /// Sanitized conversation message matching Mistral v15 strict alternation rules.
 #[derive(Debug, Clone, PartialEq)]
@@ -244,7 +247,7 @@ pub enum StreamTokenAction {
     Content(String),
     /// Buffering (tag boundary / incomplete UTF-8 / `[TOOL_CALLS]` capture).
     Buffered,
-    /// Reasoning budget exhausted while still inside `[THINK]`:
+    /// Reasoning budget exhausted, or reasoning repeating itself, while still inside `[THINK]`:
     /// caller MUST force-inject `tok.special.think_end` (`[/THINK]`) on the next decode step!
     ForceCloseThink,
 }
@@ -268,18 +271,20 @@ enum ToolCallStage {
 }
 
 /// Streaming Mistral v15 `[THINK]` / `[/THINK]` + `[TOOL_CALLS]` state machine with
-/// hard `reasoning_budget_tokens` / `max_thinking_tokens` enforcement.
+/// hard `reasoning_budget_tokens` / `max_thinking_tokens` enforcement and the opt-in
+/// `think_repeat_close` limit. Whichever limit is reached first closes `[THINK]`.
 pub struct ThinkBudgetStream {
     think_id: u32,
     think_end_id: u32,
     tool_calls_id: u32,
     args_id: u32,
     call_id_tok: u32,
-    in_think: bool,
-    think_closed: bool,
+    phase: ThinkPhase,
     allow_tools: bool,
     in_tool_calls: bool,
     budget: Option<usize>,
+    /// Present only while the request opted in and `[THINK]` can still be closed early.
+    repeat: Option<RepeatDetector>,
     pub reasoning_tokens: usize,
     pub content_tokens: usize,
     pub reasoning_text: String,
@@ -306,11 +311,11 @@ impl ThinkBudgetStream {
             tool_calls_id: tok.special.tool_calls,
             args_id: tok.special.args,
             call_id_tok: tok.special.call_id,
-            in_think: false,
-            think_closed: preclosed_think,
+            phase: if preclosed_think { ThinkPhase::Closed } else { ThinkPhase::NotStarted },
             allow_tools,
             in_tool_calls: false,
             budget,
+            repeat: None,
             reasoning_tokens: 0,
             content_tokens: 0,
             reasoning_text: String::new(),
@@ -319,6 +324,12 @@ impl ThinkBudgetStream {
             structured_calls: Vec::new(),
             dec: IncrementalDecoder::default(),
         }
+    }
+
+    /// Opt in to closing `[THINK]` when the reasoning repeats itself (see [`RepeatDetector`]).
+    pub fn with_repeat_close(mut self, enabled: bool) -> Self {
+        self.repeat = (enabled && self.phase != ThinkPhase::Closed).then(RepeatDetector::default);
+        self
     }
 
     fn push_structured_text(&mut self, piece: &str) {
@@ -332,23 +343,53 @@ impl ThinkBudgetStream {
     }
 
     pub fn is_in_think(&self) -> bool {
-        self.in_think
+        self.phase.is_in_think()
     }
 
-    /// Returns true if the reasoning token budget has been reached and `[/THINK]` must be forced.
+    /// Returns true if a limit has been reached and `[/THINK]` must be forced.
     pub fn should_force_close_think(&self) -> bool {
-        self.in_think
-            && !self.think_closed
-            && self.budget.is_some_and(|b| self.reasoning_tokens >= b)
+        self.close_reason().is_some()
+    }
+
+    /// The limit that is waiting for `[/THINK]`, if any.
+    pub fn close_reason(&self) -> Option<CloseReason> {
+        self.phase.close_reason()
+    }
+
+    /// Apply `event`, ignoring it where the lifecycle forbids it (e.g. a model that emits a second
+    /// `[THINK]` after closing the first).
+    fn advance_think(&mut self, event: ThinkEvent) {
+        if let Ok(next) = self.phase.next(event) {
+            self.phase = next;
+        }
+        if !matches!(self.phase, ThinkPhase::NotStarted | ThinkPhase::Open) {
+            self.repeat = None;
+        }
+    }
+
+    /// Request the close if the budget is used up or `token_id` (a reasoning token just counted)
+    /// completes a repeat. Returns whether a close is pending.
+    fn check_think_limits(&mut self, tok: &TekkenTokenizer, token_id: Option<u32>) -> bool {
+        if self.phase == ThinkPhase::Open {
+            if self.budget.is_some_and(|b| self.reasoning_tokens >= b) {
+                self.advance_think(ThinkEvent::Limit(CloseReason::Budget));
+            } else if let (Some(det), Some(id)) = (self.repeat.as_mut(), token_id) {
+                let is_text = |gram: &Gram| {
+                    tok.decode(gram, false).trim().chars().count() >= REPEAT_MIN_CHARS
+                };
+                if det.observe(id, is_text) {
+                    self.advance_think(ThinkEvent::Limit(CloseReason::Repeat));
+                }
+            }
+        }
+        self.should_force_close_think()
     }
 
     /// Process one generated token ID from the model.
     pub fn push_token(&mut self, tok: &TekkenTokenizer, token_id: u32) -> StreamTokenAction {
         if token_id == self.think_id {
-            if !self.think_closed {
-                self.in_think = true;
-            }
-            return if self.should_force_close_think() {
+            self.advance_think(ThinkEvent::Start);
+            return if self.check_think_limits(tok, None) {
                 StreamTokenAction::ForceCloseThink
             } else {
                 StreamTokenAction::Buffered
@@ -357,8 +398,7 @@ impl ThinkBudgetStream {
 
         if token_id == self.think_end_id {
             let tail = self.dec.flush();
-            self.in_think = false;
-            self.think_closed = true;
+            self.advance_think(ThinkEvent::End);
             if !tail.is_empty() {
                 self.reasoning_text.push_str(&tail);
                 return StreamTokenAction::Reasoning(tail);
@@ -377,14 +417,13 @@ impl ThinkBudgetStream {
                 if self.in_tool_calls {
                     self.raw_tool_text.push_str(&tail);
                     self.push_structured_text(&tail);
-                } else if self.in_think {
+                } else if self.is_in_think() {
                     self.reasoning_text.push_str(&tail);
                 } else {
                     self.visible_text.push_str(&tail);
                 }
             }
-            self.in_think = false;
-            self.think_closed = true;
+            self.advance_think(ThinkEvent::End);
             self.in_tool_calls = true;
             self.raw_tool_text.push_str("[TOOL_CALLS]");
             self.structured_calls.push(StructuredToolCall {
@@ -428,12 +467,12 @@ impl ThinkBudgetStream {
             .map(|b| self.dec.push_bytes(&b))
             .unwrap_or_default();
 
-        if self.in_think {
+        if self.is_in_think() {
             self.reasoning_tokens += 1;
             if !text.is_empty() {
                 self.reasoning_text.push_str(&text);
             }
-            if self.should_force_close_think() {
+            if self.check_think_limits(tok, Some(token_id)) {
                 return StreamTokenAction::ForceCloseThink;
             }
             if text.is_empty() {
@@ -459,7 +498,7 @@ impl ThinkBudgetStream {
             if self.in_tool_calls {
                 self.raw_tool_text.push_str(&tail);
                 self.push_structured_text(&tail);
-            } else if self.in_think {
+            } else if self.is_in_think() {
                 self.reasoning_text.push_str(&tail);
             } else {
                 self.visible_text.push_str(&tail);
@@ -779,6 +818,19 @@ pub fn resolve_reasoning_budget(
         .map(|n| n as usize)
 }
 
+/// Whether this request closes `[THINK]` when the reasoning repeats itself.
+/// The `think_repeat_close` field wins over `chat_template_kwargs.think_repeat_close`, which wins
+/// over the server default; either can turn it off on a server that defaults to on.
+pub fn resolve_think_repeat_close(
+    think_repeat_close: Option<bool>,
+    chat_template_kwargs: Option<&Value>,
+    server_default: bool,
+) -> bool {
+    think_repeat_close
+        .or_else(|| chat_template_kwargs?.get("think_repeat_close")?.as_bool())
+        .unwrap_or(server_default)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -872,6 +924,166 @@ mod tests {
         assert_eq!(vis, "hello");
         assert_eq!(reas, "hello world");
         assert!(tcs.is_none());
+    }
+
+    /// Reasoning whose third "hello world ... return the def" ends at the returned position,
+    /// followed by ten more reasoning tokens.
+    fn repeating_reasoning(tok: &TekkenTokenizer) -> (Vec<u32>, usize) {
+        let phrase = tok.encode_ordinary("hello world, return the def");
+        assert!(phrase.len() >= crate::think_close::REPEAT_GRAM_TOKENS);
+        let mut ids = Vec::new();
+        for lead in ["abc", "xyzzy", "qrstuv"] {
+            ids.extend(tok.encode_ordinary(lead));
+            ids.extend(&phrase);
+        }
+        // The first 10-token window of the phrase completes the third sighting.
+        let fire = ids.len() - phrase.len() + crate::think_close::REPEAT_GRAM_TOKENS;
+        ids.extend(tok.encode_ordinary("0123456789"));
+        (ids, fire)
+    }
+
+    /// Feed `[THINK]` then `ids`; return the 1-based reasoning token that forced the close.
+    fn forced_at(tok: &TekkenTokenizer, mut st: ThinkBudgetStream, ids: &[u32]) -> Option<usize> {
+        if st.push_token(tok, tok.special.think) == StreamTokenAction::ForceCloseThink {
+            return Some(0);
+        }
+        ids.iter()
+            .position(|&t| st.push_token(tok, t) == StreamTokenAction::ForceCloseThink)
+            .map(|i| i + 1)
+    }
+
+    #[test]
+    fn repeat_close_is_opt_in_and_the_first_limit_reached_wins() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        let (ids, fire) = repeating_reasoning(&tok);
+        let stream = |budget, repeat| {
+            ThinkBudgetStream::new(&tok, budget, false).with_repeat_close(repeat)
+        };
+        // Off: nothing is tracked and nothing fires; budgets behave as before.
+        assert!(stream(None, false).repeat.is_none());
+        assert_eq!(forced_at(&tok, ThinkBudgetStream::new(&tok, None, false), &ids), None);
+        assert_eq!(forced_at(&tok, stream(None, false), &ids), None);
+        assert_eq!(forced_at(&tok, stream(Some(fire + 3), false), &ids), Some(fire + 3));
+        // On: whichever of the two limits comes first.
+        assert_eq!(forced_at(&tok, stream(None, true), &ids), Some(fire));
+        assert_eq!(forced_at(&tok, stream(Some(fire + 1), true), &ids), Some(fire));
+        assert_eq!(forced_at(&tok, stream(Some(fire - 1), true), &ids), Some(fire - 1));
+        assert_eq!(forced_at(&tok, stream(Some(0), true), &ids), Some(0));
+        // Both on the same token: the explicit budget is the reason given.
+        let mut tie = stream(Some(fire), true);
+        tie.push_token(&tok, tok.special.think);
+        for &t in &ids[..fire] {
+            tie.push_token(&tok, t);
+        }
+        assert_eq!(tie.close_reason(), Some(CloseReason::Budget));
+    }
+
+    #[test]
+    fn repeat_close_ends_with_think_end_and_never_looks_at_the_answer() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        let (ids, fire) = repeating_reasoning(&tok);
+        let mut st = ThinkBudgetStream::new(&tok, None, false).with_repeat_close(true);
+        st.push_token(&tok, tok.special.think);
+        for &t in &ids[..fire] {
+            st.push_token(&tok, t);
+        }
+        assert_eq!(st.close_reason(), Some(CloseReason::Repeat));
+        assert!(st.is_in_think() && st.repeat.is_none(), "the table is freed once it has fired");
+        st.push_token(&tok, tok.special.think_end);
+        assert_eq!((st.is_in_think(), st.close_reason()), (false, None));
+        // A second [THINK] cannot reopen reasoning, and repeated answer text is just text.
+        assert_eq!(st.push_token(&tok, tok.special.think), StreamTokenAction::Buffered);
+        for _ in 0..3 {
+            for &t in &ids {
+                assert_ne!(st.push_token(&tok, t), StreamTokenAction::ForceCloseThink);
+            }
+        }
+        assert_eq!((st.reasoning_tokens, st.content_tokens), (fire, 3 * ids.len()));
+        let (_, reasoning, _) = st.finish();
+        assert_eq!(reasoning, tok.decode(&ids[..fire], false));
+
+        // With thinking off there is no reasoning to watch.
+        assert!(ThinkBudgetStream::new(&tok, None, true).with_repeat_close(true).repeat.is_none());
+    }
+
+    #[test]
+    fn repeated_layout_does_not_close_thinking() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        for layout in ["\n".repeat(200), " \t".repeat(100), "01".repeat(100)] {
+            let ids = tok.encode_ordinary(&layout);
+            assert!(ids.len() > 30);
+            let st = ThinkBudgetStream::new(&tok, None, false).with_repeat_close(true);
+            assert_eq!(forced_at(&tok, st, &ids), None, "{:?}", &layout[..2]);
+        }
+    }
+
+    #[test]
+    fn repeat_close_inside_a_speculative_batch_keeps_nothing_after_the_trigger() {
+        use crate::speculate::{verify_tree_greedy, SpecTree, SpecTreeTopology, MAX_SUFFIX_DRAFT};
+        use crate::think_close::{emit_accepted, Emitted};
+        let tok = TekkenTokenizer::synthetic_v15();
+        let (ids, fire) = repeating_reasoning(&tok);
+        let primed = |upto: usize| {
+            let mut st = ThinkBudgetStream::new(&tok, None, false).with_repeat_close(true);
+            st.push_token(&tok, tok.special.think);
+            for &t in &ids[..upto] {
+                assert_ne!(st.push_token(&tok, t), StreamTokenAction::ForceCloseThink);
+            }
+            st
+        };
+        let emit = |st: &mut ThinkBudgetStream, sent: &mut Vec<u32>, t: u32| {
+            sent.push(t);
+            let close = st.push_token(&tok, t) == StreamTokenAction::ForceCloseThink;
+            Emitted { done: false, close }
+        };
+        // Chain batches (suffix, MTP chain, hybrid): the trigger at every offset it can have.
+        for offset in 1..=MAX_SUFFIX_DRAFT.min(fire) {
+            let start = fire - offset;
+            let batch = &ids[start..(start + MAX_SUFFIX_DRAFT).min(ids.len())];
+            let (mut st, mut sent) = (primed(start), Vec::new());
+            let (keep, done) = emit_accepted(batch, |t| emit(&mut st, &mut sent, t));
+            assert_eq!((keep, done), (offset, false));
+            assert_eq!(sent, ids[start..fire], "nothing after the trigger is emitted");
+        }
+        // Tree batches: committing the truncated outcome ends at the trigger's own node.
+        for depth in 1..=4usize {
+            for offset in 1..=depth {
+                let start = fire - offset;
+                let path = &ids[start - 1..start + depth];
+                let tree = SpecTree::new(
+                    SpecTreeTopology::chain(depth + 1).unwrap(),
+                    path,
+                    &vec![1.0; depth + 1],
+                )
+                .unwrap();
+                let mut target = path[1..].to_vec();
+                target.push(ids[start + depth]);
+                let mut outcome = verify_tree_greedy(&tree, &target);
+                assert_eq!(outcome.accepted_tokens.len(), depth);
+                let (mut st, mut sent) = (primed(start), Vec::new());
+                let (keep, _) =
+                    emit_accepted(&outcome.accepted_tokens, |t| emit(&mut st, &mut sent, t));
+                outcome.truncate_accepted(keep);
+                assert_eq!(outcome.accepted_tokens, ids[start..fire]);
+                assert_eq!(outcome.winning_path, (0..=offset).collect::<Vec<_>>());
+                assert_eq!(outcome.winning_leaf, offset);
+            }
+        }
+    }
+
+    #[test]
+    fn repeat_close_setting_resolves_field_then_template_kwargs_then_server_default() {
+        let on = json!({"think_repeat_close": true});
+        let off = json!({"think_repeat_close": false});
+        let other = json!({"enable_thinking": true, "think_repeat_close": "yes"});
+        for default in [false, true] {
+            assert_eq!(resolve_think_repeat_close(None, None, default), default);
+            assert_eq!(resolve_think_repeat_close(None, Some(&other), default), default);
+            assert!(resolve_think_repeat_close(None, Some(&on), default));
+            assert!(!resolve_think_repeat_close(None, Some(&off), default));
+            assert!(resolve_think_repeat_close(Some(true), Some(&off), default));
+            assert!(!resolve_think_repeat_close(Some(false), Some(&on), default));
+        }
     }
 
     #[test]
