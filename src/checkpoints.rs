@@ -306,7 +306,8 @@ impl<S: Weighed, R: RingRows> CheckpointStore<S, R> {
     pub fn check_memory(&mut self, pool: &mut PagePoolAllocator) -> bool {
         if self.enabled() {
             let short = (self.memory_short)();
-            self.step(MemoryEvent::Reading { now: Instant::now(), short }, "macOS reports memory pressure", pool);
+            let ahead = Duration::from_secs(faults::value("clock_ahead").unwrap_or(0) as u64);
+            self.step(MemoryEvent::Reading { now: Instant::now() + ahead, short }, "macOS reports memory pressure", pool);
         }
         self.is_open()
     }
