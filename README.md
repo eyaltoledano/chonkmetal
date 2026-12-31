@@ -162,6 +162,14 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
 
 Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. To run native MTP-3 without DFlash2, omit `--drafter` and add `--no-tree-spec`.
 
+For multi-turn chat, pass earlier assistant reasoning as `reasoning_content` (or the `reasoning` alias).
+Historical reasoning replay is opt-in and defaults to `false` (all prior reasoning stripped):
+- `"chat_template_kwargs": {"preserve_thinking": false}` (default): strip all historical assistant reasoning.
+- `"chat_template_kwargs": {"preserve_thinking": "turn"}`: retain reasoning only in the current tool-call loop. When a new `user` message arrives, the previous turn's `[THINK]...[/THINK]` block drops out of the prompt and invalidates the prefix cache back to before that turn on GatedDeltaNet layers.
+- `"chat_template_kwargs": {"preserve_thinking": true}`: replay all historical assistant reasoning inside native `[THINK]...[/THINK]` tokens. Clients opting into `true` should echo byte-identical `reasoning_content` across turns (without trimming or summarizing) to keep `chonkmetal` prefix-cache hits.
+
+`preserve_reasoning` is accepted as an alias for `preserve_thinking`.
+
 ### GPU memory hold between requests
 
 macOS unwires a process's GPU memory 1 to 2 s after its last GPU use, so the first request after any pause pays to wire the whole model again. While it is serving, and for a window after startup and after the last request, `chonkmetal` keeps the memory wired by re-requesting its residency sets every 500 ms. For the Q4 model with 4 slots at 131,072 context that is about 61 GB.

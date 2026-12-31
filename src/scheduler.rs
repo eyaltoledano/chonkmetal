@@ -3964,7 +3964,10 @@ pub(crate) fn prepare_with_format(
     chat_template_kwargs: Option<&Value>,
     response_format: Option<&Value>,
 ) -> (Vec<u32>, Option<usize>, bool) {
-    let prompt_tokens = render_v15_with_format(tok, messages, tools, effort, true, response_format);
+    let preserve_thinking = crate::chat_protocol::resolve_preserve_thinking(chat_template_kwargs);
+    let prompt_tokens = render_v15_with_format(
+        tok, messages, tools, effort, true, response_format, preserve_thinking,
+    );
     let budget = resolve_reasoning_budget(max_thinking_tokens, chat_template_kwargs);
     let preclosed_think = effort == para_core::ReasoningEffort::Off;
     (prompt_tokens, budget, preclosed_think)
