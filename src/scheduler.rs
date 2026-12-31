@@ -1217,7 +1217,13 @@ fn run_live_engine_loop(
 
             let mut cached = 0usize;
             let mut trail: Option<GpuTrailRecorder> = None;
-            let model_sig = engine.model_l2_signature();
+            // Disk capsules are keyed by model and effective adapters. Batch lanes run their
+            // adapters on a base-model prefix, so only base lanes may use the disk.
+            let l2_sig = engine
+                .l2_signature(&prefill_adapters)
+                .filter(|_| req.batch_id.is_none() || prefill_adapters.is_empty());
+            let use_l2 = l2_index.is_enabled() && l2_sig.is_some();
+            let model_sig = l2_sig.unwrap_or_default();
 
             engine.wait_pending_async();
             let mut turns = Turns::new(yield_share, !active.is_empty());
@@ -1247,7 +1253,7 @@ fn run_live_engine_loop(
                     keep.push(src);
                 }
                 let ram_matched = ram_hit.map_or(fork_src.map_or(0, |(_, m)| m), |h| h.len);
-                let l2_hit = if prefill_adapters.is_empty() {
+                let l2_hit = if use_l2 {
                     l2_index
                         .find_longest_prefix(&model_sig, &req.prompt_tokens)
                         .filter(|e| e.prompt_tokens.len() > ram_matched)
@@ -1286,6 +1292,7 @@ fn run_live_engine_loop(
                                 batch_prime_slot.retain(|_, &mut s| s != slot);
                                 cached = restored;
                                 restored_l2 = true;
+                                l2_index.touch(&hit.key);
                                 metrics.l2_hits.fetch_add(1, Ordering::Relaxed);
                             }
                         }
@@ -1376,7 +1383,7 @@ fn run_live_engine_loop(
                 // Auto-persist the reusable `[BOS][SYSTEM_PROMPT]...[AVAILABLE_TOOLS]...[MODEL_SETTINGS]`
                 // prefix right before the first `[INST]` token so every new session starts warm from L2 SSD!
                 let mut prefill_from = cached;
-                if l2_index.is_enabled() && req.batch_id.is_none() && prefill_adapters.is_empty() {
+                if use_l2 && req.batch_id.is_none() {
                     if let Some(sys_end) = req.prompt_tokens.iter().position(|&id| id == tok.special.inst) {
                         if sys_end >= MIN_L2_TOKENS
                             && sys_end <= MAX_L2_TOKENS
@@ -1432,8 +1439,7 @@ fn run_live_engine_loop(
                     engine.state.mgr.token_history[slot] =
                         req.prompt_tokens[..checkpoint_len].to_vec();
                     if req.cache_history
-                        && l2_index.is_enabled()
-                        && prefill_adapters.is_empty()
+                        && use_l2
                         && checkpoint_len >= MIN_L2_TOKENS
                         && checkpoint_len <= MAX_L2_TOKENS
                         && !l2_index.has_exact(&model_sig, &req.prompt_tokens[..checkpoint_len])
@@ -1494,8 +1500,7 @@ fn run_live_engine_loop(
                     };
                     engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                     if req.cache_history
-                        && l2_index.is_enabled()
-                        && prefill_adapters.is_empty()
+                        && use_l2
                         && prompt_len >= MIN_L2_TOKENS
                         && prompt_len <= MAX_L2_TOKENS
                         && !l2_index.has_exact(&model_sig, &req.prompt_tokens)

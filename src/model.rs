@@ -1480,6 +1480,17 @@ impl ChonkEngine {
         hex
     }
 
+    /// Signature of disk capsules holding state prefilled under `scaled_adapters` (already phase
+    /// scaled). Base-model capsules keep the plain model signature. `None`: do not use the disk.
+    pub fn l2_signature(&self, scaled_adapters: &[(usize, f32)]) -> Option<String> {
+        let model = self.model_l2_signature();
+        if scaled_adapters.is_empty() {
+            return Some(model);
+        }
+        let blend = self.loras.catalog.blend_digest(scaled_adapters)?;
+        Some(crate::l2_prefix::adapter_signature(&model, &blend))
+    }
+
     /// Export a slot's full GPU state (GDP conv/SSM, paged trunk DSA KV+idx, optional MTP, and
     /// DFlash2 KV rings) into a single L2 disk capsule payload via one batched Metal DMA readback.
     pub fn export_slot_to_l2(
