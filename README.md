@@ -100,6 +100,7 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/metal.rs` | `objc2-metal` 3.2 runtime, compute passes + indirect dispatch, hardware blit encoders, pipeline cache |
 | `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
 | `src/checkpoints.rs` | RAM prefix checkpoint store: rewind points, adapter keys, longest-prefix lookup, byte/page eviction, and the Metal save/restore blits |
+| `src/faults.rs` | Test-only fault injection (`--features fault-injection`): memory pressure, failed GPU copies and allocations, damaged restores, a small KV pool. Compiled out of normal builds |
 | `src/lora.rs` | Adapter loader, 4-way blend parser, per-lane SGMV Metal dispatcher |
 | `src/model.rs` | 40-layer trunk + MTP forward pass, rollback/compaction, sampler |
 | `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
