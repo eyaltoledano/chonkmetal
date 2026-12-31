@@ -460,6 +460,10 @@ pub struct AdapterSummary {
     pub think_lora_scale: Option<f32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub answer_lora_scale: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_ramp_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub think_ramp_tokens: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub objective: Option<String>,
 }

@@ -247,6 +247,38 @@ impl AdapterCatalog {
         }
         (w_sum > 1e-5).then_some((acc / w_sum).clamp(0.0, 1.0))
     }
+
+    /// Weight-averaged metadata `think_ramp_start` when all adapters in `adapters` declare one.
+    pub fn metadata_think_ramp_start(&self, adapters: &[(usize, f32)]) -> Option<u32> {
+        if adapters.is_empty() {
+            return None;
+        }
+        let mut w_sum = 0.0f64;
+        let mut acc = 0.0f64;
+        for &(id, w) in adapters {
+            let v = self.adapters.get(id)?.think_ramp_start?;
+            let aw = w.abs() as f64;
+            acc += (v as f64) * aw;
+            w_sum += aw;
+        }
+        (w_sum > 1e-5).then_some((acc / w_sum).round().max(0.0) as u32)
+    }
+
+    /// Weight-averaged metadata `think_ramp_tokens` when all adapters in `adapters` declare one.
+    pub fn metadata_think_ramp_tokens(&self, adapters: &[(usize, f32)]) -> Option<u32> {
+        if adapters.is_empty() {
+            return None;
+        }
+        let mut w_sum = 0.0f64;
+        let mut acc = 0.0f64;
+        for &(id, w) in adapters {
+            let v = self.adapters.get(id)?.think_ramp_tokens?;
+            let aw = w.abs() as f64;
+            acc += (v as f64) * aw;
+            w_sum += aw;
+        }
+        (w_sum > 1e-5).then_some((acc / w_sum).round().max(0.0) as u32)
+    }
 }
 
 /// Discover Para Instincts LoRA files in a directory (`<name>.safetensors` or `<name>/adapters.safetensors`).
@@ -532,6 +564,16 @@ impl LoraRegistry {
                     .and_then(|s| s.parse::<f32>().ok())
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(0.0, 1.0)),
+                think_ramp_start: lr
+                    .st
+                    .metadata
+                    .get("think_ramp_start")
+                    .and_then(|s| s.parse::<u32>().ok()),
+                think_ramp_tokens: lr
+                    .st
+                    .metadata
+                    .get("think_ramp_tokens")
+                    .and_then(|s| s.parse::<u32>().ok()),
                 objective: lr.st.metadata.get("objective").cloned(),
             });
         }
@@ -765,6 +807,8 @@ mod tests {
             gate_metric: Some("pass@1".into()),
             think_lora_scale: think_scale,
             answer_lora_scale: Some(1.0),
+            think_ramp_start: None,
+            think_ramp_tokens: None,
             objective: Some("coding".into()),
         }
     }
@@ -813,12 +857,16 @@ mod tests {
             vec![AdapterSummary {
                 think_lora_scale: Some(1.0),
                 answer_lora_scale: Some(0.0),
+                think_ramp_start: Some(160),
+                think_ramp_tokens: Some(160),
                 ..mk_summary(0, "thinkingless-r1", Some(1.0))
             }],
         );
         let (to, _) = think_only_cat.resolve_spec(Some("thinkingless-r1")).unwrap();
         assert_eq!(think_only_cat.metadata_think_lora_scale(&to), Some(1.0));
         assert_eq!(think_only_cat.metadata_answer_lora_scale(&to), Some(0.0));
+        assert_eq!(think_only_cat.metadata_think_ramp_start(&to), Some(160));
+        assert_eq!(think_only_cat.metadata_think_ramp_tokens(&to), Some(160));
     }
 
     #[test]
