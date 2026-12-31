@@ -17,6 +17,7 @@ use crate::metal::{
     buf_as_mut_slice, buf_as_slice, Buffer, ChonkKernels, CommandBuf, ComputePass, Grid,
     MetalContext,
 };
+use crate::residency::ResidentGroup;
 use crate::speculate::{SpecTree, SpecTreeTopology, TreeVerifyOutcome, MAX_TREE_NODES};
 use crate::state::{GpuStatePool, PAGE_TOKENS};
 use crate::weights::{
@@ -1200,27 +1201,31 @@ impl ChonkEngine {
     ) -> Result<Self> {
         let ctx = MetalContext::new()?;
         let kernels = ChonkKernels::compile(&ctx)?;
-        let weights = NemoChonkWeights::load(&ctx, model_dir)?;
-        let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
-        let mtp_factor = 1 + usize::from(weights.mtp.is_some() && !skip_mtp_kv_pool);
-        // Size physical KV pool for trunk (plus MTP when not replaced by DFlash2) across ALL slots
-        // with headroom for COW tail pages and speculative verify bursts.
-        let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
-        let state = GpuStatePool::new(&ctx, &weights.config, max_slots, max_context, max_phys_pages)?;
         let max_m = (max_slots * 4).max(prefill_chunk_size()).max(512);
-        let loras = match adapters_dir {
-            Some(dir) => LoraRegistry::load_dir(&ctx, &weights.config, dir, max_m)?,
-            None => LoraRegistry::empty(&ctx, None, max_m)?,
-        };
+        let (weights, state, ws) = ctx.keep_resident(ResidentGroup::Engine, || -> Result<_> {
+            let weights = NemoChonkWeights::load(&ctx, model_dir)?;
+            let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
+            let mtp_factor = 1 + usize::from(weights.mtp.is_some() && !skip_mtp_kv_pool);
+            // Size physical KV pool for trunk (plus MTP when not replaced by DFlash2) across ALL slots
+            // with headroom for COW tail pages and speculative verify bursts.
+            let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
+            let state =
+                GpuStatePool::new(&ctx, &weights.config, max_slots, max_context, max_phys_pages)?;
+            let ws = Workspace::new(
+                &ctx,
+                &weights.config,
+                max_m,
+                max_context,
+                weights.max_num_experts(),
+            )?;
+            Ok((weights, state, ws))
+        })?;
+        let loras = ctx.keep_resident(ResidentGroup::Adapters, || match adapters_dir {
+            Some(dir) => LoraRegistry::load_dir(&ctx, &weights.config, dir, max_m),
+            None => LoraRegistry::empty(&ctx, None, max_m),
+        })?;
         let ane_status = AneStatus::default();
         let ane = AnePrefillEngine::new(&ctx, &weights, &ane_status);
-        let ws = Workspace::new(
-            &ctx,
-            &weights.config,
-            max_m,
-            max_context,
-            weights.max_num_experts(),
-        )?;
         Ok(Self {
             ctx,
             kernels,
@@ -1243,10 +1248,12 @@ impl ChonkEngine {
     /// MTP drafting (trunk verification always remains on full 262,144 vocab = 100% lossless!).
     pub fn load_mtp_shortlist(&mut self, path: &Path) -> Result<usize> {
         let spec = ShortlistSpec::from_file(path)?;
-        let short = ShortlistLmHead::from_lm_head(&self.ctx, &self.weights.lm_head, &spec)?;
-        let n = short.short_size;
-        self.mtp_lm_head_short = Some(short);
-        Ok(n)
+        self.ctx.keep_resident(ResidentGroup::Engine, || {
+            let short = ShortlistLmHead::from_lm_head(&self.ctx, &self.weights.lm_head, &spec)?;
+            let n = short.short_size;
+            self.mtp_lm_head_short = Some(short);
+            Ok(n)
+        })
     }
 
     pub fn shortlist_vocab_size(&self) -> Option<usize> {
@@ -1255,17 +1262,19 @@ impl ChonkEngine {
 
     /// Load a native NemoChonk `DFlash2DraftModel` checkpoint directory onto the GPU.
     pub fn load_dflash2(&mut self, dir: &Path) -> Result<()> {
-        let df2 = DFlash2Drafter::load(
-            &self.ctx,
-            dir,
-            &self.weights.config,
-            self.state.max_slots,
-            self.ws.max_m,
-        )?;
-        // Saved rings belong to the old drafter, and MTP priming depends on whether one is loaded.
-        self.clear_checkpoints();
-        self.dflash2 = Some(df2);
-        Ok(())
+        self.ctx.keep_resident(ResidentGroup::Drafter, || {
+            let df2 = DFlash2Drafter::load(
+                &self.ctx,
+                dir,
+                &self.weights.config,
+                self.state.max_slots,
+                self.ws.max_m,
+            )?;
+            // Saved rings belong to the old drafter, and MTP priming depends on whether one is loaded.
+            self.clear_checkpoints();
+            self.dflash2 = Some(df2);
+            Ok(())
+        })
     }
 
     /// Fold a KV-invariant LoRA `.safetensors` patch in-place into the loaded DFlash2 drafter
@@ -1278,7 +1287,8 @@ impl ChonkEngine {
         let Some(ref mut df2) = self.dflash2 else {
             anyhow::bail!("DFlash2 drafter is not loaded; start chonkmetal with --drafter <dir> first");
         };
-        df2.apply_lora(&self.ctx, lora_path)
+        self.ctx
+            .keep_resident(ResidentGroup::Drafter, || df2.apply_lora(&self.ctx, lora_path))
     }
 
     pub fn dflash2_adapter_info(&self) -> Option<para_core::DrafterAdapterInfo> {
@@ -1286,8 +1296,10 @@ impl ChonkEngine {
     }
 
     pub fn unload_dflash2(&mut self) {
-        self.clear_checkpoints();
-        self.dflash2 = None;
+        self.ctx.keep_resident(ResidentGroup::Drafter, || {
+            self.clear_checkpoints();
+            self.dflash2 = None;
+        });
     }
 
     #[inline]
@@ -2182,16 +2194,21 @@ impl ChonkEngine {
         let Some(dir) = self.loras.catalog.dir.clone() else {
             return Ok(0);
         };
-        self.loras = LoraRegistry::load_dir(&self.ctx, &self.weights.config, &dir, self.ws.max_m)?;
-        self.adapter_epoch += 1;
-        self.checkpoints.drop_adapter_trails(&mut self.state.mgr.pool);
-        Ok(self.loras.catalog.adapters.len())
+        self.ctx.keep_resident(ResidentGroup::Adapters, || {
+            self.loras =
+                LoraRegistry::load_dir(&self.ctx, &self.weights.config, &dir, self.ws.max_m)?;
+            self.adapter_epoch += 1;
+            self.checkpoints.drop_adapter_trails(&mut self.state.mgr.pool);
+            Ok(self.loras.catalog.adapters.len())
+        })
     }
 
     /// Hot-swap distilled multi-step `mtp.*` weights (`mtp_distilled.safetensors`, ~147 MiB BF16)
     /// directly onto the loaded MTP layer while keeping the 512 frozen MXFP4 experts & trunk untouched!
     pub fn apply_mtp_override(&mut self, path: &Path) -> Result<usize> {
-        self.weights.apply_mtp_override(&self.ctx, path)
+        self.ctx.keep_resident(ResidentGroup::Engine, || {
+            self.weights.apply_mtp_override(&self.ctx, path)
+        })
     }
 
     fn dispatch_linear(

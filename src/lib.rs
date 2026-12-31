@@ -14,6 +14,7 @@ pub mod l2_prefix;
 pub mod lora;
 pub mod metal;
 pub mod model;
+pub mod residency;
 pub mod safetensors;
 pub mod scheduler;
 pub mod server;

@@ -100,6 +100,7 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `build.rs` / `src/ane.rs` / `src/chonk_ane_bridge.{h,m}` | Native Apple Neural Engine (`_ANEClient` + `IOSurface` + `MTLSharedEvent`) 1-Phase Shortcut-MoE prefill bridge, `AneState` lifecycle |
 | `src/kernels.metal` | Complete Metal 3.2 MSL shader library (coalesced MXFP4 MoE, fused GDP + ReplaySSM, Split-K tree DSA, tiled Lightning Indexer, SGMV LoRA) |
 | `src/metal.rs` | `objc2-metal` 3.2 runtime, compute passes + indirect dispatch, hardware blit encoders, pipeline cache |
+| `src/residency.rs` | Keeps model memory wired for the GPU between requests: hold/release state machine, `MTLResidencySet` groups, keep-alive thread |
 | `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
 | `src/checkpoints.rs` | RAM prefix checkpoint store: rewind points, adapter keys, longest-prefix lookup, byte/page eviction, and the Metal save/restore blits |
 | `src/faults.rs` | Test-only fault injection (`--features fault-injection`): memory pressure, failed GPU copies and allocations, damaged restores, a small KV pool. Compiled out of normal builds |
@@ -154,6 +155,15 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
 ```
 
 Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. To run native MTP-3 without DFlash2, omit `--drafter` and add `--no-tree-spec`.
+
+### GPU memory hold between requests
+
+macOS unwires a process's GPU memory 1 to 2 s after its last GPU use, so the first request after any pause pays to wire the whole model again. While it is serving, and for a window after startup and after the last request, `chonkmetal` keeps the memory wired by re-requesting its residency sets every 500 ms. For the Q4 model with 4 slots at 131,072 context that is about 61 GB.
+
+- `CHONKMETAL_GPU_HOLD_SECS` sets the idle window in seconds (default `180`). `0` turns the hold off.
+- Held memory cannot be compressed or swapped. The hold ends early, within 500 ms, when macOS reports memory pressure, and starts again with the next request.
+- A model larger than 90% of the GPU's recommended working set is never held while idle. macOS before 15 has no residency sets, so nothing is held there.
+- `GET /metrics` reports the current state under `gpu_residency`.
 
 ## Local Adaptation: Drafter LoRA & Nano Instinct LoRA
 
