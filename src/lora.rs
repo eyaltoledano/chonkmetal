@@ -87,6 +87,53 @@ pub struct LoraParams {
     pub y_stride: u32,
 }
 
+/// Per-adapter phase-gating parameters resolved from adapter metadata and/or request overrides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct AdapterPhaseGate {
+    pub think_scale: f32,
+    pub answer_scale: f32,
+    pub think_ramp_start: Option<u32>,
+    pub think_ramp_tokens: Option<u32>,
+}
+
+impl AdapterPhaseGate {
+    /// Returns the effective scale inside `[THINK]` at `reasoning_tokens`.
+    pub fn think_scale_at(self, reasoning_tokens: usize) -> f32 {
+        compute_think_scale(
+            self.think_scale,
+            reasoning_tokens,
+            self.think_ramp_start,
+            self.think_ramp_tokens,
+        )
+    }
+
+    pub fn is_phase_gated(self) -> bool {
+        (self.think_scale - self.answer_scale).abs() > 1e-6 || self.think_ramp_start.is_some()
+    }
+}
+
+/// Computes the effective LoRA scale inside `[THINK]` with an optional linear ramp.
+pub fn compute_think_scale(
+    base_scale: f32,
+    reasoning_tokens: usize,
+    ramp_start: Option<u32>,
+    ramp_tokens: Option<u32>,
+) -> f32 {
+    let Some(start) = ramp_start else {
+        return base_scale;
+    };
+    let rt = reasoning_tokens as u32;
+    if rt < start {
+        return 0.0;
+    }
+    let span = ramp_tokens.unwrap_or(0);
+    if span == 0 {
+        return base_scale;
+    }
+    let frac = ((rt - start) as f32 / span as f32).clamp(0.0, 1.0);
+    base_scale * frac
+}
+
 /// Scales a resolved adapter blend for phase-gated inference (`0.0` inside `[THINK]`, `1.0` after).
 pub fn scale_adapters(adapters: &[(usize, f32)], scale: f32) -> Vec<(usize, f32)> {
     if !scale.is_finite() || scale.abs() <= 1e-5 || adapters.is_empty() {
@@ -98,6 +145,25 @@ pub fn scale_adapters(adapters: &[(usize, f32)], scale: f32) -> Vec<(usize, f32)
     adapters
         .iter()
         .filter_map(|&(id, w)| {
+            let sw = w * scale;
+            (sw.is_finite() && sw.abs() > 1e-5).then_some((id, sw))
+        })
+        .collect()
+}
+
+/// Scales each adapter in a blend by its own multiplier, dropping entries whose scaled weight is
+/// non-finite or `<= 1e-5`.
+pub fn scale_adapters_per_entry(
+    adapters: &[(usize, f32)],
+    scales: impl IntoIterator<Item = f32>,
+) -> Vec<(usize, f32)> {
+    adapters
+        .iter()
+        .zip(scales)
+        .filter_map(|(&(id, w), scale)| {
+            if !scale.is_finite() || scale.abs() <= 1e-5 {
+                return None;
+            }
             let sw = w * scale;
             (sw.is_finite() && sw.abs() > 1e-5).then_some((id, sw))
         })
@@ -293,6 +359,51 @@ impl AdapterCatalog {
             w_sum += aw;
         }
         (w_sum > 1e-5).then_some((acc / w_sum).round().max(0.0) as u32)
+    }
+
+    /// Resolves per-adapter phase-gating settings for every entry in `adapters`.
+    ///
+    /// Explicit request-level overrides apply to every adapter in the blend when `Some`. When
+    /// `None`, each adapter uses its own metadata field, falling back to `default_think_scale`
+    /// for `think_scale`, `1.0` for `answer_scale`, and `None` for ramp fields.
+    pub fn resolve_phase_gates(
+        &self,
+        adapters: &[(usize, f32)],
+        think_override: Option<f32>,
+        answer_override: Option<f32>,
+        ramp_start_override: Option<u32>,
+        ramp_tokens_override: Option<u32>,
+        default_think_scale: f32,
+    ) -> Vec<AdapterPhaseGate> {
+        let default_think = if default_think_scale.is_finite() {
+            default_think_scale.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
+        adapters
+            .iter()
+            .map(|&(id, _)| {
+                let meta = self.adapters.get(id);
+                let think_scale = think_override
+                    .or_else(|| meta.and_then(|a| a.think_lora_scale))
+                    .unwrap_or(default_think)
+                    .clamp(0.0, 1.0);
+                let answer_scale = answer_override
+                    .or_else(|| meta.and_then(|a| a.answer_lora_scale))
+                    .unwrap_or(1.0)
+                    .clamp(0.0, 1.0);
+                let think_ramp_start =
+                    ramp_start_override.or_else(|| meta.and_then(|a| a.think_ramp_start));
+                let think_ramp_tokens =
+                    ramp_tokens_override.or_else(|| meta.and_then(|a| a.think_ramp_tokens));
+                AdapterPhaseGate {
+                    think_scale,
+                    answer_scale,
+                    think_ramp_start,
+                    think_ramp_tokens,
+                }
+            })
+            .collect()
     }
 }
 
@@ -882,6 +993,90 @@ mod tests {
         assert_eq!(think_only_cat.metadata_answer_lora_scale(&to), Some(0.0));
         assert_eq!(think_only_cat.metadata_think_ramp_start(&to), Some(160));
         assert_eq!(think_only_cat.metadata_think_ramp_tokens(&to), Some(160));
+    }
+
+    #[test]
+    fn per_adapter_phase_gating_isolates_think_and_answer_and_respects_overrides() {
+        let cat = AdapterCatalog::from_summaries(
+            None,
+            vec![
+                AdapterSummary {
+                    think_lora_scale: Some(1.0),
+                    answer_lora_scale: Some(0.0),
+                    think_ramp_start: Some(160),
+                    think_ramp_tokens: Some(160),
+                    ..mk_summary(0, "thinkingless", Some(1.0))
+                },
+                AdapterSummary {
+                    think_lora_scale: Some(0.0),
+                    answer_lora_scale: Some(1.0),
+                    think_ramp_start: None,
+                    think_ramp_tokens: None,
+                    ..mk_summary(1, "surgical-editor", Some(0.0))
+                },
+                AdapterSummary {
+                    think_lora_scale: None,
+                    answer_lora_scale: None,
+                    think_ramp_start: None,
+                    think_ramp_tokens: None,
+                    ..mk_summary(2, "unannotated", None)
+                },
+            ],
+        );
+
+        let (blend, _) = cat.resolve_spec(Some("thinkingless+surgical-editor")).unwrap();
+        assert_eq!(blend, vec![(0, 0.5), (1, 0.5)]);
+
+        let gates = cat.resolve_phase_gates(&blend, None, None, None, None, 0.0);
+        assert!(gates.iter().any(|g| g.is_phase_gated()));
+
+        // Inside [THINK]: thinkingless ramps independently, surgical-editor stays dropped (0.0).
+        assert!(scale_adapters_per_entry(&blend, gates.iter().map(|g| g.think_scale_at(0))).is_empty());
+        let mid = scale_adapters_per_entry(&blend, gates.iter().map(|g| g.think_scale_at(240)));
+        assert_eq!(mid.len(), 1);
+        assert_eq!(mid[0].0, 0);
+        assert!((mid[0].1 - 0.25).abs() < 1e-6);
+        let full = scale_adapters_per_entry(&blend, gates.iter().map(|g| g.think_scale_at(320)));
+        assert_eq!(full, vec![(0, 0.5)]);
+
+        // Outside [THINK]: only surgical-editor remains active; thinkingless is dropped (0.0).
+        let ans = scale_adapters_per_entry(&blend, gates.iter().map(|g| g.answer_scale));
+        assert_eq!(ans, vec![(1, 0.5)]);
+
+        // Explicit request-level override applies to ALL adapters in the blend.
+        let (no_ramp_blend, _) = cat.resolve_spec(Some("thinkingless+surgical-editor")).unwrap();
+        let overridden = cat.resolve_phase_gates(
+            &no_ramp_blend,
+            Some(0.25),
+            None,
+            Some(0),
+            Some(0),
+            0.0,
+        );
+        let ov_think =
+            scale_adapters_per_entry(&no_ramp_blend, overridden.iter().map(|g| g.think_scale_at(0)));
+        assert_eq!(ov_think, vec![(0, 0.125), (1, 0.125)]);
+        assert_eq!(
+            scale_adapters_per_entry(&no_ramp_blend, overridden.iter().map(|g| g.answer_scale)),
+            vec![(1, 0.5)]
+        );
+
+        // Missing metadata falls back per-adapter (server default for think, 1.0 for answer)
+        // without suppressing sibling adapters that DO declare metadata.
+        let (mixed, _) = cat.resolve_spec(Some("thinkingless+unannotated")).unwrap();
+        let mixed_gates = cat.resolve_phase_gates(&mixed, None, None, None, None, 0.4);
+        assert_eq!(
+            scale_adapters_per_entry(&mixed, mixed_gates.iter().map(|g| g.think_scale_at(0))),
+            vec![(2, 0.2)]
+        );
+        assert_eq!(
+            scale_adapters_per_entry(&mixed, mixed_gates.iter().map(|g| g.think_scale_at(320))),
+            vec![(0, 0.5), (2, 0.2)]
+        );
+        assert_eq!(
+            scale_adapters_per_entry(&mixed, mixed_gates.iter().map(|g| g.answer_scale)),
+            vec![(2, 0.5)]
+        );
     }
 
     #[test]
