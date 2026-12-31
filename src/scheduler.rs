@@ -498,6 +498,18 @@ impl ActiveLane {
         }
     }
 
+    fn has_phase_gated_adapter(&self) -> bool {
+        !self.req.adapters.is_empty()
+            && (self.req.think_lora_scale - self.req.answer_lora_scale).abs() > 1e-6
+    }
+
+    fn phase_adapter_pair(&self) -> (Vec<(usize, f32)>, Vec<(usize, f32)>) {
+        (
+            scale_adapters(&self.req.adapters, self.req.think_lora_scale),
+            scale_adapters(&self.req.adapters, self.req.answer_lora_scale),
+        )
+    }
+
     fn record_token(&mut self, tok_id: u32) {
         *self.recent_counts.entry(tok_id).or_insert(0) += 1;
         self.suffix.push_tokens(&[tok_id]);
@@ -1659,7 +1671,7 @@ fn decode_while_reading(
     let sequences = 1 + usize::from(engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp());
     let need = prefill_yield::pages_to_keep_free(tokens_left, sequences, active.len());
     engine.wait_pending_async();
-    evict_idle_cached_slots_for_pages(engine, active, pending, batch_prime_slot, &[reading], need);
+    evict_idle_cached_slots_for_pages(engine, active, pending, batch_prime_slot, &[reading], None, need);
     if engine.state.mgr.pool.free_pages() < need {
         eprintln!("[chonkmetal-prefill] too few free KV pages to decode during a prompt; reading the rest of it without pauses");
         return false;
@@ -1805,8 +1817,18 @@ fn decode_pass(
                 let mut verify_toks = Vec::with_capacity(1 + drafts.len());
                 verify_toks.push(lane.next_tok);
                 verify_toks.extend_from_slice(&drafts);
-                let eff_adp = lane.effective_adapters();
-                let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; verify_toks.len()];
+                let (think_adp, ans_adp) = lane.phase_adapter_pair();
+                let row_flags = chain_row_think_flags(
+                    lane.stream.is_in_think(),
+                    lane.stream.is_think_closed(),
+                    &verify_toks,
+                    tok.special.think,
+                    tok.special.think_end,
+                );
+                let row_adps: Vec<&[(usize, f32)]> = row_flags
+                    .iter()
+                    .map(|&in_t| if in_t { think_adp.as_slice() } else { ans_adp.as_slice() })
+                    .collect();
 
                 // Flush any deferred DFlash2 taps before `forward_trunk` overwrites `df2.tap_buf`!
                 if let Some((abs_start, ref abs_rows)) = lane.df2_pending_absorb.take() {
@@ -2008,8 +2030,18 @@ fn decode_pass(
                         tree_spec_active,
                         lane.req.sample.temperature,
                     ) {
-                        let eff_adp = lane.effective_adapters();
-                        let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; tree.num_nodes()];
+                        let (think_adp, ans_adp) = lane.phase_adapter_pair();
+                        let row_flags = tree_row_think_flags(
+                            lane.stream.is_in_think(),
+                            lane.stream.is_think_closed(),
+                            &tree,
+                            tok.special.think,
+                            tok.special.think_end,
+                        );
+                        let row_adps: Vec<&[(usize, f32)]> = row_flags
+                            .iter()
+                            .map(|&in_t| if in_t { think_adp.as_slice() } else { ans_adp.as_slice() })
+                            .collect();
                         match engine.forward_trunk_tree(lane.slot, &tree, &row_adps) {
                             Ok((base_pos, argmax_ids)) => {
                                 let mut outcome = if lane.req.sample.is_greedy() {
@@ -2152,8 +2184,18 @@ fn decode_pass(
             {
                 let lane = &mut active[0];
                 if let Ok(tree) = engine.forward_mtp_tree(lane.slot, lane.next_tok) {
-                    let eff_adp = lane.effective_adapters();
-                    let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; tree.num_nodes()];
+                    let (think_adp, ans_adp) = lane.phase_adapter_pair();
+                    let row_flags = tree_row_think_flags(
+                        lane.stream.is_in_think(),
+                        lane.stream.is_think_closed(),
+                        &tree,
+                        tok.special.think,
+                        tok.special.think_end,
+                    );
+                    let row_adps: Vec<&[(usize, f32)]> = row_flags
+                        .iter()
+                        .map(|&in_t| if in_t { think_adp.as_slice() } else { ans_adp.as_slice() })
+                        .collect();
                     match engine.forward_trunk_tree(lane.slot, &tree, &row_adps) {
                         Ok((base_pos, argmax_ids)) => {
                             let outcome = if lane.req.sample.is_greedy() {
@@ -2281,7 +2323,8 @@ fn decode_pass(
                 // Collapses `chain_depth` MTP drafts + `M=1+chain_depth` trunk verify into ONE Metal CB
                 // (using fast argmax instead of 2-pass top2 softmax), falling back to separate draft+escalate
                 // only when a >=3-token suffix match with >=2 continuation tokens can escalate drafts up to 12 tokens.
-                let use_fused_1cb = lane.suffix.try_draft_gated(2, 3, 2).is_none();
+                let use_fused_1cb = lane.suffix.try_draft_gated(2, 3, 2).is_none()
+                    && !(lane.has_phase_gated_adapter() && lane.stream.is_in_think());
 
                 if use_fused_1cb {
                     let eff_adp = lane.effective_adapters();
@@ -2477,8 +2520,18 @@ fn decode_pass(
                     let mut verify_toks = Vec::with_capacity(1 + drafts.len());
                     verify_toks.push(lane.next_tok);
                     verify_toks.extend_from_slice(&drafts);
-                    let eff_adp = lane.effective_adapters();
-                    let row_adps: Vec<&[(usize, f32)]> = vec![&eff_adp; verify_toks.len()];
+                    let (think_adp, ans_adp) = lane.phase_adapter_pair();
+                    let row_flags = chain_row_think_flags(
+                        lane.stream.is_in_think(),
+                        lane.stream.is_think_closed(),
+                        &verify_toks,
+                        tok.special.think,
+                        tok.special.think_end,
+                    );
+                    let row_adps: Vec<&[(usize, f32)]> = row_flags
+                        .iter()
+                        .map(|&in_t| if in_t { think_adp.as_slice() } else { ans_adp.as_slice() })
+                        .collect();
 
                     match engine.forward_trunk(
                         &verify_toks,
@@ -3909,6 +3962,68 @@ pub fn max_blend_slots() -> usize {
     MAX_BLEND_SLOTS
 }
 
+fn next_think_state(
+    in_think: bool,
+    think_closed: bool,
+    tid: u32,
+    think_id: u32,
+    think_end_id: u32,
+) -> (bool, bool) {
+    if tid == think_end_id {
+        (false, true)
+    } else if tid == think_id && !think_closed {
+        (true, false)
+    } else {
+        (in_think, think_closed)
+    }
+}
+
+fn chain_row_think_flags(
+    start_in_think: bool,
+    start_think_closed: bool,
+    verify_toks: &[u32],
+    think_id: u32,
+    think_end_id: u32,
+) -> Vec<bool> {
+    let mut flags = Vec::with_capacity(verify_toks.len());
+    let mut in_think = start_in_think;
+    let mut think_closed = start_think_closed;
+    for (i, &tid) in verify_toks.iter().enumerate() {
+        // Row 0 consumes `lane.next_tok`, which already passed through `emit_token`.
+        if i > 0 {
+            (in_think, think_closed) =
+                next_think_state(in_think, think_closed, tid, think_id, think_end_id);
+        }
+        flags.push(in_think);
+    }
+    flags
+}
+
+fn tree_row_think_flags(
+    start_in_think: bool,
+    start_think_closed: bool,
+    tree: &crate::speculate::SpecTree,
+    think_id: u32,
+    think_end_id: u32,
+) -> Vec<bool> {
+    let n = tree.topology.num_nodes;
+    let mut flags = vec![start_in_think; n];
+    let mut closed = vec![start_think_closed; n];
+    for i in 1..n {
+        let p = tree.topology.parent_idx[i];
+        let (pin, pclosed) = if p >= 0 && (p as usize) < i {
+            (flags[p as usize], closed[p as usize])
+        } else {
+            (start_in_think, start_think_closed)
+        };
+        let (nin, nclosed) =
+            next_think_state(pin, pclosed, tree.tokens[i], think_id, think_end_id);
+        flags[i] = nin;
+        closed[i] = nclosed;
+    }
+    flags
+}
+
 #[cfg(test)]
 mod prefill_tests {
     use super::*;
@@ -3969,5 +4084,32 @@ mod prefill_tests {
         mgr.trunk_seq[3].seq_len = 30_000;
         let picked2 = pick_free_slot(4, &[], &pinned, &mgr, Some(2), Some(0));
         assert_eq!(picked2, Some(1));
+    }
+
+    #[test]
+    fn phase_flags_switch_at_think_end_in_chain_and_tree() {
+        // Chain: row 0 already consumed inside [THINK], row 2 is [/THINK], row 4 tries stray [THINK].
+        let chain = [100u32, 101, 35, 102, 34, 103];
+        assert_eq!(
+            chain_row_think_flags(true, false, &chain, 34, 35),
+            vec![true, true, false, false, false, false]
+        );
+        // Pre-closed (e.g. reasoning_effort=off): stays false even if [THINK] appears.
+        assert_eq!(
+            chain_row_think_flags(false, true, &[10, 34, 11], 34, 35),
+            vec![false, false, false]
+        );
+        // Tree: root 0 -> child 1 ([/THINK]) -> child 3 (answer), root 0 -> child 2 (still think).
+        let topo = crate::speculate::SpecTreeTopology::default_8node();
+        let mut toks = [50u32; crate::speculate::MAX_TREE_NODES];
+        toks[1] = 35; // [/THINK] on branch 1 only
+        toks[3] = 34; // stray [THINK] after close on branch 1
+        let probs = [1.0f32; crate::speculate::MAX_TREE_NODES];
+        let tree = crate::speculate::SpecTree::new(topo, &toks[..8], &probs[..8]).unwrap();
+        let flags = tree_row_think_flags(true, false, &tree, 34, 35);
+        assert!(flags[0], "root stays in think");
+        assert!(!flags[1], "node 1 is [/THINK] -> answer scale");
+        assert!(flags[2], "sibling branch 2 stays in think");
+        assert!(!flags[3], "child of [/THINK] stays on answer scale even on stray [THINK]");
     }
 }

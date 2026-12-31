@@ -335,6 +335,10 @@ impl ThinkBudgetStream {
         self.in_think
     }
 
+    pub fn is_think_closed(&self) -> bool {
+        self.think_closed
+    }
+
     /// Returns true if the reasoning token budget has been reached and `[/THINK]` must be forced.
     pub fn should_force_close_think(&self) -> bool {
         self.in_think
