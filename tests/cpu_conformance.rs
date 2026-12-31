@@ -47,6 +47,7 @@ fn mock_catalog() -> AdapterCatalog {
         gate_size: Some(30),
         gate_metric: Some("pass@1".into()),
         think_lora_scale: Some(scale),
+        answer_lora_scale: Some(1.0),
         objective: Some("coding".into()),
     };
     AdapterCatalog::from_summaries(
@@ -341,6 +342,7 @@ async fn para_core_http_health_chat_streaming_tools_and_think_budget() {
     assert_eq!(health["tree_nodes"], MAX_TREE_NODES);
     assert_eq!(health["max_suffix_draft"], MAX_SUFFIX_DRAFT);
     assert_eq!(health["coalesced_mxfp4_moe"], true);
+    assert_eq!(health["ane_prefill"]["state"], "unsupported");
     assert_eq!(health["mtp_adaptive_policy"]["lanes_1"], 3);
     assert_eq!(health["mtp_adaptive_policy"]["lanes_2"], 1);
     assert_eq!(health["mtp_adaptive_policy"]["lanes_4_plus"], 0);
@@ -971,11 +973,14 @@ async fn chat_replays_historical_reasoning_and_honors_opt_out() {
         "max_tokens": 1,
     });
 
-    for (kwargs, preserve_old) in [
-        (None, true),
-        (Some(json!({"preserve_thinking": true})), true),
-        (Some(json!({"preserve_thinking": false})), false),
-        (Some(json!({"preserve_reasoning": false})), false),
+    for (kwargs, preserve_old, preserve_current) in [
+        (None, false, false),
+        (Some(json!({"preserve_thinking": false})), false, false),
+        (Some(json!({"preserve_reasoning": false})), false, false),
+        (Some(json!({"preserve_thinking": "turn"})), false, true),
+        (Some(json!({"preserve_reasoning": "turn"})), false, true),
+        (Some(json!({"preserve_thinking": true})), true, true),
+        (Some(json!({"preserve_reasoning": true})), true, true),
     ] {
         let mut request = body.clone();
         if let Some(kwargs) = kwargs {
@@ -992,12 +997,15 @@ async fn chat_replays_historical_reasoning_and_honors_opt_out() {
         assert_eq!(usage["usage"]["prompt_tokens"].as_u64(), Some(ids.len() as u64));
         let decoded = tok.decode(&ids, true);
         assert_eq!(decoded.contains("OLD_THOUGHT"), preserve_old);
-        assert!(decoded.contains("[THINK]CURRENT_THOUGHT[/THINK][TOOL_CALLS]read_file"));
+        assert_eq!(
+            decoded.contains("[THINK]CURRENT_THOUGHT[/THINK][TOOL_CALLS]read_file"),
+            preserve_current
+        );
         assert!(decoded.contains("TOOL_RESULT"));
         assert!(!decoded.contains("IGNORE_DUPLICATE"));
         assert!(!decoded.contains("IGNORE_USER"));
         // The literal [/THINK] in OLD_THOUGHT is ordinary text, not an injected marker.
-        let blocks = if preserve_old { 2 } else { 1 };
+        let blocks = usize::from(preserve_old) + usize::from(preserve_current);
         assert_eq!(ids.iter().filter(|&&id| id == tok.special.think).count(), blocks);
         assert_eq!(ids.iter().filter(|&&id| id == tok.special.think_end).count(), blocks);
     }

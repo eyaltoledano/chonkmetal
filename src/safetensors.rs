@@ -15,7 +15,7 @@ use memmap2::Mmap;
 use serde::Deserialize;
 
 use crate::metal::{Buffer, MetalContext};
-use objc2_metal::MTLBuffer;
+use crate::shard_load::{open_direct, Dst, Segment, ShardLoad, Source, BLOCK_BYTES, WORKERS};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DType {
@@ -54,10 +54,12 @@ impl DType {
 
 #[derive(Debug, Clone)]
 pub struct TensorInfo {
+    /// Shard file index (Metal buffer index once `start_load_metal_aligned` has run).
     pub shard_idx: usize,
     pub dtype: DType,
     pub shape: Vec<usize>,
-    /// Byte offset from start of the shard file (already includes header offset).
+    /// Byte offset from start of the shard file, header included (from start of the Metal buffer
+    /// once `start_load_metal_aligned` has run).
     pub file_offset: usize,
     pub nbytes: usize,
 }
@@ -65,6 +67,23 @@ pub struct TensorInfo {
 impl TensorInfo {
     pub fn numel(&self) -> usize {
         self.shape.iter().copied().product()
+    }
+
+    /// Reject a header whose byte range does not match its dtype and shape. Kernels size their
+    /// reads from the shape, so a mismatch would have them read a neighbouring tensor.
+    fn check_size(&self, name: &str) -> Result<()> {
+        let want = self
+            .shape
+            .iter()
+            .try_fold(self.dtype.elem_size(), |n, &d| n.checked_mul(d));
+        ensure!(
+            want == Some(self.nbytes),
+            "corrupt header: tensor {name:?} has {} bytes, but {:?} {:?} needs {want:?}",
+            self.nbytes,
+            self.dtype,
+            self.shape
+        );
+        Ok(())
     }
 }
 
@@ -247,91 +266,66 @@ impl SafetensorsIndex {
         Ok(bytes.to_vec())
     }
 
-    /// Load every shard into a 256-byte-aligned Metal `MTLBuffer` (rewriting `info.file_offset`
-    /// to its 256-byte-aligned offset inside the shard buffer) and release the source mmap pages.
+    /// Start reading every shard into 256-byte-aligned Metal `MTLBuffer`s and return at once.
     ///
     /// Safetensors headers (`8 + header_len`) are frequently NOT 4/8/16-byte aligned (e.g. odd
     /// byte offsets), which breaks Apple Metal `setBuffer:offset:` alignment requirements for
-    /// `uint` / `uint2` / `bfloat4` vectorized kernels. Repacking each shard with 256-byte
-    /// alignment adds `<0.001%` padding (~46 KB per 5 GB shard), guarantees 100% hardware-aligned
-    /// SIMD loads, pre-faults weights sequentially at startup, and releases the mmap VM pages!
-    pub fn load_shards_metal_aligned(&mut self, ctx: &MetalContext) -> Result<Vec<Buffer>> {
+    /// `uint` / `uint2` / `bfloat4` vectorized kernels, so each tensor is repacked at 256 bytes
+    /// (`<0.001%` padding). Tensors chosen by `early` go into one extra buffer at the end of the
+    /// returned list and are read first. `info.shard_idx` / `info.file_offset` are rewritten to
+    /// the tensor's buffer and its offset in it, and the source mmaps are dropped.
+    ///
+    /// The buffers are uninitialized until [`ShardLoad::finish`] succeeds (`early` tensors: until
+    /// [`ShardLoad::wait_early`] does).
+    pub fn start_load_metal_aligned(
+        &mut self,
+        ctx: &MetalContext,
+        early: impl Fn(&str, &TensorInfo) -> bool,
+    ) -> Result<(Vec<Buffer>, ShardLoad)> {
         const ALIGN: usize = 256;
-        let num_shards = self.shards.len();
-        let mut by_shard: Vec<Vec<(String, usize, usize)>> = vec![Vec::new(); num_shards];
-        for (name, info) in &self.tensors {
-            by_shard[info.shard_idx].push((name.clone(), info.file_offset, info.nbytes));
+        let early_buf = self.shards.len();
+        let mut sources = Vec::with_capacity(self.shards.len());
+        for (name, mmap) in self.shard_names.iter().zip(&self.shards) {
+            sources.push(Source {
+                name: name.clone(),
+                reader: open_direct(&self.dir.join(name), mmap.len())?,
+                file_len: mmap.len(),
+                segments: Vec::new(),
+            });
         }
 
-        // Build aligned offset plan per shard and update tensor offsets up front.
-        let mut plans: Vec<(usize, Vec<(usize, usize, usize)>)> = Vec::with_capacity(num_shards);
-        for entries in by_shard.iter_mut() {
-            entries.sort_by_key(|&(_, off, _)| off);
-            let mut cursor = 0usize;
-            let mut plan: Vec<(usize, usize, usize)> = Vec::with_capacity(entries.len());
-            for (name, src_off, nbytes) in entries.iter() {
-                let dst_off = cursor;
-                plan.push((*src_off, dst_off, *nbytes));
-                if let Some(info) = self.tensors.get_mut(name) {
-                    info.file_offset = dst_off;
-                }
-                cursor = (dst_off + *nbytes).div_ceil(ALIGN) * ALIGN;
-            }
-            plans.push((cursor.max(ALIGN), plan));
+        let mut order: Vec<(&String, &mut TensorInfo)> = self.tensors.iter_mut().collect();
+        order.sort_by_key(|(_, info)| (info.shard_idx, info.file_offset));
+        let mut lens = vec![0usize; early_buf + 1];
+        for (name, info) in order {
+            info.check_size(name)?;
+            let is_early = early(name, info);
+            let dst = if is_early { early_buf } else { info.shard_idx };
+            let dst_off = lens[dst];
+            sources[info.shard_idx].segments.push(Segment {
+                src_off: info.file_offset,
+                dst,
+                dst_off,
+                len: info.nbytes,
+                early: is_early,
+            });
+            lens[dst] = (dst_off + info.nbytes).next_multiple_of(ALIGN);
+            info.shard_idx = dst;
+            info.file_offset = dst_off;
         }
 
-        // Allocate uninit Metal shared buffers (skipping 50 GB redundant zero-fill!) and copy
-        // shards in parallel (up to 4 concurrent shards -> saturates NVMe + unified memory!).
-        let mut buffers: Vec<Buffer> = Vec::with_capacity(num_shards);
-        for (idx, (alloc_len, _)) in plans.iter().enumerate() {
-            let buf = ctx.alloc_shared_uninit(*alloc_len).with_context(|| {
-                format!("failed to allocate aligned Metal buffer for shard {idx} ({alloc_len} B)")
-            })?;
-            buffers.push(buf);
+        // Uninitialized buffers skip a redundant 50 GB zero-fill: every tensor byte is overwritten.
+        let mut buffers: Vec<Buffer> = Vec::with_capacity(lens.len());
+        for (idx, len) in lens.iter().enumerate() {
+            let len = (*len).max(ALIGN);
+            buffers.push(ctx.alloc_shared_uninit(len).with_context(|| {
+                format!("failed to allocate aligned Metal weight buffer {idx} ({len} B)")
+            })?);
         }
-
-        let dst_addrs: Vec<usize> = buffers
-            .iter()
-            .map(|b| b.contents().as_ptr() as usize)
-            .collect();
-        let shards_ref = &self.shards;
-        let plans_ref = &plans;
-        let dst_addrs_ref = &dst_addrs;
-        let max_workers = 4usize.min(num_shards.max(1));
-        std::thread::scope(|scope| {
-            for worker in 0..max_workers {
-                scope.spawn(move || {
-                    for idx in (worker..num_shards).step_by(max_workers) {
-                        let (alloc_len, ref plan) = plans_ref[idx];
-                        let src_mmap = &shards_ref[idx];
-                        unsafe {
-                            libc::madvise(
-                                src_mmap.as_ptr() as *mut c_void,
-                                src_mmap.len(),
-                                libc::MADV_SEQUENTIAL,
-                            );
-                        }
-                        let dst_ptr = unsafe {
-                            std::slice::from_raw_parts_mut(dst_addrs_ref[idx] as *mut u8, alloc_len)
-                        };
-                        for &(src_off, dst_off, nbytes) in plan {
-                            dst_ptr[dst_off..dst_off + nbytes]
-                                .copy_from_slice(&src_mmap[src_off..src_off + nbytes]);
-                        }
-                        unsafe {
-                            libc::madvise(
-                                src_mmap.as_ptr() as *mut c_void,
-                                src_mmap.len(),
-                                libc::MADV_DONTNEED,
-                            );
-                        }
-                    }
-                });
-            }
-        });
-        // Release all mmap handles immediately so macOS never double-buffers weights.
+        let dsts = buffers.iter().map(Dst::from_buffer).collect();
+        let load = ShardLoad::start(sources, dsts, WORKERS, BLOCK_BYTES)?;
         self.shards.clear();
-        Ok(buffers)
+        Ok((buffers, load))
     }
 
     /// Wrap every mmap shard as a single zero-copy Metal `MTLBuffer` (page-aligned).
@@ -394,12 +388,12 @@ fn parse_safetensors_header(
         let dtype = DType::parse(&raw.dtype)?;
         let [start, end] = raw.data_offsets;
         ensure!(end >= start, "invalid data_offsets for {k:?}: {start}..{end}");
-        let file_offset = data_start + start;
         let nbytes = end - start;
         ensure!(
-            file_offset + nbytes <= mmap.len(),
+            data_start.checked_add(end).is_some_and(|e| e <= mmap.len()),
             "tensor {k:?} overflows shard"
         );
+        let file_offset = data_start + start;
         tensors.insert(
             k.clone(),
             TensorInfo {
@@ -514,4 +508,35 @@ pub fn encode_safetensors_bytes(
         out.extend_from_slice(data);
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse(header: &str, data_len: usize) -> Result<BTreeMap<String, TensorInfo>> {
+        let mut file = (header.len() as u64).to_le_bytes().to_vec();
+        file.extend_from_slice(header.as_bytes());
+        file.resize(file.len() + data_len, 0);
+        parse_safetensors_header(&file, 0).map(|(_, tensors)| tensors)
+    }
+
+    #[test]
+    fn corrupt_headers_are_rejected() {
+        let one = |shape: &str, start: u64, end: u64| {
+            format!(r#"{{"t":{{"dtype":"F32","shape":{shape},"data_offsets":[{start},{end}]}}}}"#)
+        };
+        let load = |header: &str, data_len| parse(header, data_len)?["t"].check_size("t");
+        load(&one("[2,4]", 0, 32), 32).unwrap();
+        for (what, header, data_len) in [
+            ("truncated data", one("[2,4]", 0, 32), 31),
+            ("size does not match shape", one("[2,3]", 0, 32), 32),
+            ("shape product overflows", one("[4294967296,4294967296]", 0, 32), 32),
+            ("end before start", one("[2,4]", 32, 0), 32),
+            ("offset overflows", one("[2,4]", u64::MAX - 31, u64::MAX), 32),
+            ("not JSON", "{\"t\":".to_string(), 32),
+        ] {
+            assert!(load(&header, data_len).is_err(), "{what}");
+        }
+    }
 }

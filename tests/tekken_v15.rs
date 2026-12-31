@@ -27,11 +27,11 @@ async fn check(native: bool) {
         {"role": "user", "content": "Again"}
     ])).unwrap();
     let with_thought = chonkmetal::scheduler::prepare_prompt_and_budget(
-        &tok, &messages, None, ReasoningEffort::High, None, None,
+        &tok, &messages, None, ReasoningEffort::High, None,
+        Some(&serde_json::json!({"preserve_thinking": true})),
     ).0;
     let without_thought = chonkmetal::scheduler::prepare_prompt_and_budget(
-        &tok, &messages, None, ReasoningEffort::High, None,
-        Some(&serde_json::json!({"preserve_thinking": false})),
+        &tok, &messages, None, ReasoningEffort::High, None, None,
     ).0;
     let mut expected = vec![tok.special.think];
     expected.extend(tok.encode_ordinary("A thought."));
@@ -81,9 +81,9 @@ async fn check(native: bool) {
                 "lanes": [{"suffix_messages": [last]}],
             }))
             .unwrap();
-            backend.validate_fork(&fork).unwrap();
+            backend.validate_fork(&fork).await.unwrap();
             let lane = fork.lanes.pop().unwrap();
-            let mut handle = backend.submit_fork_lane(label, 0, &mut fork, lane).unwrap();
+            let mut handle = backend.submit_fork_lane(label, 0, &mut fork, lane).await.unwrap();
             while handle.rx.recv().await.is_some() {}
             assert_eq!(
                 rx.try_recv().unwrap(),

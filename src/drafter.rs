@@ -151,7 +151,7 @@ impl LearnedDrafterState {
             .tensors
             .keys()
             .any(|k| k.contains("k_proj") || k.contains("v_proj"));
-        let sha = format!("{:x}", Sha256::digest(&st.mmap));
+        let sha = sha256_hex(&st.mmap);
 
         let info = DrafterAdapterInfo {
             path: st_path.to_string_lossy().into_owned(),
@@ -184,6 +184,27 @@ impl LearnedDrafterState {
             "drafter": info,
         }))
     }
+}
+
+/// SHA-256 through CommonCrypto, which uses the CPU's SHA instructions. The `sha2` crate's portable
+/// code takes ~3.5 s on a 1.8 GB drafter.
+fn sha256_hex(data: &[u8]) -> String {
+    extern "C" {
+        fn CC_SHA256_Init(ctx: *mut [u32; 32]) -> i32;
+        fn CC_SHA256_Update(ctx: *mut [u32; 32], data: *const u8, len: u32) -> i32;
+        fn CC_SHA256_Final(md: *mut u8, ctx: *mut [u32; 32]) -> i32;
+    }
+    // `CC_SHA256_CTX` is 26 `u32`s; `len` is 32-bit, so feed large files in chunks.
+    let mut ctx = [0u32; 32];
+    let mut md = [0u8; 32];
+    unsafe {
+        CC_SHA256_Init(&mut ctx);
+        for chunk in data.chunks(1 << 30) {
+            CC_SHA256_Update(&mut ctx, chunk.as_ptr(), chunk.len() as u32);
+        }
+        CC_SHA256_Final(md.as_mut_ptr(), &mut ctx);
+    }
+    md.iter().map(|b| format!("{b:02x}")).collect()
 }
 
 fn resolve_drafter_safetensors(path: &Path) -> Result<PathBuf> {
@@ -314,6 +335,14 @@ mod tests {
     use super::*;
     use crate::safetensors::{encode_safetensors_bytes, DType};
     use std::collections::BTreeMap;
+
+    #[test]
+    fn sha256_hex_matches_sha2_crate() {
+        for len in [0usize, 1, 63, 64, 65, 1_000_003] {
+            let data: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
+            assert_eq!(sha256_hex(&data), format!("{:x}", Sha256::digest(&data)), "len {len}");
+        }
+    }
 
     #[test]
     fn drafter_hot_reload_and_trace_recorder_jsonl() {

@@ -20,6 +20,7 @@ use half::bf16;
 use crate::config::{FfnKind, MixerKind, NemoChonkConfig, QuantMode};
 use crate::metal::{buf_as_slice, Buffer, MetalContext};
 use crate::safetensors::{DType, SafetensorsIndex, TensorInfo};
+use crate::shard_load::ShardLoad;
 use crate::tekken::TekkenTokenizer;
 
 /// OCP Microscaling FP4 (E2M1) 4-bit nibble lookup table.
@@ -1030,12 +1031,25 @@ pub fn inspect_checkpoint_cpu(model_dir: &Path) -> Result<(NemoChonkConfig, Chec
     Ok((config, summary))
 }
 
+/// Tensors to read before the ~47 GiB of experts: small ones decoded on the CPU while the weight
+/// structs are built, and every projection `AnePrefillEngine::new` scans on the GPU (~1.3 GiB).
+fn read_early(name: &str, info: &TensorInfo) -> bool {
+    info.nbytes <= 64 * 1024
+        || [".linear_attn.", ".self_attn.", ".mlp.w1."]
+            .iter()
+            .any(|part| name.contains(part))
+}
+
 impl NemoChonkWeights {
-    /// Load a NemoChonk MLX checkpoint zero-copy into Metal unified memory.
-    pub fn load(ctx: &MetalContext, model_dir: &Path) -> Result<Self> {
+    /// Start loading a NemoChonk MLX checkpoint into Metal unified memory.
+    ///
+    /// On return every [`read_early`] tensor is in place. All others hold garbage until
+    /// [`ShardLoad::finish`] on the returned handle succeeds.
+    pub fn start_load(ctx: &MetalContext, model_dir: &Path) -> Result<(Self, ShardLoad)> {
         let config = NemoChonkConfig::from_dir(model_dir)?;
         let mut index = SafetensorsIndex::open(model_dir)?;
-        let shard_buffers = index.load_shards_metal_aligned(ctx)?;
+        let (shard_buffers, load) = index.start_load_metal_aligned(ctx, read_early)?;
+        load.wait_early()?;
 
         let loader = WeightLoader {
             ctx,
@@ -1121,7 +1135,7 @@ impl NemoChonkWeights {
             None
         };
 
-        Ok(Self {
+        let weights = Self {
             _index: index,
             _shard_buffers: shard_buffers,
             config,
@@ -1131,7 +1145,8 @@ impl NemoChonkWeights {
             lm_head,
             layers,
             mtp,
-        })
+        };
+        Ok((weights, load))
     }
 }
 
@@ -1165,6 +1180,10 @@ impl<'a> WeightLoader<'a> {
             .index
             .info(name)
             .ok_or_else(|| anyhow!("missing tensor {name:?}"))?;
+        ensure!(
+            info.shard_idx + 1 == self.shard_buffers.len(),
+            "tensor {name:?} is read on the CPU but was not loaded early"
+        );
         let shard = &self.shard_buffers[info.shard_idx];
         let end = info.file_offset + info.nbytes;
         let all = crate::metal::buf_as_slice::<u8>(shard, end);
@@ -1423,6 +1442,37 @@ impl<'a> WeightLoader<'a> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn early_read_covers_everything_startup_touches_before_the_load_finishes() {
+        let info = |nbytes| TensorInfo {
+            shard_idx: 0,
+            dtype: DType::U32,
+            shape: vec![nbytes / 4],
+            file_offset: 0,
+            nbytes,
+        };
+        let big = info(1 << 20);
+        // `AnePrefillEngine::new` scans these on the GPU.
+        for proj in [
+            "linear_attn.q_proj",
+            "linear_attn.k_proj",
+            "linear_attn.v_proj",
+            "linear_attn.o_gate",
+            "self_attn.q_proj",
+            "self_attn.k_proj",
+            "self_attn.v_proj",
+            "mlp.w1",
+        ] {
+            for part in ["weight", "scales", "biases"] {
+                assert!(read_early(&format!("model.layers.3.{proj}.{part}"), &big), "{proj}.{part}");
+            }
+        }
+        // `load_f32_buf` decodes these on the CPU.
+        assert!(read_early("model.layers.3.attn_conn.read_weight", &info(12)));
+        assert!(!read_early("model.layers.3.mlp.switch_mlp.w1.weight", &big));
+        assert!(!read_early("lm_head.weight", &big));
+    }
 
     #[test]
     fn ue8m0_and_mxfp4_block_dequant_bit_exact() {

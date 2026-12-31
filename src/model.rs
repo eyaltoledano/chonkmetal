@@ -3,12 +3,13 @@
 
 use std::path::Path;
 
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Result};
 use bytemuck::{Pod, Zeroable};
 
 use objc2_metal::{MTLCommandBuffer, MTLCommandQueue};
 
-use crate::ane::{AnePrefillEngine, ANE_MAX_ROWS, OP_DENSE_W1, OP_DSA_QKV, OP_GDP_IN};
+use crate::ane::{AneEvent, AnePrefillEngine, AneStatus, ANE_MAX_ROWS, OP_DENSE_W1, OP_DSA_QKV, OP_GDP_IN};
+use crate::checkpoints::GpuCheckpoints;
 use crate::config::{NemoChonkConfig, RenormStrategy, RouterBiasSpace};
 use crate::dflash2::{DFlash2Drafter, Df2GatherArgs, DF2_ABSORB_CHUNK};
 use crate::lora::{LoraRegistry, LoraTarget};
@@ -16,6 +17,7 @@ use crate::metal::{
     buf_as_mut_slice, buf_as_slice, Buffer, ChonkKernels, CommandBuf, ComputePass, Grid,
     MetalContext,
 };
+use crate::residency::ResidentGroup;
 use crate::speculate::{SpecTree, SpecTreeTopology, TreeVerifyOutcome, MAX_TREE_NODES};
 use crate::state::{GpuStatePool, PAGE_TOKENS};
 use crate::weights::{
@@ -1165,7 +1167,12 @@ pub struct ChonkEngine {
     pub loras: LoraRegistry,
     pub mtp_lm_head_short: Option<ShortlistLmHead>,
     pub ane: Option<AnePrefillEngine>,
+    pub ane_status: AneStatus,
     pub dflash2: Option<DFlash2Drafter>,
+    /// Rewind points of earlier prompts. Disabled until the scheduler sets a budget.
+    pub checkpoints: GpuCheckpoints,
+    /// Bumped by every adapter reload, so state built with the old files is never reused.
+    pub(crate) adapter_epoch: u64,
     ws: Workspace,
     pending_cmd: Option<CommandBuf>,
     prime_in_flight: bool,
@@ -1182,47 +1189,100 @@ impl ChonkEngine {
         max_slots: usize,
         max_context: usize,
     ) -> Result<Self> {
-        Self::load_with_options(model_dir, adapters_dir, max_slots, max_context, false)
+        Self::load_with_options(model_dir, adapters_dir, max_slots, max_context, false, None)
     }
 
+    /// Load the target model and, if `dflash2_dir` is given, its DFlash2 drafter.
+    ///
+    /// The weight read dominates startup, so everything that can run beside it does: shader
+    /// compilation, state allocation, the ANE program load, and the drafter build.
     pub fn load_with_options(
         model_dir: &Path,
         adapters_dir: Option<&Path>,
         max_slots: usize,
         max_context: usize,
         skip_mtp_kv_pool: bool,
+        dflash2_dir: Option<&Path>,
     ) -> Result<Self> {
+        /// Lets startup threads borrow or return engine parts. Metal objects are thread-safe, and
+        /// no part is mutated while another thread can see it.
+        struct Shared<T>(T);
+        unsafe impl<T> Send for Shared<T> {}
+        unsafe impl<T> Sync for Shared<T> {}
+        impl<T> Shared<T> {
+            fn get(&self) -> &T {
+                &self.0
+            }
+        }
+
         let ctx = MetalContext::new()?;
-        let kernels = ChonkKernels::compile(&ctx)?;
-        let weights = NemoChonkWeights::load(&ctx, model_dir)?;
-        let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
-        let mtp_factor = 1 + usize::from(weights.mtp.is_some() && !skip_mtp_kv_pool);
-        // Size physical KV pool for trunk (plus MTP when not replaced by DFlash2) across ALL slots
-        // with headroom for COW tail pages and speculative verify bursts.
-        let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
-        let state = GpuStatePool::new(&ctx, &weights.config, max_slots, max_context, max_phys_pages)?;
         let max_m = (max_slots * 4).max(prefill_chunk_size()).max(512);
-        let loras = match adapters_dir {
-            Some(dir) => LoraRegistry::load_dir(&ctx, &weights.config, dir, max_m)?,
-            None => LoraRegistry::empty(&ctx, None, max_m)?,
-        };
-        let ane = AnePrefillEngine::new(&ctx, &weights);
-        let ws = Workspace::new(
-            &ctx,
-            &weights.config,
-            max_m,
-            max_context,
-            weights.max_num_experts(),
-        )?;
+        let ane_status = AneStatus::default();
+        let (weights, load, kernels, state, loras, ws, ane, dflash2) =
+            ctx.keep_resident(ResidentGroup::Engine, || -> Result<_> {
+                let (weights, load) = NemoChonkWeights::start_load(&ctx, model_dir)?;
+                let weights = Shared(weights);
+                let (engine_parts, ane, dflash2) = std::thread::scope(|s| {
+                    // Safe before the load finishes: this only reads tensors that `start_load` waited for.
+                    let ane_status = &ane_status;
+                    let ane = s.spawn(|| Shared(AnePrefillEngine::new(&ctx, weights.get(), ane_status)));
+                    let config = &weights.get().config;
+                    let dflash2 = dflash2_dir.map(|dir| {
+                        let ctx = &ctx;
+                        let config = Shared(config);
+                        s.spawn(move || {
+                            Shared(ctx.keep_resident(ResidentGroup::Drafter, || {
+                                DFlash2Drafter::load(ctx, dir, config.get(), max_slots, max_m)
+                            }))
+                        })
+                    });
+                    let engine_parts = (|| -> Result<_> {
+                        let kernels = ChonkKernels::compile(&ctx)?;
+                        let pages_per_slot = max_context.div_ceil(PAGE_TOKENS);
+                        let has_mtp = weights.get().mtp.is_some();
+                        let mtp_factor = 1 + usize::from(has_mtp && !skip_mtp_kv_pool);
+                        // Size physical KV pool for trunk (plus MTP when not replaced by DFlash2) across ALL
+                        // slots with headroom for COW tail pages and speculative verify bursts.
+                        let max_phys_pages = (max_slots * mtp_factor * pages_per_slot + 64).max(256);
+                        let state =
+                            GpuStatePool::new(&ctx, config, max_slots, max_context, max_phys_pages)?;
+                        let loras = ctx.keep_resident(ResidentGroup::Adapters, || match adapters_dir {
+                            Some(dir) => LoraRegistry::load_dir(&ctx, config, dir, max_m),
+                            None => LoraRegistry::empty(&ctx, None, max_m),
+                        })?;
+                        let max_experts = weights.get().max_num_experts();
+                        let ws = Workspace::new(&ctx, config, max_m, max_context, max_experts)?;
+                        Ok((kernels, state, loras, ws))
+                    })();
+                    (engine_parts, ane.join(), dflash2.map(|t| t.join()))
+                });
+                let (kernels, state, loras, ws) = engine_parts?;
+                let ane = ane.map_err(|_| anyhow!("ANE startup thread panicked"))?.0;
+                let dflash2 = match dflash2 {
+                    Some(joined) => Some(joined.map_err(|_| anyhow!("DFlash2 load thread panicked"))?.0?),
+                    None => None,
+                };
+                Ok((weights.0, load, kernels, state, loras, ws, ane, dflash2))
+            })?;
+        let (bytes, took) = load.finish()?;
+        let gib = bytes as f64 / (1u64 << 30) as f64;
+        eprintln!(
+            "[chonkmetal-load] read {gib:.2} GiB of weights in {:.2}s ({:.2} GiB/s)",
+            took.as_secs_f64(),
+            gib / took.as_secs_f64()
+        );
         Ok(Self {
             ctx,
             kernels,
-            weights,
+            weights: weights.0,
             state,
             loras,
             mtp_lm_head_short: None,
             ane,
-            dflash2: None,
+            ane_status,
+            dflash2,
+            checkpoints: GpuCheckpoints::new(0, || false),
+            adapter_epoch: 0,
             ws,
             pending_cmd: None,
             prime_in_flight: false,
@@ -1233,10 +1293,12 @@ impl ChonkEngine {
     /// MTP drafting (trunk verification always remains on full 262,144 vocab = 100% lossless!).
     pub fn load_mtp_shortlist(&mut self, path: &Path) -> Result<usize> {
         let spec = ShortlistSpec::from_file(path)?;
-        let short = ShortlistLmHead::from_lm_head(&self.ctx, &self.weights.lm_head, &spec)?;
-        let n = short.short_size;
-        self.mtp_lm_head_short = Some(short);
-        Ok(n)
+        self.ctx.keep_resident(ResidentGroup::Engine, || {
+            let short = ShortlistLmHead::from_lm_head(&self.ctx, &self.weights.lm_head, &spec)?;
+            let n = short.short_size;
+            self.mtp_lm_head_short = Some(short);
+            Ok(n)
+        })
     }
 
     pub fn shortlist_vocab_size(&self) -> Option<usize> {
@@ -1245,15 +1307,19 @@ impl ChonkEngine {
 
     /// Load a native NemoChonk `DFlash2DraftModel` checkpoint directory onto the GPU.
     pub fn load_dflash2(&mut self, dir: &Path) -> Result<()> {
-        let df2 = DFlash2Drafter::load(
-            &self.ctx,
-            dir,
-            &self.weights.config,
-            self.state.max_slots,
-            self.ws.max_m,
-        )?;
-        self.dflash2 = Some(df2);
-        Ok(())
+        self.ctx.keep_resident(ResidentGroup::Drafter, || {
+            let df2 = DFlash2Drafter::load(
+                &self.ctx,
+                dir,
+                &self.weights.config,
+                self.state.max_slots,
+                self.ws.max_m,
+            )?;
+            // Saved rings belong to the old drafter, and MTP priming depends on whether one is loaded.
+            self.clear_checkpoints();
+            self.dflash2 = Some(df2);
+            Ok(())
+        })
     }
 
     /// Fold a KV-invariant LoRA `.safetensors` patch in-place into the loaded DFlash2 drafter
@@ -1266,7 +1332,8 @@ impl ChonkEngine {
         let Some(ref mut df2) = self.dflash2 else {
             anyhow::bail!("DFlash2 drafter is not loaded; start chonkmetal with --drafter <dir> first");
         };
-        df2.apply_lora(&self.ctx, lora_path)
+        self.ctx
+            .keep_resident(ResidentGroup::Drafter, || df2.apply_lora(&self.ctx, lora_path))
     }
 
     pub fn dflash2_adapter_info(&self) -> Option<para_core::DrafterAdapterInfo> {
@@ -1274,7 +1341,10 @@ impl ChonkEngine {
     }
 
     pub fn unload_dflash2(&mut self) {
-        self.dflash2 = None;
+        self.ctx.keep_resident(ResidentGroup::Drafter, || {
+            self.clear_checkpoints();
+            self.dflash2 = None;
+        });
     }
 
     #[inline]
@@ -2169,14 +2239,21 @@ impl ChonkEngine {
         let Some(dir) = self.loras.catalog.dir.clone() else {
             return Ok(0);
         };
-        self.loras = LoraRegistry::load_dir(&self.ctx, &self.weights.config, &dir, self.ws.max_m)?;
-        Ok(self.loras.catalog.adapters.len())
+        self.ctx.keep_resident(ResidentGroup::Adapters, || {
+            self.loras =
+                LoraRegistry::load_dir(&self.ctx, &self.weights.config, &dir, self.ws.max_m)?;
+            self.adapter_epoch += 1;
+            self.checkpoints.drop_adapter_trails(&mut self.state.mgr.pool);
+            Ok(self.loras.catalog.adapters.len())
+        })
     }
 
     /// Hot-swap distilled multi-step `mtp.*` weights (`mtp_distilled.safetensors`, ~147 MiB BF16)
     /// directly onto the loaded MTP layer while keeping the 512 frozen MXFP4 experts & trunk untouched!
     pub fn apply_mtp_override(&mut self, path: &Path) -> Result<usize> {
-        self.weights.apply_mtp_override(&self.ctx, path)
+        self.ctx.keep_resident(ResidentGroup::Engine, || {
+            self.weights.apply_mtp_override(&self.ctx, path)
+        })
     }
 
     fn dispatch_linear(
@@ -5008,11 +5085,14 @@ impl ChonkEngine {
             mtp_intra,
             mtp_pos0,
         );
-        if !ane.failed() {
-            self.ane = Some(ane);
-        } else {
-            eprintln!("[chonkmetal-ane] ANE runtime failure detected; falling back to GPU-only prefill");
+        if let Some(reason) = ane.failure() {
+            // A failed evaluation still signals its event so the GPU does not hang, which means this
+            // chunk read rows the ANE never wrote. Fail the request instead of returning them.
+            let err = anyhow::anyhow!("ANE prefill failed ({reason}); later requests use the GPU");
+            self.ane_status.apply(AneEvent::RuntimeFailed(reason));
+            return Err(err);
         }
+        self.ane = Some(ane);
         res
     }
 
@@ -7444,6 +7524,11 @@ impl ChonkEngine {
 
         self.state.mgr.mtp_seq[slot].seq_len += 1;
         Ok(buf_as_slice::<u32>(&self.ws.top2_ids, 2)[0])
+    }
+
+    /// Greedy token of the last prefill chunk (valid until the next forward pass).
+    pub(crate) fn last_row_argmax(&self) -> u32 {
+        buf_as_slice::<u32>(&self.ws.argmax_ids, 1)[0]
     }
 
     pub fn logits_row_f32(&self, row: usize) -> &[f32] {

@@ -9,7 +9,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::ptr::NonNull;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use anyhow::{anyhow, ensure, Context, Result};
 use objc2::rc::Retained;
@@ -21,6 +21,8 @@ use objc2_metal::{
     MTLComputePipelineState, MTLCreateSystemDefaultDevice, MTLDevice, MTLDispatchType,
     MTLGPUFamily, MTLLanguageVersion, MTLLibrary, MTLResource, MTLResourceOptions, MTLSize,
 };
+
+use crate::residency::{GpuResidency, ResidentGroup, TrackedBuffer};
 
 pub type Buffer = Retained<ProtocolObject<dyn MTLBuffer>>;
 pub type Pipeline = Retained<ProtocolObject<dyn MTLComputePipelineState>>;
@@ -51,6 +53,13 @@ pub struct MetalContext {
     queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
     libraries: Mutex<HashMap<&'static str, Retained<ProtocolObject<dyn MTLLibrary>>>>,
     pipelines: Mutex<HashMap<(&'static str, &'static str), Pipeline>>,
+    residency: Option<Arc<GpuResidency>>,
+}
+
+thread_local! {
+    /// Buffers allocated by each [`MetalContext::keep_resident`] running on this thread, innermost
+    /// last. Per thread, so loaders running side by side never mix up their buffers.
+    static TRACKED: RefCell<Vec<Vec<TrackedBuffer>>> = const { RefCell::new(Vec::new()) };
 }
 
 // Metal devices/queues/libraries are thread-safe per Apple Metal specification.
@@ -64,12 +73,48 @@ impl MetalContext {
         let queue = device
             .newCommandQueue()
             .ok_or_else(|| anyhow!("failed to create MTLCommandQueue"))?;
+        let residency = GpuResidency::from_env(&device);
         Ok(Self {
             device,
             queue,
             libraries: Mutex::new(HashMap::new()),
             pipelines: Mutex::new(HashMap::new()),
+            residency,
         })
+    }
+
+    /// `None` when the GPU memory hold is disabled or unsupported.
+    pub fn residency(&self) -> Option<&Arc<GpuResidency>> {
+        self.residency.as_ref()
+    }
+
+    /// Run `build` and keep every buffer it leaves alive resident as part of `group`.
+    ///
+    /// Buffers it allocates and drops (staging) are not kept, and group members replaced by
+    /// `build` are released, so assign the new value inside the closure. Only allocations on the
+    /// calling thread count: a thread that `build` spawns needs a `keep_resident` of its own.
+    pub fn keep_resident<T>(
+        &self,
+        group: ResidentGroup,
+        build: impl FnOnce() -> T,
+    ) -> T {
+        let Some(residency) = &self.residency else {
+            return build();
+        };
+        TRACKED.with_borrow_mut(|scopes| scopes.push(Vec::new()));
+        let built = build();
+        let tracked = TRACKED.with_borrow_mut(|scopes| scopes.pop()).unwrap_or_default();
+        residency.update_group(&self.device, group, tracked);
+        built
+    }
+
+    fn track(&self, buf: Buffer) -> Buffer {
+        TRACKED.with_borrow_mut(|scopes| {
+            if let Some(tracked) = scopes.last_mut() {
+                tracked.push(TrackedBuffer::from_retained(&buf));
+            }
+        });
+        buf
     }
 
     pub fn device(&self) -> &ProtocolObject<dyn MTLDevice> {
@@ -150,7 +195,7 @@ impl MetalContext {
         unsafe {
             core::ptr::write_bytes(buf.contents().as_ptr().cast::<u8>(), 0, alloc_len);
         }
-        Ok(buf)
+        Ok(self.track(buf))
     }
 
     /// Uninitialized shared unified-memory buffer (skips redundant memset when caller overwrites all bytes).
@@ -158,6 +203,7 @@ impl MetalContext {
         let alloc_len = len.max(16);
         self.device
             .newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModeShared)
+            .map(|buf| self.track(buf))
             .ok_or_else(|| anyhow!("failed to allocate {alloc_len}-byte shared buffer"))
     }
 
@@ -166,6 +212,7 @@ impl MetalContext {
         let alloc_len = len.max(16);
         self.device
             .newBufferWithLength_options(alloc_len, MTLResourceOptions::StorageModePrivate)
+            .map(|buf| self.track(buf))
             .ok_or_else(|| anyhow!("failed to allocate {alloc_len}-byte private buffer"))
     }
 
@@ -196,6 +243,7 @@ impl MetalContext {
                 MTLResourceOptions::StorageModeShared,
                 None,
             )
+            .map(|buf| self.track(buf))
             .ok_or_else(|| anyhow!("newBufferWithBytesNoCopy failed for {len} bytes"))
     }
 

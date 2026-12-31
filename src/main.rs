@@ -5,13 +5,14 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Context, Result};
 use clap::{Parser, Subcommand};
 use para_core::{RawChatMessage, ReasoningEffort};
 use serde_json::Value;
 
 use chonkmetal::chat_protocol::{render_mistral_v15_prompt, ThinkBudgetStream};
 use chonkmetal::dflash2::{default_drafter_adapter_path, DFlash2Config};
+use chonkmetal::drafter::LearnedDrafterState;
 use chonkmetal::model::ChonkEngine;
 use chonkmetal::scheduler::{SchedulerHandle, PREFILL_CHUNK};
 use chonkmetal::server::{build_chonk_router, ChonkBackend};
@@ -450,7 +451,19 @@ async fn cmd_serve(
     });
     let tok = Arc::new(TekkenTokenizer::from_dir(&model)?);
     let t0 = Instant::now();
-    let skip_mtp_kv_pool = drafter.as_deref().is_some_and(DFlash2Config::is_dflash2_dir)
+    // Hashes the whole drafter file, so it runs beside the weight read.
+    let drafter_state = std::thread::spawn({
+        let drafter = drafter.clone();
+        move || {
+            let mut state = LearnedDrafterState::native(tree_spec_active);
+            if let Some(ref p) = drafter {
+                let _ = state.reload(Some(p));
+            }
+            state
+        }
+    });
+    let dflash2_dir = drafter.as_deref().filter(|d| DFlash2Config::is_dflash2_dir(d));
+    let skip_mtp_kv_pool = dflash2_dir.is_some()
         && std::env::var_os("CHONKMETAL_PRIME_MTP_WITH_DF2").is_none();
     let adapters_dir = adapters.or_else(|| {
         std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".chonkmetal").join("adapters"))
@@ -464,6 +477,7 @@ async fn cmd_serve(
         slots,
         context,
         skip_mtp_kv_pool,
+        dflash2_dir,
     )?;
     if let Some(ref mp) = mtp_weights {
         let n = engine.apply_mtp_override(mp)?;
@@ -480,13 +494,10 @@ async fn cmd_serve(
             engine.config().vocab_size
         );
     }
-    if let Some(ref dp) = drafter {
-        if DFlash2Config::is_dflash2_dir(dp) {
-            engine.load_dflash2(dp)?;
-            let auto_lora = drafter_lora.or_else(default_drafter_adapter_path);
-            if let Some(ref lp) = auto_lora {
-                engine.apply_dflash2_lora(Some(lp))?;
-            }
+    if engine.has_dflash2() {
+        let auto_lora = drafter_lora.or_else(default_drafter_adapter_path);
+        if let Some(ref lp) = auto_lora {
+            engine.apply_dflash2_lora(Some(lp))?;
         }
     }
     let eff_mtp = if engine.weights.mtp.is_some() {
@@ -520,7 +531,9 @@ async fn cmd_serve(
         context,
         eff_mtp,
         tree_spec_active,
-        drafter,
+        drafter_state
+            .join()
+            .map_err(|_| anyhow!("drafter metadata thread panicked"))?,
         trace_out,
         replay_dir,
         static_trie,
