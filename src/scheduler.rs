@@ -80,6 +80,8 @@ pub struct ScheduledRequest {
     pub adapter_label: Option<String>,
     pub think_lora_scale: f32,
     pub answer_lora_scale: f32,
+    pub think_ramp_start: Option<u32>,
+    pub think_ramp_tokens: Option<u32>,
     pub draft_hints: Vec<Vec<u32>>,
     pub tx: tokio_mpsc::UnboundedSender<StreamEvent>,
 }
@@ -490,9 +492,18 @@ impl ActiveLane {
         self.req.record_dflash.unwrap_or_else(is_recording_enabled)
     }
 
+    fn current_think_scale(&self) -> f32 {
+        compute_think_scale(
+            self.req.think_lora_scale,
+            self.stream.reasoning_tokens,
+            self.req.think_ramp_start,
+            self.req.think_ramp_tokens,
+        )
+    }
+
     fn effective_adapters(&self) -> Vec<(usize, f32)> {
         if self.stream.is_in_think() {
-            scale_adapters(&self.req.adapters, self.req.think_lora_scale)
+            scale_adapters(&self.req.adapters, self.current_think_scale())
         } else {
             scale_adapters(&self.req.adapters, self.req.answer_lora_scale)
         }
@@ -500,12 +511,13 @@ impl ActiveLane {
 
     fn has_phase_gated_adapter(&self) -> bool {
         !self.req.adapters.is_empty()
-            && (self.req.think_lora_scale - self.req.answer_lora_scale).abs() > 1e-6
+            && ((self.req.think_lora_scale - self.req.answer_lora_scale).abs() > 1e-6
+                || self.req.think_ramp_start.is_some())
     }
 
     fn phase_adapter_pair(&self) -> (Vec<(usize, f32)>, Vec<(usize, f32)>) {
         (
-            scale_adapters(&self.req.adapters, self.req.think_lora_scale),
+            scale_adapters(&self.req.adapters, self.current_think_scale()),
             scale_adapters(&self.req.adapters, self.req.answer_lora_scale),
         )
     }
@@ -3962,6 +3974,27 @@ pub fn max_blend_slots() -> usize {
     MAX_BLEND_SLOTS
 }
 
+fn compute_think_scale(
+    base_scale: f32,
+    reasoning_tokens: usize,
+    ramp_start: Option<u32>,
+    ramp_tokens: Option<u32>,
+) -> f32 {
+    let Some(start) = ramp_start else {
+        return base_scale;
+    };
+    let rt = reasoning_tokens as u32;
+    if rt < start {
+        return 0.0;
+    }
+    let span = ramp_tokens.unwrap_or(0);
+    if span == 0 {
+        return base_scale;
+    }
+    let frac = ((rt - start) as f32 / span as f32).clamp(0.0, 1.0);
+    base_scale * frac
+}
+
 fn next_think_state(
     in_think: bool,
     think_closed: bool,
@@ -4111,5 +4144,17 @@ mod prefill_tests {
         assert!(!flags[1], "node 1 is [/THINK] -> answer scale");
         assert!(flags[2], "sibling branch 2 stays in think");
         assert!(!flags[3], "child of [/THINK] stays on answer scale even on stray [THINK]");
+    }
+
+    #[test]
+    fn compute_think_scale_ramps_linearly_and_preserves_default() {
+        assert_eq!(compute_think_scale(0.8, 0, None, None), 0.8);
+        assert_eq!(compute_think_scale(1.0, 0, Some(96), Some(128)), 0.0);
+        assert_eq!(compute_think_scale(1.0, 95, Some(96), Some(128)), 0.0);
+        assert_eq!(compute_think_scale(1.0, 96, Some(96), Some(128)), 0.0);
+        assert!((compute_think_scale(1.0, 160, Some(96), Some(128)) - 0.5).abs() < 1e-6);
+        assert_eq!(compute_think_scale(1.0, 224, Some(96), Some(128)), 1.0);
+        assert_eq!(compute_think_scale(1.0, 999, Some(96), Some(128)), 1.0);
+        assert_eq!(compute_think_scale(0.75, 100, Some(100), Some(0)), 0.75);
     }
 }

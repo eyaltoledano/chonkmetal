@@ -476,6 +476,8 @@ impl ParaBackend for ChonkBackend {
                     adapter_label,
                     think_lora_scale,
                     answer_lora_scale,
+                    think_ramp_start: req.think_ramp_start,
+                    think_ramp_tokens: req.think_ramp_tokens,
                     draft_hints,
                     tx,
                 }))
@@ -623,6 +625,8 @@ impl ParaBackend for ChonkBackend {
                     adapter_label: adapter_label.clone(),
                     think_lora_scale,
                     answer_lora_scale,
+                    think_ramp_start: lane.think_ramp_start.or(req.think_ramp_start),
+                    think_ramp_tokens: lane.think_ramp_tokens.or(req.think_ramp_tokens),
                     draft_hints,
                     tx,
                 }))

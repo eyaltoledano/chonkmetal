@@ -254,6 +254,10 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub answer_lora_scale: Option<f32>,
     #[serde(default)]
+    pub think_ramp_start: Option<u32>,
+    #[serde(default)]
+    pub think_ramp_tokens: Option<u32>,
+    #[serde(default)]
     pub draft_hints: Option<Vec<String>>,
     /// OpenAI Predicted Outputs (`{"type":"content","content":"..."}`) for BurstEdit suffix seeding.
     #[serde(default)]
@@ -309,6 +313,10 @@ pub struct ForkLaneSpec {
     #[serde(default)]
     pub answer_lora_scale: Option<f32>,
     #[serde(default)]
+    pub think_ramp_start: Option<u32>,
+    #[serde(default)]
+    pub think_ramp_tokens: Option<u32>,
+    #[serde(default)]
     pub draft_hints: Option<Vec<String>>,
     #[serde(default)]
     pub tools: Option<Vec<Value>>,
@@ -336,6 +344,10 @@ pub struct ForkBatchRequest {
     pub think_lora_scale: Option<f32>,
     #[serde(default)]
     pub answer_lora_scale: Option<f32>,
+    #[serde(default)]
+    pub think_ramp_start: Option<u32>,
+    #[serde(default)]
+    pub think_ramp_tokens: Option<u32>,
     #[serde(default)]
     pub draft_hints: Option<Vec<String>>,
     #[serde(default)]

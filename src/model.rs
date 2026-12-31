@@ -1274,7 +1274,7 @@ impl ChonkEngine {
         Ok(Self {
             ctx,
             kernels,
-            weights: weights.0,
+            weights,
             state,
             loras,
             mtp_lm_head_short: None,
@@ -1307,6 +1307,8 @@ impl ChonkEngine {
 
     /// Load a native NemoChonk `DFlash2DraftModel` checkpoint directory onto the GPU.
     pub fn load_dflash2(&mut self, dir: &Path) -> Result<()> {
+        // Saved rings belong to the old drafter, and MTP priming depends on whether one is loaded.
+        self.clear_checkpoints();
         self.ctx.keep_resident(ResidentGroup::Drafter, || {
             let df2 = DFlash2Drafter::load(
                 &self.ctx,
@@ -1315,8 +1317,6 @@ impl ChonkEngine {
                 self.state.max_slots,
                 self.ws.max_m,
             )?;
-            // Saved rings belong to the old drafter, and MTP priming depends on whether one is loaded.
-            self.clear_checkpoints();
             self.dflash2 = Some(df2);
             Ok(())
         })
@@ -1341,10 +1341,9 @@ impl ChonkEngine {
     }
 
     pub fn unload_dflash2(&mut self) {
-        self.ctx.keep_resident(ResidentGroup::Drafter, || {
-            self.clear_checkpoints();
-            self.dflash2 = None;
-        });
+        self.clear_checkpoints();
+        self.ctx
+            .keep_resident(ResidentGroup::Drafter, || self.dflash2 = None);
     }
 
     #[inline]
