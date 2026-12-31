@@ -54,8 +54,12 @@ pub struct MetalContext {
     libraries: Mutex<HashMap<&'static str, Retained<ProtocolObject<dyn MTLLibrary>>>>,
     pipelines: Mutex<HashMap<(&'static str, &'static str), Pipeline>>,
     residency: Option<Arc<GpuResidency>>,
-    /// Buffers allocated while [`Self::keep_resident`] runs.
-    tracked: Mutex<Option<Vec<TrackedBuffer>>>,
+}
+
+thread_local! {
+    /// Buffers allocated by each [`MetalContext::keep_resident`] running on this thread, innermost
+    /// last. Per thread, so loaders running side by side never mix up their buffers.
+    static TRACKED: RefCell<Vec<Vec<TrackedBuffer>>> = const { RefCell::new(Vec::new()) };
 }
 
 // Metal devices/queues/libraries are thread-safe per Apple Metal specification.
@@ -76,7 +80,6 @@ impl MetalContext {
             libraries: Mutex::new(HashMap::new()),
             pipelines: Mutex::new(HashMap::new()),
             residency,
-            tracked: Mutex::new(None),
         })
     }
 
@@ -88,7 +91,8 @@ impl MetalContext {
     /// Run `build` and keep every buffer it leaves alive resident as part of `group`.
     ///
     /// Buffers it allocates and drops (staging) are not kept, and group members replaced by
-    /// `build` are released, so assign the new value inside the closure.
+    /// `build` are released, so assign the new value inside the closure. Only allocations on the
+    /// calling thread count: a thread that `build` spawns needs a `keep_resident` of its own.
     pub fn keep_resident<T>(
         &self,
         group: ResidentGroup,
@@ -97,17 +101,19 @@ impl MetalContext {
         let Some(residency) = &self.residency else {
             return build();
         };
-        *self.tracked.lock().unwrap() = Some(Vec::new());
+        TRACKED.with_borrow_mut(|scopes| scopes.push(Vec::new()));
         let built = build();
-        let tracked = self.tracked.lock().unwrap().take().unwrap_or_default();
+        let tracked = TRACKED.with_borrow_mut(|scopes| scopes.pop()).unwrap_or_default();
         residency.update_group(&self.device, group, tracked);
         built
     }
 
     fn track(&self, buf: Buffer) -> Buffer {
-        if let Some(tracked) = self.tracked.lock().unwrap().as_mut() {
-            tracked.push(TrackedBuffer::from_retained(&buf));
-        }
+        TRACKED.with_borrow_mut(|scopes| {
+            if let Some(tracked) = scopes.last_mut() {
+                tracked.push(TrackedBuffer::from_retained(&buf));
+            }
+        });
         buf
     }
 

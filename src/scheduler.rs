@@ -154,6 +154,13 @@ pub struct SchedulerMetrics {
 }
 
 impl SchedulerMetrics {
+    pub fn gpu_residency_json(&self) -> Value {
+        match &self.gpu_residency {
+            Some(r) => r.snapshot(),
+            None => json!({ "state": "off" }),
+        }
+    }
+
     pub fn speculative_breakdown(&self) -> SpeculativeBreakdown {
         SpeculativeBreakdown {
             neural: DraftSourceMetrics::from_counts(
@@ -215,7 +222,7 @@ impl SchedulerMetrics {
             "last": last,
             "live": live,
             "drafter_adapter": self.drafter_adapter.lock().unwrap().clone(),
-            "gpu_residency": self.gpu_residency.as_ref().map(|r| r.snapshot()),
+            "gpu_residency": self.gpu_residency_json(),
             "speculative": {
                 "neural": neural,
                 "tree": tree,
@@ -861,6 +868,9 @@ fn run_live_engine_loop(
     static_trie: Option<Arc<StaticCodingTrie>>,
 ) {
     let residency = engine.ctx.residency().cloned();
+    if let Some(r) = &residency {
+        r.log_start(engine.ctx.current_allocated_bytes());
+    }
     // Some while there is inference to do; dropped on idle, which starts the hold window.
     let mut gpu_work = residency.as_ref().map(|r| r.begin_work());
     let mut pending: Vec<ScheduledRequest> = Vec::new();
