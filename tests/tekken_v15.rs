@@ -59,9 +59,9 @@ async fn check(native: bool) {
                 "lanes": [{"suffix_messages": [last]}],
             }))
             .unwrap();
-            backend.validate_fork(&fork).unwrap();
+            backend.validate_fork(&fork).await.unwrap();
             let lane = fork.lanes.pop().unwrap();
-            let mut handle = backend.submit_fork_lane(label, 0, &mut fork, lane).unwrap();
+            let mut handle = backend.submit_fork_lane(label, 0, &mut fork, lane).await.unwrap();
             while handle.rx.recv().await.is_some() {}
             assert_eq!(
                 rx.try_recv().unwrap(),

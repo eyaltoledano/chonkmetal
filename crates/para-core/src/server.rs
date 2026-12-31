@@ -43,8 +43,13 @@ pub trait ParaBackend: Send + Sync + 'static {
     }
 
     fn health(&self) -> Value;
-    fn validate_fork(&self, _req: &ForkBatchRequest) -> Result<(), BackendError> {
-        Ok(())
+    /// Check every lane before anything is primed or submitted. Must not block: a backend that
+    /// tokenizes here does it off the async workers.
+    fn validate_fork<'a>(
+        &'a self,
+        _req: &'a ForkBatchRequest,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async { Ok(()) })
     }
     fn models(&self) -> Value;
     fn metrics(&self) -> Value;
@@ -120,13 +125,13 @@ pub trait ParaBackend: Send + Sync + 'static {
         effort: ReasoningEffort,
     ) -> BoxFuture<'a, Result<(usize, usize), BackendError>>;
 
-    fn submit_fork_lane(
-        &self,
-        batch_id: &str,
+    fn submit_fork_lane<'a>(
+        &'a self,
+        batch_id: &'a str,
         idx: usize,
-        req: &mut ForkBatchRequest,
+        req: &'a mut ForkBatchRequest,
         lane: ForkLaneSpec,
-    ) -> Result<LaneHandle, BackendError>;
+    ) -> BoxFuture<'a, Result<LaneHandle, BackendError>>;
 }
 
 struct ServerState {
@@ -388,7 +393,7 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
     }
 
     // Validate expanded prefix and every lane BEFORE priming, dispatching siblings, or opening SSE.
-    if let Err(err) = st.backend.validate_fork(&req) {
+    if let Err(err) = st.backend.validate_fork(&req).await {
         return error_response(err);
     }
 
@@ -438,6 +443,10 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
 
             let mut lane_tasks = Vec::with_capacity(req.lanes.len());
             for (idx, lane) in std::mem::take(&mut req.lanes).into_iter().enumerate() {
+                let submitted = tokio::select! {
+                    _ = sse_tx.closed() => return,
+                    result = backend_bg.submit_fork_lane(&batch_id, idx, &mut req, lane) => result,
+                };
                 let LaneHandle {
                     id: lane_id,
                     loop_passes: eff_lp,
@@ -445,7 +454,7 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
                     max_tokens,
                     rx: mut lrx,
                     ..
-                } = match backend_bg.submit_fork_lane(&batch_id, idx, &mut req, lane) {
+                } = match submitted {
                     Ok(h) => h,
                     Err(err) => {
                         let _ = emit(&sse_tx, json!({ "type": "error", "message": err.message }));
@@ -677,7 +686,7 @@ async fn run_fork(st: Arc<ServerState>, mut req: ForkBatchRequest) -> Response {
 
     let mut handles = Vec::with_capacity(req.lanes.len());
     for (idx, lane) in std::mem::take(&mut req.lanes).into_iter().enumerate() {
-        match st.backend.submit_fork_lane(&batch_id, idx, &mut req, lane) {
+        match st.backend.submit_fork_lane(&batch_id, idx, &mut req, lane).await {
             Ok(handle) => handles.push(handle),
             Err(err) => return error_response(err),
         }
