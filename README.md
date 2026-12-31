@@ -27,7 +27,10 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 - **Instant `<1ms` Zero-Copy GPU Prefix Forking & Multi-Turn L2 Prefix Caching**:
   - Atomic copy-on-write refcounted paged DSA KV + Lightning Indexer cache (`64` tokens/page, `11.25 KB/token` across all 9 attention layers) shares all full prefix pages with O(1) refcount retains (`0` bytes copied) + single COW tail page blit
   - Single batched `MTLBlitCommandEncoder` clones all 32 GDP recurrent states (`28.4 MB` total, `<0.1 ms` GPU DMA on M4 Max)
-  - Automatic prompt-end checkpointing and exact-match prefix reuse across multi-turn chats with thinking and tool-call turns
+  - RAM prefix checkpoints, kept apart from the serving slots: every prompt leaves saved GDP states ("rewind points") just before its end and 1K, 2K, 4K... tokens back, so an identical repeat, an edited tail, interleaved chats and a retry after a mid-prefill disconnect resume at the last saved point they share instead of at token 0
+    - `CHONKMETAL_PREFIX_RAM_MB` sets the budget (default 2048, at most a quarter of the GPU memory left after the model loads; `0`, or anything under 192, returns to one checkpoint in an idle slot). Least recently used prompts go first when the budget or the KV page pool runs out; usage is under `prefix_checkpoints` in `/metrics`, and `DELETE /v1/prefixes` clears it
+    - When macOS reports memory pressure, or a save or restore fails, the store empties itself, logs one `[chonkmetal-prefix]` line and falls back to the idle-slot checkpoint. It fills again after 30 s without pressure
+    - Reuse is keyed by the effective adapters of the prompt (after `answer_lora_scale`): state built under one adapter never serves another or the base model, and `/v1/adapters/reload` drops adapter state. `/v1/fork_batch` lanes still share their base-model prefix by design
   - Disk-backed L2 prefix cache (`~/.cache/chonkmetal/l2_prefix/*.ckl2`, 4 GiB LRU): automatically persists reusable system + tool prefixes and explicit `cache_history: true` multi-turn checkpoints (full GDP + paged DSA KV/indexer + DFlash2 rings), restoring 5.5K-token sessions in `~75 to 100 ms` across RAM eviction or server restarts (`55x to 73x` faster than cold prefill)
 - **4-Way Blended KV-Invariant LoRA (`max_blend_slots: 4`) + Local Pure-MLX 95B Trainer**:
   - Auto-discovers `~/.chonkmetal/adapters/*.safetensors` on startup with live `POST /v1/adapters/reload`
@@ -98,6 +101,8 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/kernels.metal` | Complete Metal 3.2 MSL shader library (coalesced MXFP4 MoE, fused GDP + ReplaySSM, Split-K tree DSA, tiled Lightning Indexer, SGMV LoRA) |
 | `src/metal.rs` | `objc2-metal` 3.2 runtime, compute passes + indirect dispatch, hardware blit encoders, pipeline cache |
 | `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
+| `src/checkpoints.rs` | RAM prefix checkpoint store: rewind points, adapter keys, longest-prefix lookup, byte/page eviction, and the Metal save/restore blits |
+| `src/faults.rs` | Test-only fault injection (`--features fault-injection`): memory pressure, failed GPU copies and allocations, damaged restores, a small KV pool. Compiled out of normal builds |
 | `src/lora.rs` | Adapter loader, 4-way blend parser, per-lane SGMV Metal dispatcher |
 | `src/model.rs` | 40-layer trunk + MTP forward pass, rollback/compaction, sampler |
 | `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
