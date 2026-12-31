@@ -12,6 +12,7 @@ use crate::ane::{AneEvent, AnePrefillEngine, AneStatus, ANE_MAX_ROWS, OP_DENSE_W
 use crate::checkpoints::GpuCheckpoints;
 use crate::config::{NemoChonkConfig, RenormStrategy, RouterBiasSpace};
 use crate::dflash2::{DFlash2Drafter, Df2GatherArgs, DF2_ABSORB_CHUNK};
+use crate::lane_drafter::{LaneDrafterMode, MtpEvent, MtpPosition, MtpState, MTP_QUEUE_ROWS};
 use crate::lora::{LoraRegistry, LoraTarget};
 use crate::metal::{
     buf_as_mut_slice, buf_as_slice, Buffer, ChonkKernels, CommandBuf, ComputePass, Grid,
@@ -1174,6 +1175,8 @@ pub struct ChonkEngine {
     /// Bumped by every adapter reload, so state built with the old files is never reused.
     pub(crate) adapter_epoch: u64,
     ws: Workspace,
+    /// How steps with two or more lanes draft (see `lane_drafter::pick_step_drafter`).
+    pub lane_drafter: LaneDrafterMode,
     pending_cmd: Option<CommandBuf>,
     prime_in_flight: bool,
 }
@@ -1284,6 +1287,7 @@ impl ChonkEngine {
             checkpoints: GpuCheckpoints::new(0, || false),
             adapter_epoch: 0,
             ws,
+            lane_drafter: LaneDrafterMode::default(),
             pending_cmd: None,
             prime_in_flight: false,
         })
@@ -1357,6 +1361,30 @@ impl ChonkEngine {
     #[inline]
     pub fn dflash2_replaces_mtp(&self) -> bool {
         self.dflash2.is_some() && std::env::var_os("CHONKMETAL_PRIME_MTP_WITH_DF2").is_none()
+    }
+
+    /// Set how steps with several lanes draft. Call once, after the drafters are loaded and before
+    /// any slot holds tokens: it decides whether MTP entries live in the trunk's KV pages.
+    pub fn configure_lane_drafter(&mut self, mode: LaneDrafterMode, max_mtp_depth: usize) {
+        debug_assert!(self.state.mgr.trunk_seq.iter().all(|s| s.seq_len == 0));
+        self.lane_drafter = mode;
+        self.state.mgr.mtp_in_trunk_pages = self.dflash2_replaces_mtp()
+            && self.weights.mtp.is_some()
+            && max_mtp_depth > 0
+            && mode == LaneDrafterMode::Auto;
+    }
+
+    /// DFlash2 drafts for single lanes while every step also keeps the MTP cache complete, so a
+    /// second lane can join and draft with MTP at once.
+    #[inline]
+    pub fn mtp_rides_dflash2(&self) -> bool {
+        self.dflash2.is_some() && self.state.mgr.mtp_in_trunk_pages
+    }
+
+    /// An MTP draft can start in `slot`, now or after [`mtp_reopen`](Self::mtp_reopen).
+    #[inline]
+    pub fn mtp_usable(&self, slot: usize) -> bool {
+        self.weights.mtp.is_some() && self.state.mgr.mtp_position(slot).state() != MtpState::Behind
     }
 
     #[inline]
@@ -1444,6 +1472,7 @@ impl ChonkEngine {
 
     /// Fork a slot across BOTH target trunk/MTP state and DFlash2 KV rings.
     pub fn fork_slot_all(&mut self, src: usize, dst: usize) -> Result<()> {
+        self.mtp_reopen(&[src])?;
         self.wait_pending_async();
         self.state.fork_slot(&self.ctx, src, dst)?;
         if let Some(ref mut df2) = self.dflash2 {
@@ -1464,6 +1493,10 @@ impl ChonkEngine {
         h.update(&(self.state.kv_page_bytes as u64).to_le_bytes());
         h.update(&(self.state.idx_page_bytes as u64).to_le_bytes());
         h.update(&[u8::from(self.dflash2.is_some()), u8::from(self.dflash2_replaces_mtp())]);
+        if self.state.mgr.mtp_in_trunk_pages {
+            // These capsules carry MTP entries inside the trunk pages; other layouts cannot load them.
+            h.update(b"mtp-in-trunk-pages");
+        }
         if let Some(ref df2) = self.dflash2 {
             h.update(&(df2.config.num_layers as u64).to_le_bytes());
             h.update(&(df2.config.kv_width() as u64).to_le_bytes());
@@ -1499,8 +1532,9 @@ impl ChonkEngine {
         prompt_tokens: &[u32],
         model_sig: &str,
     ) -> Result<(crate::l2_prefix::L2CapsuleMeta, Vec<u8>)> {
-        self.wait_pending_async();
         ensure!(slot < self.state.max_slots, "slot {slot} out of bounds");
+        self.mtp_reopen(&[slot])?;
+        self.wait_pending_async();
         let seq_len = self.state.mgr.trunk_seq[slot].seq_len;
         ensure!(
             seq_len == prompt_tokens.len() && seq_len > 0,
@@ -1828,6 +1862,24 @@ impl ChonkEngine {
         &mut self,
         items: &[(usize, usize, usize, usize)],
     ) -> Result<()> {
+        self.dflash2_absorb_multilane(items, true)
+    }
+
+    /// [`dflash2_absorb_multilane_contiguous`](Self::dflash2_absorb_multilane_contiguous) without the
+    /// CPU wait, for steps that commit more GPU work right after it. The queue is FIFO and the next
+    /// trunk pass waits, so the shared row list is never rewritten while the GPU reads it.
+    pub fn dflash2_absorb_multilane_async(
+        &mut self,
+        items: &[(usize, usize, usize, usize)],
+    ) -> Result<()> {
+        self.dflash2_absorb_multilane(items, false)
+    }
+
+    fn dflash2_absorb_multilane(
+        &mut self,
+        items: &[(usize, usize, usize, usize)],
+        wait: bool,
+    ) -> Result<()> {
         if self.dflash2.is_none() || items.is_empty() {
             return Ok(());
         }
@@ -1863,7 +1915,11 @@ impl ChonkEngine {
             let total_rows: usize = items.iter().map(|it| it.3).sum();
             if total_rows > 0 {
                 df2.encode_absorb_multilane(&pass, items, &disp)?;
-                pass.commit_wait();
+                if wait {
+                    pass.commit_wait();
+                } else {
+                    self.pending_cmd = Some(pass.commit_async());
+                }
             }
         }
         if let Some(ref mut df2) = self.dflash2 {
@@ -5924,9 +5980,13 @@ impl ChonkEngine {
     ) -> Result<(Option<u32>, usize)> {
         let m = chunk.len();
         ensure!(m > 0 && m <= self.ws.max_m, "invalid prefill chunk len={m}");
+        // The chunk supplies the token for the slot's last MTP pair, so drop any guess at it.
+        let mtp_ready = self.mtp_reopen(&[slot])?;
         self.wait_pending_async();
 
-        let has_mtp = self.weights.mtp.is_some() && !self.dflash2_replaces_mtp();
+        let has_mtp = self.weights.mtp.is_some()
+            && (self.mtp_rides_dflash2() || !self.dflash2_replaces_mtp())
+            && mtp_ready;
         let mtp_cross = usize::from(has_mtp && prime_cross_boundary);
         let mtp_intra = if has_mtp && m > 1 { m - 1 } else { 0 };
         let mtp_total = mtp_cross + mtp_intra;
@@ -6512,8 +6572,21 @@ impl ChonkEngine {
         base_pos: usize,
         outcome: &TreeVerifyOutcome,
     ) -> Result<()> {
+        self.commit_tree_verify_queueing_mtp(slot, base_pos, outcome, None)
+    }
+
+    /// [`commit_tree_verify`](Self::commit_tree_verify) that also queues the winning path for the
+    /// slot's MTP cache. `mtp_toks[i]` is the token that follows winning-path node `i`.
+    pub fn commit_tree_verify_queueing_mtp(
+        &mut self,
+        slot: usize,
+        base_pos: usize,
+        outcome: &TreeVerifyOutcome,
+        mtp_toks: Option<&[u32]>,
+    ) -> Result<()> {
         let path_len = outcome.winning_path.len();
         ensure!(path_len >= 1 && path_len <= MAX_TREE_NODES, "invalid winning path len {path_len}");
+        let mtp_toks = mtp_toks.filter(|t| t.len() == path_len);
         {
             let wp = buf_as_mut_slice::<u32>(&self.ws.winning_path, path_len);
             for (i, &n) in outcome.winning_path.iter().enumerate() {
@@ -6569,6 +6642,13 @@ impl ChonkEngine {
                 tg: (256.min(cfg.hidden_size), 1, 1),
             },
         )?;
+        let mtp_queued = match mtp_toks {
+            Some(_) => {
+                let rows = outcome.winning_path.iter().map(|&n| n as u32);
+                self.encode_mtp_queue_step(&pass, slot, base_pos, rows)?
+            }
+            None => false,
+        };
         // Fast async path when trimming the unused tree tail does NOT free any KV page (~127/128 rounds):
         // `trunk_page_table_buf` is unchanged, so both `dsa_compact_tree_kv` AND the 32-layer GDP state
         // blit stream back-to-back onto the FIFO `MTLCommandQueue` with ZERO CPU-GPU sync stall!
@@ -6586,6 +6666,250 @@ impl ChonkEngine {
             .state
             .commit_tree_leaf_gdp_async(&self.ctx, slot, outcome.winning_leaf)?;
         self.prime_in_flight = false;
+        if let Some(toks) = mtp_toks.filter(|_| mtp_queued) {
+            self.apply_mtp_event(slot, base_pos, MtpEvent::Step { rows: toks.len() }, toks)?;
+        }
+        Ok(())
+    }
+
+    /// Record `event` for `slot`, whose trunk held `trunk_len` tokens when the event started.
+    fn apply_mtp_event(
+        &mut self,
+        slot: usize,
+        trunk_len: usize,
+        event: MtpEvent,
+        toks: &[u32],
+    ) -> Result<()> {
+        let mgr = &mut self.state.mgr;
+        let next = MtpPosition { trunk: trunk_len, ..mgr.mtp_position(slot) }.apply(event)?;
+        mgr.mtp_seq[slot].seq_len = next.cached;
+        let queue = &mut mgr.mtp_queue[slot];
+        queue.truncate(next.queued);
+        queue.extend_from_slice(toks);
+        ensure!(queue.len() == next.queued, "MTP queue holds {} rows, expected {}", queue.len(), next.queued);
+        Ok(())
+    }
+
+    fn encode_copy_row(
+        &self,
+        pass: &ComputePass<'_>,
+        src: (&Buffer, usize),
+        dst: (&Buffer, usize),
+    ) -> Result<()> {
+        let h = self.weights.config.hidden_size;
+        let cp = CopySingleRowParams {
+            src_row: src.1 as u32,
+            dst_row: dst.1 as u32,
+            dim: h as u32,
+        };
+        pass.dispatch(
+            &self.kernels.copy_bf16_single_row,
+            &[(src.0.as_ref(), 0), (dst.0.as_ref(), 0)],
+            &[bytemuck::bytes_of(&cp)],
+            Grid::Threads {
+                grid: (h, 1, 1),
+                tg: (256.min(h), 1, 1),
+            },
+        )
+    }
+
+    /// Copy the kept `ws.cur` rows of a step into `slot`'s MTP queue. Returns false when the slot's
+    /// MTP cache cannot take them; the trunk commit must go ahead regardless.
+    fn encode_mtp_queue_step(
+        &self,
+        pass: &ComputePass<'_>,
+        slot: usize,
+        base_pos: usize,
+        rows: impl ExactSizeIterator<Item = u32>,
+    ) -> Result<bool> {
+        if !self.mtp_rides_dflash2() {
+            return Ok(false);
+        }
+        let pos = MtpPosition { trunk: base_pos, ..self.state.mgr.mtp_position(slot) };
+        let step = MtpEvent::Step { rows: rows.len() };
+        if pos.state() == MtpState::Behind || pos.apply(step).is_err() {
+            return Ok(false);
+        }
+        let first = slot * MTP_QUEUE_ROWS + pos.queued;
+        for (i, row) in rows.enumerate() {
+            self.encode_copy_row(
+                pass,
+                (&self.ws.cur, row as usize),
+                (&self.state.mtp_queue_hidden, first + i),
+            )?;
+        }
+        Ok(true)
+    }
+
+    /// Before a step that does not draft with MTP: queue each slot's last pair `(hidden, next_tok)`
+    /// while its hidden row still exists. Free when the pair is already queued, which is every step
+    /// of a steady solo lane.
+    pub fn mtp_close(&mut self, items: &[(usize, u32)]) -> Result<()> {
+        if !self.mtp_rides_dflash2() {
+            return Ok(());
+        }
+        let full: Vec<usize> = items
+            .iter()
+            .map(|&(slot, _)| slot)
+            .filter(|&slot| self.state.mgr.mtp_position(slot).queue_is_full())
+            .collect();
+        self.mtp_flush(&full)?;
+        let mut open = Vec::with_capacity(items.len());
+        for &(slot, next_tok) in items {
+            match self.state.mgr.mtp_position(slot).state() {
+                MtpState::Open => open.push((slot, next_tok)),
+                // A forced `[/THINK]` can replace the token sampled last step.
+                MtpState::Closed => {
+                    if let Some(last) = self.state.mgr.mtp_queue[slot].last_mut() {
+                        *last = next_tok;
+                    }
+                }
+                MtpState::Empty | MtpState::Behind => {}
+            }
+        }
+        if open.is_empty() {
+            return Ok(());
+        }
+        let pass = self.begin_pass()?;
+        for &(slot, _) in &open {
+            let row = slot * MTP_QUEUE_ROWS + self.state.mgr.mtp_queue[slot].len();
+            self.encode_copy_row(
+                &pass,
+                (&self.state.mtp_last_hidden, slot),
+                (&self.state.mtp_queue_hidden, row),
+            )?;
+        }
+        self.pending_cmd = Some(pass.commit_async());
+        for (slot, next_tok) in open {
+            let trunk = self.state.mgr.trunk_seq[slot].seq_len;
+            self.apply_mtp_event(slot, trunk, MtpEvent::Close, &[next_tok])?;
+        }
+        Ok(())
+    }
+
+    /// After a plain step: queue one kept row per lane. `items = [(slot, base_pos, cur_row, next_tok)]`.
+    pub fn mtp_queue_rows_async(&mut self, items: &[(usize, usize, u32, u32)]) -> Result<()> {
+        if !self.mtp_rides_dflash2() || items.is_empty() {
+            return Ok(());
+        }
+        let pass = self.begin_pass()?;
+        let mut queued = Vec::with_capacity(items.len());
+        for &(slot, base_pos, row, next_tok) in items {
+            if self.encode_mtp_queue_step(&pass, slot, base_pos, std::iter::once(row))? {
+                queued.push((slot, base_pos, next_tok));
+            }
+        }
+        self.pending_cmd = Some(pass.commit_async());
+        for (slot, base_pos, next_tok) in queued {
+            self.apply_mtp_event(slot, base_pos, MtpEvent::Step { rows: 1 }, &[next_tok])?;
+        }
+        Ok(())
+    }
+
+    /// Before an MTP draft, a prompt continuation, a fork or an export: write queued pairs and leave
+    /// the last pair open. Returns whether every slot's MTP cache is usable.
+    pub fn mtp_reopen(&mut self, slots: &[usize]) -> Result<bool> {
+        if self.weights.mtp.is_none() || !self.state.mgr.mtp_in_trunk_pages {
+            return Ok(true);
+        }
+        for &slot in slots {
+            let trunk = self.state.mgr.trunk_seq[slot].seq_len;
+            self.apply_mtp_event(slot, trunk, MtpEvent::Reopen, &[])?;
+        }
+        self.mtp_flush(slots)?;
+        Ok(slots.iter().all(|&s| self.mtp_usable(s)))
+    }
+
+    /// Write the queued pairs of `slots` into their MTP caches in as few passes as possible.
+    fn mtp_flush(&mut self, slots: &[usize]) -> Result<()> {
+        let max_rows = self.ws.max_m;
+        let mut batch: Vec<usize> = Vec::with_capacity(slots.len());
+        let mut rows = 0usize;
+        for &slot in slots {
+            if self.state.mgr.mtp_position(slot).state() == MtpState::Behind {
+                self.state.mgr.mtp_queue[slot].clear();
+            }
+            let n = self.state.mgr.mtp_queue[slot].len();
+            if n == 0 {
+                continue;
+            }
+            if rows + n > max_rows {
+                self.mtp_flush_batch(&batch, rows)?;
+                batch.clear();
+                rows = 0;
+            }
+            batch.push(slot);
+            rows += n;
+        }
+        self.mtp_flush_batch(&batch, rows)
+    }
+
+    fn mtp_flush_batch(&mut self, slots: &[usize], count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        if self.prime_in_flight {
+            self.wait_pending_async();
+        }
+        let mut max_seq_len = 0usize;
+        let mut i = 0usize;
+        for &slot in slots {
+            let n = self.state.mgr.mtp_queue[slot].len();
+            self.state.prepare_append_mtp(&self.ctx, slot, n)?;
+            let start = self.state.mgr.mtp_seq[slot].seq_len;
+            max_seq_len = max_seq_len.max(start + n);
+            buf_as_mut_slice::<u32>(&self.ws.prime_token_ids, count)[i..i + n]
+                .copy_from_slice(&self.state.mgr.mtp_queue[slot]);
+            buf_as_mut_slice::<u32>(&self.ws.prime_row_slots, count)[i..i + n].fill(slot as u32);
+            for k in 0..n {
+                buf_as_mut_slice::<u32>(&self.ws.prime_positions, count)[i + k] = (start + k) as u32;
+                buf_as_mut_slice::<u32>(&self.ws.prime_src_rows, count)[i + k] =
+                    (slot * MTP_QUEUE_ROWS + k) as u32;
+                buf_as_mut_slice::<u32>(&self.ws.prime_dst_rows, count)[i + k] = (i + k) as u32;
+            }
+            i += n;
+        }
+        ensure!(i == count, "MTP flush row count mismatch {i} != {count}");
+        let h = self.weights.config.hidden_size;
+        let Some(mtp) = self.weights.mtp.as_ref() else {
+            anyhow::bail!("checkpoint does not contain native MTP weights");
+        };
+        let pass = self.begin_pass()?;
+        let cp = CopyRowsParams {
+            count: count as u32,
+            dim: h as u32,
+        };
+        pass.dispatch(
+            &self.kernels.copy_bf16_rows,
+            &[
+                (self.state.mtp_queue_hidden.as_ref(), 0),
+                (self.ws.mtp_h_out.as_ref(), 0),
+                (self.ws.prime_src_rows.as_ref(), 0),
+                (self.ws.prime_dst_rows.as_ref(), 0),
+            ],
+            &[bytemuck::bytes_of(&cp)],
+            Grid::Threads { grid: (h, count, 1), tg: (256.min(h), 1, 1) },
+        )?;
+        pass.barrier();
+        self.dispatch_mtp_body_in_pass_ex(
+            &pass,
+            mtp,
+            &self.ws.mtp_h_out,
+            0,
+            (&self.ws.prime_token_ids, 0),
+            (&self.ws.prime_row_slots, 0),
+            (&self.ws.prime_positions, 0),
+            count,
+            max_seq_len,
+            None,
+            MtpLogitsMode::None,
+        )?;
+        self.pending_cmd = Some(pass.commit_async());
+        self.prime_in_flight = true;
+        for &slot in slots {
+            let trunk = self.state.mgr.trunk_seq[slot].seq_len;
+            self.apply_mtp_event(slot, trunk, MtpEvent::Flush, &[])?;
+        }
         Ok(())
     }
 
@@ -7773,6 +8097,39 @@ impl ChonkEngine {
         prime_tokens: &[u32],
         prime_cur_rows: &[u32],
     ) -> Result<()> {
+        self.commit_verify_async(
+            slot, base_pos, accepted, num_drafts, is_branch_b, prime_tokens, prime_cur_rows, None,
+        )
+    }
+
+    /// Commit a verified suffix draft and queue its kept rows for the slot's MTP cache.
+    /// `mtp_toks[i]` is the token that follows verified row `i` (`1 + accepted` of them).
+    pub fn commit_suffix_queueing_mtp(
+        &mut self,
+        slot: usize,
+        base_pos: usize,
+        accepted: usize,
+        num_drafts: usize,
+        mtp_toks: &[u32],
+    ) -> Result<()> {
+        self.commit_verify_async(
+            slot, base_pos, accepted, num_drafts, false, &[], &[], Some(mtp_toks),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn commit_verify_async(
+        &mut self,
+        slot: usize,
+        base_pos: usize,
+        accepted: usize,
+        num_drafts: usize,
+        is_branch_b: bool,
+        prime_tokens: &[u32],
+        prime_cur_rows: &[u32],
+        mtp_toks: Option<&[u32]>,
+    ) -> Result<()> {
+        let mtp_toks = mtp_toks.filter(|t| t.len() == 1 + accepted);
         if is_branch_b {
             ensure!(
                 num_drafts == 3 && accepted == 1,
@@ -7964,6 +8321,11 @@ impl ChonkEngine {
             )?;
         }
 
+        let mtp_queued = match mtp_toks {
+            Some(_) => self.encode_mtp_queue_step(&pass, slot, base_pos, 0..1 + accepted as u32)?,
+            None => false,
+        };
+
         if need_sync_before_trim {
             pass.commit_wait();
             self.pending_cmd = None;
@@ -7971,6 +8333,9 @@ impl ChonkEngine {
         } else {
             self.pending_cmd = Some(pass.commit_async());
             self.prime_in_flight = do_prime;
+        }
+        if let Some(toks) = mtp_toks.filter(|_| mtp_queued) {
+            self.apply_mtp_event(slot, base_pos, MtpEvent::Step { rows: toks.len() }, toks)?;
         }
         if do_prime {
             self.state.mgr.mtp_seq[slot].seq_len += prime_tokens.len();

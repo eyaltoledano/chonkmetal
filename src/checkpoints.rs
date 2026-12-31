@@ -602,9 +602,40 @@ fn fork_at(
     view.fork_into(dst, pool, true)
 }
 
+/// Fork the MTP sequence: when `in_trunk_pages` is set, MTP entries share the trunk's pages
+/// so the MTP sequence owns no pages of its own (only `seq_len` is tracked).
+fn fork_mtp_at(
+    src: &PagedSequence,
+    len: usize,
+    dst: &mut PagedSequence,
+    pool: &mut PagePoolAllocator,
+    in_trunk_pages: bool,
+) -> Result<Option<PageCopyOp>> {
+    if !in_trunk_pages {
+        return fork_at(src, len, dst, pool);
+    }
+    ensure!(
+        src.pages.is_empty(),
+        "the MTP layer shares trunk pages but owns {}",
+        src.pages.len()
+    );
+    ensure!(len <= src.seq_len, "cannot fork {len} of {} MTP entries", src.seq_len);
+    dst.clear(pool);
+    dst.seq_len = len;
+    Ok(None)
+}
+
 /// Whether `slot` owns a page for every token of both its sequences, which is all [`fork_at`] can copy.
 fn owns_its_pages(mgr: &SlotPageManager, slot: usize) -> bool {
-    [&mgr.trunk_seq[slot], &mgr.mtp_seq[slot]].iter().all(|s| s.pages.len() >= s.seq_len.div_ceil(PAGE_TOKENS))
+    let trunk = &mgr.trunk_seq[slot];
+    let mtp = &mgr.mtp_seq[slot];
+    let trunk_ok = trunk.pages.len() >= trunk.seq_len.div_ceil(PAGE_TOKENS);
+    let mtp_ok = if mgr.mtp_in_trunk_pages {
+        mtp.pages.is_empty()
+    } else {
+        mtp.pages.len() >= mtp.seq_len.div_ceil(PAGE_TOKENS)
+    };
+    trunk_ok && mtp_ok
 }
 
 type PagePlan = [Option<PageCopyOp>; 2];
@@ -613,7 +644,13 @@ type PagePlan = [Option<PageCopyOp>; 2];
 fn save_pages(mgr: &mut SlotPageManager, slot: usize) -> Result<(PagedSequence, PagedSequence, PagePlan)> {
     let (mut trunk, mut mtp) = (PagedSequence::default(), PagedSequence::default());
     let a = fork_at(&mgr.trunk_seq[slot], mgr.trunk_seq[slot].seq_len, &mut trunk, &mut mgr.pool)?;
-    match fork_at(&mgr.mtp_seq[slot], mgr.mtp_seq[slot].seq_len, &mut mtp, &mut mgr.pool) {
+    match fork_mtp_at(
+        &mgr.mtp_seq[slot],
+        mgr.mtp_seq[slot].seq_len,
+        &mut mtp,
+        &mut mgr.pool,
+        mgr.mtp_in_trunk_pages,
+    ) {
         Ok(b) => Ok((trunk, mtp, [a, b])),
         Err(e) => {
             trunk.clear(&mut mgr.pool);
@@ -625,8 +662,9 @@ fn save_pages(mgr: &mut SlotPageManager, slot: usize) -> Result<(PagedSequence, 
 /// Page half of a restore into `slot`, which is emptied first and left empty on error.
 fn load_pages<S, R>(mgr: &mut SlotPageManager, slot: usize, trail: &Trail<S, R>, point: &RewindPoint<S>) -> Result<PagePlan> {
     mgr.reset_slot(slot);
+    let in_trunk = mgr.mtp_in_trunk_pages;
     let plan = fork_at(&trail.trunk, point.len, &mut mgr.trunk_seq[slot], &mut mgr.pool).and_then(|a| {
-        let b = fork_at(&trail.mtp, point.mtp_len, &mut mgr.mtp_seq[slot], &mut mgr.pool)?;
+        let b = fork_mtp_at(&trail.mtp, point.mtp_len, &mut mgr.mtp_seq[slot], &mut mgr.pool, in_trunk)?;
         Ok([a, b])
     });
     if plan.is_err() {
@@ -1412,6 +1450,21 @@ mod tests {
         assert!(owns_its_pages(&mgr, 0));
         let (mut trunk, _, plan) = save_pages(&mut mgr, 0).unwrap();
         assert!(plan[0].is_some());
+        trunk.clear(&mut mgr.pool);
+        assert_eq!(mgr.pool.used_pages(), 3);
+
+        // When MTP lives in trunk pages, an empty MTP page list is valid for save/fork,
+        // while a missing trunk page list remains an error.
+        mgr.mtp_in_trunk_pages = true;
+        mgr.mtp_seq[0].seq_len = 149;
+        assert!(owns_its_pages(&mgr, 0));
+        let (mut trunk, mtp, plan) = save_pages(&mut mgr, 0).unwrap();
+        assert!(plan[0].is_some() && plan[1].is_none());
+        assert!(mtp.pages.is_empty() && mtp.seq_len == 149);
+        let mut dst = PagedSequence::default();
+        assert!(fork_mtp_at(&mtp, 100, &mut dst, &mut mgr.pool, true).unwrap().is_none());
+        assert_eq!(dst.seq_len, 100);
+        assert!(fork_mtp_at(&mtp, 100, &mut dst, &mut mgr.pool, false).is_err());
         trunk.clear(&mut mgr.pool);
         assert_eq!(mgr.pool.used_pages(), 3);
     }
