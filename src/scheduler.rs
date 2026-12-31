@@ -43,6 +43,7 @@ use crate::speculate::{
     MAX_SUFFIX_DRAFT, MAX_TREE_NODES, MAX_VERIFY_T,
 };
 use crate::state::{SlotPageManager, PAGE_TOKENS};
+use crate::prefill_yield::{self, Turns};
 use crate::tekken::TekkenTokenizer;
 
 pub const PREFILL_CHUNK: usize = 512;
@@ -783,12 +784,14 @@ fn prefill_with_mtp_prime(
     metrics: &SchedulerMetrics,
     mut replay_trace: Option<&mut ActiveReplayTrace>,
     cancelled: impl Fn() -> bool,
+    turns: &mut Turns,
+    decode: &mut dyn FnMut(&mut ChonkEngine, usize) -> bool,
 ) -> Result<u32> {
     let prompt_len = prompt_tokens.len();
     let mut first_tok = 2u32;
 
     let chunk = prefill_chunk_size();
-    prefill_chunks_with(start_pos, prompt_len, chunk, cancelled, |pos, end| {
+    let mut read = |engine: &mut ChonkEngine, pos: usize, end: usize| -> Result<()> {
         let chunk = &prompt_tokens[pos..end];
         let is_last = end == prompt_len;
         let row_adps: Vec<&[(usize, f32)]> = vec![adapters; chunk.len()];
@@ -827,6 +830,10 @@ fn prefill_with_mtp_prime(
             };
         }
         Ok(())
+    };
+    let clock = Instant::now();
+    prefill_chunks_with(start_pos, prompt_len, chunk, cancelled, |pos, end| {
+        turns.run(engine, pos, end, prompt_len, &|| clock.elapsed(), decode, &mut read)
     })?;
 
     Ok(first_tok)
@@ -859,6 +866,19 @@ fn run_live_engine_loop(
     let fixed_mtp = std::env::var("CHONKMETAL_FIXED_MTP")
         .ok()
         .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+    let yield_share = prefill_yield::share_from_env();
+    let env = DecodeEnv {
+        tok: &tok,
+        metrics: &metrics,
+        drafter: &drafter,
+        traces: &traces,
+        replay_writer: &replay_writer,
+        static_trie: &static_trie,
+        use_session_suffix,
+        fixed_mtp,
+        max_mtp_depth,
+        tree_spec_active,
+    };
     let mut l2_index = L2PrefixIndex::open(default_l2_dir(), configured_l2_max_bytes(), l2_enabled());
     metrics.l2_files.store(l2_index.len(), Ordering::Relaxed);
     if l2_index.is_enabled() && !l2_index.is_empty() {
@@ -1041,6 +1061,27 @@ fn run_live_engine_loop(
             let model_sig = engine.model_l2_signature();
 
             engine.wait_pending_async();
+            let mut turns = Turns::new(yield_share, !active.is_empty());
+            if turns.pauses() {
+                flush_pending_absorbs(&mut engine, &mut active);
+            }
+            macro_rules! decode_between {
+                () => {
+                    &mut |engine: &mut ChonkEngine, left: usize| {
+                        decode_while_reading(
+                            engine,
+                            slot,
+                            left,
+                            &mut active,
+                            &pending,
+                            &mut batch_prime_slot,
+                            &mut session_suffix_segs,
+                            &mut session_suffix_total,
+                            &env,
+                        )
+                    }
+                };
+            }
             let prep_res = (|| -> Result<_> {
                 let mut keep = vec![slot];
                 if let Some((src, _)) = fork_src {
@@ -1163,6 +1204,8 @@ fn run_live_engine_loop(
                                 &metrics,
                                 replay_trace.as_mut(),
                                 || req.tx.is_closed(),
+                                &mut turns,
+                                decode_between!(),
                             )?;
                             engine.state.mgr.token_history[slot] =
                                 req.prompt_tokens[..sys_end].to_vec();
@@ -1191,6 +1234,8 @@ fn run_live_engine_loop(
                         &metrics,
                         replay_trace.as_mut(),
                         || req.tx.is_closed(),
+                        &mut turns,
+                        decode_between!(),
                     )?;
                     engine.state.mgr.token_history[slot] =
                         req.prompt_tokens[..checkpoint_len].to_vec();
@@ -1233,6 +1278,8 @@ fn run_live_engine_loop(
                         &metrics,
                         replay_trace.as_mut(),
                         || req.tx.is_closed(),
+                        &mut turns,
+                        decode_between!(),
                     )?
                 } else {
                     let ft = prefill_with_mtp_prime(
@@ -1245,6 +1292,8 @@ fn run_live_engine_loop(
                         &metrics,
                         replay_trace.as_mut(),
                         || req.tx.is_closed(),
+                        &mut turns,
+                        decode_between!(),
                     )?;
                     engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                     if req.cache_history
@@ -1369,6 +1418,101 @@ fn run_live_engine_loop(
             }
         }
 
+        decode_pass(
+            &mut engine,
+            &mut active,
+            &pending,
+            &mut batch_prime_slot,
+            &mut session_suffix_segs,
+            &mut session_suffix_total,
+            &env,
+        );
+    }
+}
+
+/// What a decode pass reads but never changes.
+struct DecodeEnv<'a> {
+    tok: &'a Arc<TekkenTokenizer>,
+    metrics: &'a Arc<SchedulerMetrics>,
+    drafter: &'a Arc<Mutex<LearnedDrafterState>>,
+    traces: &'a Arc<TraceRecorder>,
+    replay_writer: &'a Arc<ReplayWriter>,
+    static_trie: &'a Option<Arc<StaticCodingTrie>>,
+    use_session_suffix: bool,
+    fixed_mtp: bool,
+    max_mtp_depth: usize,
+    tree_spec_active: bool,
+}
+
+/// Move deferred DFlash2 taps into their lanes' rings before a prompt overwrites the tap buffer.
+fn flush_pending_absorbs(engine: &mut ChonkEngine, active: &mut [ActiveLane]) {
+    for lane in active {
+        if let Some((start, rows)) = lane.df2_pending_absorb.take() {
+            let _ = engine.dflash2_absorb_tree_rows(lane.slot, &rows, start);
+        }
+    }
+}
+
+/// One decode pass in the middle of reading a prompt into `reading`. Returns whether streams are
+/// still waiting; `false` makes the rest of the prompt run without pauses.
+#[allow(clippy::too_many_arguments)]
+fn decode_while_reading(
+    engine: &mut ChonkEngine,
+    reading: usize,
+    tokens_left: usize,
+    active: &mut Vec<ActiveLane>,
+    pending: &[ScheduledRequest],
+    batch_prime_slot: &mut HashMap<String, usize>,
+    session_suffix_segs: &mut Vec<Vec<u32>>,
+    session_suffix_total: &mut usize,
+    env: &DecodeEnv<'_>,
+) -> bool {
+    if active.iter().all(|l| l.req.tx.is_closed()) {
+        return false;
+    }
+    // Pages the prompt still needs come first. With this much free, the pass itself never evicts,
+    // so the half-read slot cannot be picked as a victim.
+    let sequences = 1 + usize::from(engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp());
+    let need = prefill_yield::pages_to_keep_free(tokens_left, sequences, active.len());
+    engine.wait_pending_async();
+    evict_idle_cached_slots_for_pages(engine, active, pending, batch_prime_slot, &[reading], need);
+    if engine.state.mgr.pool.free_pages() < need {
+        eprintln!("[chonkmetal-prefill] too few free KV pages to decode during a prompt; reading the rest of it without pauses");
+        return false;
+    }
+    decode_pass(engine, active, pending, batch_prime_slot, session_suffix_segs, session_suffix_total, env);
+    engine.wait_pending_async();
+    flush_pending_absorbs(engine, active);
+    !active.is_empty()
+}
+
+/// One decode pass over every active lane.
+///
+/// The body is the second half of the engine loop. Running it as a loop of one keeps its `continue`
+/// meaning "this pass is over".
+fn decode_pass(
+    mut engine: &mut ChonkEngine,
+    lanes: &mut Vec<ActiveLane>,
+    pending: &[ScheduledRequest],
+    mut batch_prime_slot: &mut HashMap<String, usize>,
+    mut session_suffix_segs: &mut Vec<Vec<u32>>,
+    mut session_suffix_total: &mut usize,
+    env: &DecodeEnv<'_>,
+) {
+    let &DecodeEnv {
+        tok,
+        metrics,
+        drafter,
+        traces,
+        replay_writer,
+        static_trie,
+        use_session_suffix,
+        fixed_mtp,
+        max_mtp_depth,
+        tree_spec_active,
+    } = env;
+    let mut active = std::mem::take(lanes);
+    for _pass in 0..1 {
         // Hard context-window gate before any decode/speculative step: cleanly finish any lane
         // that has already reached `max_context` with `finish_reason = "length"`.
         let max_context = engine.state.mgr.max_context;
@@ -2832,6 +2976,7 @@ fn run_live_engine_loop(
             }
         }
     }
+    *lanes = active;
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2928,6 +3073,8 @@ fn handle_live_cmd(
                     metrics,
                     None,
                     || reply.is_closed(),
+                    &mut Turns::alone(),
+                    &mut |_, _| false,
                 )
                 .inspect_err(|_| {
                     // A partial prime must never become a reusable prefix.

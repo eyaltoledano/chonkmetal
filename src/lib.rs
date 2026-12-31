@@ -11,6 +11,7 @@ pub mod l2_prefix;
 pub mod lora;
 pub mod metal;
 pub mod model;
+pub mod prefill_yield;
 pub mod safetensors;
 pub mod scheduler;
 pub mod server;
