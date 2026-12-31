@@ -40,7 +40,7 @@ use crate::l2_prefix::{
     MAX_L2_TOKENS, MIN_L2_TOKENS,
 };
 use crate::lane_drafter::{pick_step_drafter, StepDrafter, StepFacts};
-use crate::lora::{scale_adapters, AdapterCatalog, MAX_BLEND_SLOTS};
+use crate::lora::{scale_adapters_per_entry, AdapterCatalog, AdapterPhaseGate, MAX_BLEND_SLOTS};
 use crate::model::{
     adaptive_solo_mtp_depth, mtp_depth_for_concurrency, next_solo_mtp_depth, prefill_chunk_size,
     sample_from_logits, ChonkEngine, SampleParams,
@@ -78,13 +78,33 @@ pub struct ScheduledRequest {
     pub sample: SampleParams,
     pub stop_strings: Vec<String>,
     pub adapters: Vec<(usize, f32)>,
+    pub adapter_gates: Vec<AdapterPhaseGate>,
     pub adapter_label: Option<String>,
-    pub think_lora_scale: f32,
-    pub answer_lora_scale: f32,
-    pub think_ramp_start: Option<u32>,
-    pub think_ramp_tokens: Option<u32>,
     pub draft_hints: Vec<Vec<u32>>,
     pub tx: tokio_mpsc::UnboundedSender<StreamEvent>,
+}
+
+impl ScheduledRequest {
+    fn answer_adapters(&self) -> Vec<(usize, f32)> {
+        scale_adapters_per_entry(&self.adapters, self.adapter_gates.iter().map(|g| g.answer_scale))
+    }
+
+    fn think_base_adapters(&self) -> Vec<(usize, f32)> {
+        scale_adapters_per_entry(&self.adapters, self.adapter_gates.iter().map(|g| g.think_scale))
+    }
+
+    fn think_adapters(&self, reasoning_tokens: usize) -> Vec<(usize, f32)> {
+        scale_adapters_per_entry(
+            &self.adapters,
+            self.adapter_gates
+                .iter()
+                .map(|g| g.think_scale_at(reasoning_tokens)),
+        )
+    }
+
+    fn has_phase_gated_adapter(&self) -> bool {
+        !self.adapters.is_empty() && self.adapter_gates.iter().any(|g| g.is_phase_gated())
+    }
 }
 
 /// Command channel sent to the scheduler worker.
@@ -511,33 +531,22 @@ impl ActiveLane {
         self.req.record_dflash.unwrap_or_else(is_recording_enabled)
     }
 
-    fn current_think_scale(&self) -> f32 {
-        compute_think_scale(
-            self.req.think_lora_scale,
-            self.stream.reasoning_tokens,
-            self.req.think_ramp_start,
-            self.req.think_ramp_tokens,
-        )
-    }
-
     fn effective_adapters(&self) -> Vec<(usize, f32)> {
         if self.stream.is_in_think() {
-            scale_adapters(&self.req.adapters, self.current_think_scale())
+            self.req.think_adapters(self.stream.reasoning_tokens)
         } else {
-            scale_adapters(&self.req.adapters, self.req.answer_lora_scale)
+            self.req.answer_adapters()
         }
     }
 
     fn has_phase_gated_adapter(&self) -> bool {
-        !self.req.adapters.is_empty()
-            && ((self.req.think_lora_scale - self.req.answer_lora_scale).abs() > 1e-6
-                || self.req.think_ramp_start.is_some())
+        self.req.has_phase_gated_adapter()
     }
 
     fn phase_adapter_pair(&self) -> (Vec<(usize, f32)>, Vec<(usize, f32)>) {
         (
-            scale_adapters(&self.req.adapters, self.current_think_scale()),
-            scale_adapters(&self.req.adapters, self.req.answer_lora_scale),
+            self.req.think_adapters(self.stream.reasoning_tokens),
+            self.req.answer_adapters(),
         )
     }
 
@@ -892,6 +901,28 @@ fn append_committed_history(
     }
 }
 
+/// Emit accepted speculative draft tokens before committing KV/MTP state so a mid-batch
+/// `ForceCloseThink` (or EOS / `max_tokens` / stop string) truncates the commit cleanly.
+fn emit_accepted_tokens(
+    lane: &mut ActiveLane,
+    tok: &TekkenTokenizer,
+    tokens: &[u32],
+) -> (usize, bool) {
+    let mut committed_acc = 0usize;
+    let mut done = false;
+    for &dt in tokens {
+        if lane.force_inject_think_end {
+            break;
+        }
+        committed_acc += 1;
+        if lane.emit_token(tok, dt) {
+            done = true;
+            break;
+        }
+    }
+    (committed_acc, done)
+}
+
 // Each forward waits for its command buffer. Check before the first dispatch
 // and after every completed chunk, including the last, before publishing KV.
 #[cfg(test)]
@@ -1194,7 +1225,7 @@ fn run_live_engine_loop(
         // Admit pending requests into free slots (zero-copy GPU prefix fork + MTP prompt priming!)
         while !pending.is_empty() && active.len() < max_slots {
             engine.check_checkpoint_memory();
-            let prefill_adapters = scale_adapters(&pending[0].adapters, pending[0].answer_lora_scale);
+            let prefill_adapters = pending[0].answer_adapters();
             let prefill_key = engine.prefix_key(&prefill_adapters);
             // Find the best warm prefix slot BEFORE picking the target slot so we never evict it.
             let fork_src = {
@@ -1595,7 +1626,7 @@ fn run_live_engine_loop(
                 };
                 engine.state.mgr.token_history[slot] = req.prompt_tokens.clone();
                 // Thinking tokens may run under a different adapter scale than the prompt did.
-                let think_key = engine.prefix_key(&scale_adapters(&req.adapters, req.think_lora_scale));
+                let think_key = engine.prefix_key(&req.think_base_adapters());
                 engine.state.mgr.prefix_key[slot] = prompt_key.then(&prefill_key).then(&think_key);
                 engine.state.mgr.active[slot] = true;
                 Ok((first_tok, replay_trace, state_vec))
@@ -2315,7 +2346,7 @@ fn decode_pass(
                         .collect();
                     match engine.forward_trunk_tree(lane.slot, &tree, &row_adps) {
                         Ok((base_pos, argmax_ids)) => {
-                            let outcome = if lane.req.sample.is_greedy() {
+                            let mut outcome = if lane.req.sample.is_greedy() {
                                 verify_tree_greedy(&tree, &argmax_ids)
                             } else {
                                 let rows: Vec<&[f32]> = (0..tree.num_nodes())
@@ -2329,6 +2360,10 @@ fn decode_pass(
                                 )
                             };
                             let prev_next_tok = lane.next_tok;
+                            // Emit before committing: a budget close can land inside the path.
+                            let (accepted, mut done) =
+                                emit_accepted_tokens(lane, &tok, &outcome.accepted_tokens);
+                            outcome.truncate_accepted(accepted);
                             let _ = engine.commit_tree_verify(lane.slot, base_pos, &outcome);
                             append_committed_history(
                                 &mut engine.state.mgr,
@@ -2337,9 +2372,20 @@ fn decode_pass(
                                 &outcome.accepted_tokens,
                             );
 
+                            let final_bonus = if lane.force_inject_think_end {
+                                lane.force_inject_think_end = false;
+                                tok.special.think_end
+                            } else {
+                                outcome.bonus_token
+                            };
+                            if !done {
+                                done = lane.emit_token(&tok, final_bonus);
+                                lane.next_tok = final_bonus;
+                            }
+
                             // Sync MTP KV with accepted winning-path nodes (step 1 already added root!)
-                            let accepted = outcome.accepted_tokens.len();
-                            if accepted > 0
+                            if !done
+                                && accepted > 0
                                 && engine.state.mgr.mtp_seq[lane.slot].seq_len + accepted
                                     <= max_context
                             {
@@ -2352,27 +2398,6 @@ fn decode_pass(
                                     &outcome.accepted_tokens,
                                     &cur_rows,
                                 );
-                            }
-
-                            let mut done = false;
-                            for &dt in &outcome.accepted_tokens {
-                                if lane.force_inject_think_end {
-                                    break;
-                                }
-                                if lane.emit_token(&tok, dt) {
-                                    done = true;
-                                    break;
-                                }
-                            }
-                            let final_bonus = if lane.force_inject_think_end {
-                                lane.force_inject_think_end = false;
-                                tok.special.think_end
-                            } else {
-                                outcome.bonus_token
-                            };
-                            if !done {
-                                done = lane.emit_token(&tok, final_bonus);
-                                lane.next_tok = final_bonus;
                             }
 
                             lane.steps += 1;
@@ -2684,16 +2709,9 @@ fn decode_pass(
                             };
 
                             let prev_next_tok = lane.next_tok;
-                            let mut done = false;
-                            for &dt in &drafts[..accepted] {
-                                if lane.force_inject_think_end {
-                                    break;
-                                }
-                                if lane.emit_token(&tok, dt) {
-                                    done = true;
-                                    break;
-                                }
-                            }
+                            // A budget close can land inside the batch: rollback/commit only up to it.
+                            let (accepted, mut done) =
+                                emit_accepted_tokens(lane, &tok, &drafts[..accepted]);
                             let final_bonus = if lane.force_inject_think_end {
                                 lane.force_inject_think_end = false;
                                 tok.special.think_end
@@ -3764,10 +3782,8 @@ fn run_mock_cpu_loop(
                         .fetch_add(prompt_len as u64, Ordering::Relaxed);
 
                     let mut cached = 0usize;
-                    let prefill_key =
-                        PrefixKey::new(0, &scale_adapters(&req.adapters, req.answer_lora_scale));
-                    let think_key =
-                        PrefixKey::new(0, &scale_adapters(&req.adapters, req.think_lora_scale));
+                    let prefill_key = PrefixKey::new(0, &req.answer_adapters());
+                    let think_key = PrefixKey::new(0, &req.think_base_adapters());
                     let batch_src = req
                         .batch_id
                         .as_ref()
@@ -4122,27 +4138,6 @@ pub fn max_blend_slots() -> usize {
     MAX_BLEND_SLOTS
 }
 
-fn compute_think_scale(
-    base_scale: f32,
-    reasoning_tokens: usize,
-    ramp_start: Option<u32>,
-    ramp_tokens: Option<u32>,
-) -> f32 {
-    let Some(start) = ramp_start else {
-        return base_scale;
-    };
-    let rt = reasoning_tokens as u32;
-    if rt < start {
-        return 0.0;
-    }
-    let span = ramp_tokens.unwrap_or(0);
-    if span == 0 {
-        return base_scale;
-    }
-    let frac = ((rt - start) as f32 / span as f32).clamp(0.0, 1.0);
-    base_scale * frac
-}
-
 fn next_think_state(
     in_think: bool,
     think_closed: bool,
@@ -4351,6 +4346,7 @@ mod prefill_tests {
 
     #[test]
     fn compute_think_scale_ramps_linearly_and_preserves_default() {
+        use crate::lora::compute_think_scale;
         assert_eq!(compute_think_scale(0.8, 0, None, None), 0.8);
         assert_eq!(compute_think_scale(1.0, 0, Some(96), Some(128)), 0.0);
         assert_eq!(compute_think_scale(1.0, 95, Some(96), Some(128)), 0.0);
@@ -4359,5 +4355,157 @@ mod prefill_tests {
         assert_eq!(compute_think_scale(1.0, 224, Some(96), Some(128)), 1.0);
         assert_eq!(compute_think_scale(1.0, 999, Some(96), Some(128)), 1.0);
         assert_eq!(compute_think_scale(0.75, 100, Some(100), Some(0)), 0.75);
+    }
+
+    fn make_test_lane(
+        tok: &TekkenTokenizer,
+        reasoning_budget: Option<usize>,
+        adapters: Vec<(usize, f32)>,
+        adapter_gates: Vec<AdapterPhaseGate>,
+    ) -> (ActiveLane, tokio_mpsc::UnboundedReceiver<StreamEvent>) {
+        let (tx, rx) = tokio_mpsc::unbounded_channel();
+        let req = ScheduledRequest {
+            req_id: "test".into(),
+            batch_id: None,
+            prompt_tokens: vec![1, 2, 3],
+            max_tokens: 64,
+            reasoning_budget,
+            preclosed_think: false,
+            allow_tools: false,
+            record_dflash: Some(false),
+            return_state_vec: false,
+            cache_history: false,
+            sample: SampleParams::default(),
+            stop_strings: Vec::new(),
+            adapters,
+            adapter_label: None,
+            adapter_gates,
+            draft_hints: Vec::new(),
+            tx,
+        };
+        let stream = ThinkBudgetStream::new_with_tools(tok, req.reasoning_budget, false, false);
+        let lane = ActiveLane {
+            slot: 0,
+            req,
+            state_vec: None,
+            stream,
+            suffix: SuffixDrafter::new(),
+            recent_tail: Vec::new(),
+            recent_counts: HashMap::new(),
+            rng_state: 1,
+            next_tok: tok.special.think,
+            prompt_tokens: 3,
+            cached_tokens: 0,
+            generated: 0,
+            prefill_ms: 0.0,
+            decode_start: Instant::now(),
+            steps: 0,
+            peak_lanes: 1,
+            mtp_rounds: 0,
+            mtp_accepted: 0,
+            mtp_accept_ewma: 0.0,
+            mtp_cur_depth: 1,
+            mtp_miss_streak: 0,
+            tree_rounds: 0,
+            tree_accepted: 0,
+            suffix_rounds: 0,
+            suffix_accepted: 0,
+            suffix_burst_cap: 0,
+            hybrid_rounds: 0,
+            hybrid_accepted: 0,
+            force_inject_think_end: false,
+            df2_pending_absorb: None,
+            replay_trace: None,
+        };
+        (lane, rx)
+    }
+
+    #[test]
+    fn mtp_tree_mid_batch_force_close_truncates_commit_and_history() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        let (mut lane, _rx) = make_test_lane(&tok, Some(2), Vec::new(), Vec::new());
+        let _ = lane.emit_token(&tok, tok.special.think);
+        let t1 = tok.encode_ordinary("alpha")[0];
+        let t2 = tok.encode_ordinary("beta")[0];
+        let t3 = tok.encode_ordinary("gamma")[0];
+        let bonus = tok.encode_ordinary("delta")[0];
+        let mut outcome = crate::speculate::TreeVerifyOutcome {
+            winning_path: vec![0, 1, 3, 7],
+            winning_leaf: 7,
+            accepted_tokens: vec![t1, t2, t3],
+            bonus_token: bonus,
+            emitted_tokens: vec![t1, t2, t3, bonus],
+        };
+        let mut mgr = SlotPageManager::new(1, 256, 64);
+        mgr.prepare_append_trunk_bounded(0, 16).unwrap();
+        mgr.trunk_seq[0].seq_len = 16;
+
+        let prev = lane.next_tok;
+        let (accepted, done) = emit_accepted_tokens(&mut lane, &tok, &outcome.accepted_tokens);
+        outcome.truncate_accepted(accepted);
+        append_committed_history(&mut mgr, 0, prev, &outcome.accepted_tokens);
+
+        assert!(!done);
+        assert!(lane.force_inject_think_end);
+        assert_eq!(accepted, 2);
+        assert_eq!(outcome.accepted_tokens, vec![t1, t2]);
+        assert_eq!(outcome.winning_path, vec![0, 1, 3]);
+        assert_eq!(outcome.winning_leaf, 3);
+        assert_eq!(outcome.emitted_tokens, vec![t1, t2]);
+        assert_eq!(mgr.token_history[0], vec![prev, t1, t2]);
+    }
+
+    #[test]
+    fn mtp_chain_mid_batch_force_close_truncates_rollback_and_history() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        let (mut lane, _rx) = make_test_lane(&tok, Some(2), Vec::new(), Vec::new());
+        let _ = lane.emit_token(&tok, tok.special.think);
+        let t1 = tok.encode_ordinary("alpha")[0];
+        let t2 = tok.encode_ordinary("beta")[0];
+        let t3 = tok.encode_ordinary("gamma")[0];
+        let drafts = vec![t1, t2, t3];
+        let mut mgr = SlotPageManager::new(1, 256, 64);
+        mgr.prepare_append_trunk_bounded(0, 16).unwrap();
+        mgr.trunk_seq[0].seq_len = 16;
+
+        let prev = lane.next_tok;
+        let (accepted, done) = emit_accepted_tokens(&mut lane, &tok, &drafts[..3]);
+        append_committed_history(&mut mgr, 0, prev, &drafts[..accepted]);
+
+        assert!(!done);
+        assert!(lane.force_inject_think_end);
+        assert_eq!(accepted, 2);
+        assert_eq!(&drafts[..accepted], &[t1, t2]);
+        assert_eq!(mgr.token_history[0], vec![prev, t1, t2]);
+    }
+
+    #[test]
+    fn active_lane_per_adapter_phase_gating_switches_cleanly_at_think_end() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        let gates = vec![
+            AdapterPhaseGate {
+                think_scale: 1.0,
+                answer_scale: 0.0,
+                think_ramp_start: None,
+                think_ramp_tokens: None,
+            },
+            AdapterPhaseGate {
+                think_scale: 0.0,
+                answer_scale: 1.0,
+                think_ramp_start: None,
+                think_ramp_tokens: None,
+            },
+        ];
+        let (mut lane, _rx) = make_test_lane(&tok, None, vec![(0, 0.5), (1, 0.5)], gates);
+        assert!(lane.has_phase_gated_adapter());
+
+        // Enter [THINK]: only adapter 0 (thinkingless) is active.
+        let _ = lane.emit_token(&tok, tok.special.think);
+        assert_eq!(lane.effective_adapters(), vec![(0, 0.5)]);
+        assert_eq!(lane.phase_adapter_pair(), (vec![(0, 0.5)], vec![(1, 0.5)]));
+
+        // Close [/THINK]: only adapter 1 (surgical-editor) is active.
+        let _ = lane.emit_token(&tok, tok.special.think_end);
+        assert_eq!(lane.effective_adapters(), vec![(1, 0.5)]);
     }
 }

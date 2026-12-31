@@ -412,36 +412,23 @@ impl ParaBackend for ChonkBackend {
                 self.scheduler.max_context,
             )?;
 
-            let (
-                adapters,
-                adapter_label,
-                meta_think_scale,
-                meta_answer_scale,
-                meta_ramp_start,
-                meta_ramp_tokens,
-            ) = {
+            let (adapters, adapter_label, adapter_gates) = {
                 let cat = self.scheduler.catalog.lock().unwrap();
                 match cat.resolve_spec(req.adapter.as_deref()) {
                     Some((resolved, label)) => {
-                        let ms = cat.metadata_think_lora_scale(&resolved);
-                        let ans = cat.metadata_answer_lora_scale(&resolved);
-                        let rs = cat.metadata_think_ramp_start(&resolved);
-                        let rt = cat.metadata_think_ramp_tokens(&resolved);
-                        (resolved, Some(label), ms, ans, rs, rt)
+                        let gates = cat.resolve_phase_gates(
+                            &resolved,
+                            req.think_lora_scale,
+                            req.answer_lora_scale,
+                            req.think_ramp_start,
+                            req.think_ramp_tokens,
+                            self.current_think_lora_scale(),
+                        );
+                        (resolved, Some(label), gates)
                     }
-                    None => (Vec::new(), None, None, None, None, None),
+                    None => (Vec::new(), None, Vec::new()),
                 }
             };
-            let think_lora_scale = req
-                .think_lora_scale
-                .or(meta_think_scale)
-                .unwrap_or_else(|| self.current_think_lora_scale())
-                .clamp(0.0, 1.0);
-            let answer_lora_scale = req
-                .answer_lora_scale
-                .or(meta_answer_scale)
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
 
             let mut hints_text = normalize_draft_hints(req.draft_hints.as_deref(), None);
             if let Some(pred_text) = req.prediction.as_ref().and_then(extract_prediction_text) {
@@ -483,11 +470,8 @@ impl ParaBackend for ChonkBackend {
                     sample,
                     stop_strings,
                     adapters,
+                    adapter_gates,
                     adapter_label,
-                    think_lora_scale,
-                    answer_lora_scale,
-                    think_ramp_start: req.think_ramp_start.or(meta_ramp_start),
-                    think_ramp_tokens: req.think_ramp_tokens.or(meta_ramp_tokens),
                     draft_hints,
                     tx,
                 }))
@@ -570,38 +554,23 @@ impl ParaBackend for ChonkBackend {
             let (prompt_tokens, reasoning_budget, preclosed_think, max_tokens) =
                 self.render_fork_lane(req, &lane).await?;
 
-            let (
-                adapters,
-                adapter_label,
-                meta_think_scale,
-                meta_answer_scale,
-                meta_ramp_start,
-                meta_ramp_tokens,
-            ) = {
+            let (adapters, adapter_label, adapter_gates) = {
                 let cat = self.scheduler.catalog.lock().unwrap();
                 match cat.resolve_spec(lane.adapter.as_deref()) {
                     Some((resolved, label)) => {
-                        let ms = cat.metadata_think_lora_scale(&resolved);
-                        let ans = cat.metadata_answer_lora_scale(&resolved);
-                        let rs = cat.metadata_think_ramp_start(&resolved);
-                        let rt = cat.metadata_think_ramp_tokens(&resolved);
-                        (resolved, Some(label), ms, ans, rs, rt)
+                        let gates = cat.resolve_phase_gates(
+                            &resolved,
+                            lane.think_lora_scale.or(req.think_lora_scale),
+                            lane.answer_lora_scale.or(req.answer_lora_scale),
+                            lane.think_ramp_start.or(req.think_ramp_start),
+                            lane.think_ramp_tokens.or(req.think_ramp_tokens),
+                            self.current_think_lora_scale(),
+                        );
+                        (resolved, Some(label), gates)
                     }
-                    None => (Vec::new(), None, None, None, None, None),
+                    None => (Vec::new(), None, Vec::new()),
                 }
             };
-            let think_lora_scale = lane
-                .think_lora_scale
-                .or(req.think_lora_scale)
-                .or(meta_think_scale)
-                .unwrap_or_else(|| self.current_think_lora_scale())
-                .clamp(0.0, 1.0);
-            let answer_lora_scale = lane
-                .answer_lora_scale
-                .or(req.answer_lora_scale)
-                .or(meta_answer_scale)
-                .unwrap_or(1.0)
-                .clamp(0.0, 1.0);
 
             let hints_text =
                 normalize_draft_hints(req.draft_hints.as_deref(), lane.draft_hints.as_deref());
@@ -641,17 +610,8 @@ impl ParaBackend for ChonkBackend {
                     sample,
                     stop_strings,
                     adapters,
+                    adapter_gates,
                     adapter_label: adapter_label.clone(),
-                    think_lora_scale,
-                    answer_lora_scale,
-                    think_ramp_start: lane
-                        .think_ramp_start
-                        .or(req.think_ramp_start)
-                        .or(meta_ramp_start),
-                    think_ramp_tokens: lane
-                        .think_ramp_tokens
-                        .or(req.think_ramp_tokens)
-                        .or(meta_ramp_tokens),
                     draft_hints,
                     tx,
                 }))
