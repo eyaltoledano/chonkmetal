@@ -32,6 +32,10 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
     - When macOS reports memory pressure, or a save or restore fails, the store empties itself, logs one `[chonkmetal-prefix]` line and falls back to the idle-slot checkpoint. It fills again after 30 s without pressure
     - Reuse is keyed by the effective adapters of the prompt (after `answer_lora_scale`): state built under one adapter never serves another or the base model, and `/v1/adapters/reload` drops adapter state. `/v1/fork_batch` lanes still share their base-model prefix by design
   - Disk-backed L2 prefix cache (`~/.cache/chonkmetal/l2_prefix/*.ckl2`, 4 GiB LRU): automatically persists reusable system + tool prefixes and explicit `cache_history: true` multi-turn checkpoints (full GDP + paged DSA KV/indexer + DFlash2 rings), restoring 5.5K-token sessions in `~75 to 100 ms` across RAM eviction or server restarts (`55x to 73x` faster than cold prefill)
+- **Streams Keep Moving While a Long Prompt Is Read**:
+  - Prompts are still read one at a time, start to finish. While other streams are decoding, the prompt is read in pieces of at most `512` tokens and the streams take at least one decode step between pieces. With nothing else decoding, prefill runs in full `1024`-token chunks as before
+  - `CHONKMETAL_PREFILL_YIELD` sets the share of time that goes to the waiting streams (default `0.1`, at most `0.5`). A higher share moves them faster and delays the long prompt's first token, and any request queued behind it, by more. `CHONKMETAL_PREFILL_YIELD=0` never pauses a prompt
+  - Not covered: a request that arrives during a long prompt still waits for it, and the shared prompt of a `fork_batch` is still read without pauses
 - **4-Way Blended KV-Invariant LoRA (`max_blend_slots: 4`) + Local Pure-MLX 95B Trainer**:
   - Auto-discovers `~/.chonkmetal/adapters/*.safetensors` on startup with live `POST /v1/adapters/reload`
   - Per-lane SGMV LoRA on KV-invariant projections (`linear_attn.o_proj`, `self_attn.o_proj`, `mlp.shared_experts.{w1,w2}`, `mlp.routed_expert_up_proj`) with simultaneous multi-adapter weighted blends across concurrent `/v1/fork_batch` lanes plus phase-gated `think_lora_scale`
@@ -107,6 +111,7 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/faults.rs` | Test-only fault injection (`--features fault-injection`): memory pressure, failed GPU copies and allocations, damaged restores, a small KV pool. Compiled out of normal builds |
 | `src/lora.rs` | Adapter loader, 4-way blend parser, per-lane SGMV Metal dispatcher |
 | `src/model.rs` | 40-layer trunk + MTP forward pass, rollback/compaction, sampler |
+| `src/prefill_yield.rs` | Turn-taking between one long prompt and the streams already decoding: piece size, decode share, page reserve |
 | `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
 | `src/server.rs` | `para-core::ParaBackend` implementation, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters/reload`, constant-time auth & redaction |
 | `src/main.rs` | CLI (`serve`, `inspect`, `generate`, `bench`, `parity`) |
