@@ -46,6 +46,7 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - Mistral v15 turn sanitization, hard `[THINK]` / `[/THINK]` budget enforcement, and structured `[TOOL_CALLS]` parsing resilient to tool markers inside code blocks
 - **Standalone OpenAI + `para-core` HTTP Contract**:
   - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE + instant cancel + non-streaming), `/v1/fork_batch`, `/v1/fork_batch/continue`, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters`, `/v1/adapters/reload`, `/metrics`, `/v1/kv-cache`, `/config/*`, plus constant-time Bearer / `x-api-key` auth
+  - `/v1/fork_batch` with 2+ lanes restores its shared prefix from the L2 disk cache when RAM holds less of it, and reports the restored tokens as `prime_cached_tokens`. It never writes capsules itself
 
 ## Benchmarks (Apple M4 Max, 128 GB, 546 GB/s)
 
