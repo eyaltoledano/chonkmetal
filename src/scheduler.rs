@@ -19,6 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
+use crate::ane::AneStatus;
 use crate::chat_protocol::{
     render_v15_with_format, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
 };
@@ -231,6 +232,7 @@ pub struct SchedulerHandle {
     pub max_mtp_depth: usize,
     pub mtp_shortlist_vocab: Option<usize>,
     pub tree_spec_active: bool,
+    pub ane_status: AneStatus,
     pub is_mock: bool,
 }
 
@@ -251,6 +253,7 @@ impl SchedulerHandle {
     ) -> Self {
         let config = engine.config().clone();
         let mtp_shortlist_vocab = engine.shortlist_vocab_size();
+        let ane_status = engine.ane_status.clone();
         let initial_adapter_info = engine.dflash2_adapter_info();
         let catalog = Arc::new(Mutex::new(engine.loras.catalog.clone()));
         let mut drafter_state = LearnedDrafterState::native(tree_spec_active && max_mtp_depth >= 2);
@@ -315,6 +318,7 @@ impl SchedulerHandle {
             max_mtp_depth,
             mtp_shortlist_vocab,
             tree_spec_active,
+            ane_status,
             is_mock: false,
         }
     }
@@ -406,6 +410,7 @@ impl SchedulerHandle {
             max_mtp_depth,
             mtp_shortlist_vocab: None,
             tree_spec_active,
+            ane_status: AneStatus::unsupported("CPU mock"),
             is_mock: true,
         }
     }

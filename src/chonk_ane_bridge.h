@@ -31,8 +31,16 @@ typedef struct {
 
 typedef struct ChonkAneEngine ChonkAneEngine;
 
+typedef struct {
+    char error[512];  // why there is no engine; empty on success
+    double program_s; // time spent waiting for the ANE program
+    int compiled;     // 1 if the program was compiled now, 0 if aned already had it
+    int healed;       // 1 if aned listed a cached program that did not load, and recompiling fixed it
+} ChonkAneReport;
+
 // Creates a unified 3-op / 9-procedure (R = 256, 512, 1024) resident ANE engine.
-// Returns NULL safely if AppleNeuralEngine private ABI check or MIL compilation fails.
+// The MIL text lives in `cache_dir` (falls back to the per-user temp dir if that is not writable).
+// Waits at most `timeout_s` for the ANE service. Returns NULL with `report->error` set on any failure.
 ChonkAneEngine *chonk_ane_create(
     void *mtl_device,
     const ChonkAneQ4Layer *gdp_layers,
@@ -40,8 +48,15 @@ ChonkAneEngine *chonk_ane_create(
     const ChonkAneQ4Layer *dsa_layers,
     int n_dsa,
     const ChonkAneQ4Layer *dense_layers,
-    int n_dense
+    int n_dense,
+    const char *cache_dir,
+    double timeout_s,
+    ChonkAneReport *report
 );
+
+// Compiles/loads the ANE program exactly like chonk_ane_create, then unloads it. Needs no model weights.
+// Returns 0 on success, -1 with `report->error` set otherwise.
+int chonk_ane_check_program(const char *cache_dir, double timeout_s, ChonkAneReport *report);
 
 void chonk_ane_destroy(ChonkAneEngine *eng);
 
@@ -76,3 +91,6 @@ int chonk_ane_wait_and_unpack_split(
 );
 
 int chonk_ane_failed(ChonkAneEngine *eng);
+
+// Copies the first runtime failure reason (empty if none).
+void chonk_ane_error(ChonkAneEngine *eng, char *out, size_t len);

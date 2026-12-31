@@ -342,6 +342,7 @@ async fn para_core_http_health_chat_streaming_tools_and_think_budget() {
     assert_eq!(health["tree_nodes"], MAX_TREE_NODES);
     assert_eq!(health["max_suffix_draft"], MAX_SUFFIX_DRAFT);
     assert_eq!(health["coalesced_mxfp4_moe"], true);
+    assert_eq!(health["ane_prefill"]["state"], "unsupported");
     assert_eq!(health["mtp_adaptive_policy"]["lanes_1"], 3);
     assert_eq!(health["mtp_adaptive_policy"]["lanes_2"], 1);
     assert_eq!(health["mtp_adaptive_policy"]["lanes_4_plus"], 0);
