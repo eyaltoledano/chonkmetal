@@ -17,18 +17,18 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - **Apple Neural Engine (`_ANEClient`) Prefill Acceleration + Idle Boot Warmup**: 1-Phase Shortcut-MoE ANE prefill engine (`IOSurface` + `MTLSharedEvent` overlap across all 40 layers, zero weight changes), automatic `1024+256`-token idle boot prefill warmup (`~2.0s` right after HTTP bind, toggleable via `CHONKMETAL_WARMUP_PREFILL=0`), unlimited-`M` `moe_coalesce_experts` prefill bucketing, register-resident-Q `BK=32` MQA, `simdgroup_matrix` (`steel64x64` at `M >= 48` / `quad_steel64x64`) GEMMs, and `32x32` tiled Lightning Indexer
   - **Full Speculative Acceptance Stack**:
     - Native MTP prompt priming and lossless multi-step verification (greedy and stochastic) with fused 1-CB async commit + MTP KV prime (`2` Metal CBs/round, `commandBufferWithUnretainedReferences`)
-    - Native pure-Rust Metal 3.2 `DFlash2` + `Tree-DFlash2` 5-layer block-diffusion drafter (`--drafter <DIR>`) with target block-readout tap absorption (`[0, 10, 19, 29, 39]`), 4-row cooperative-tile ring GQA attention with `4096` default global window (`4x` less Layer-4 KV HBM & `+14% to +19%` faster 23K to 45K decode at zero acceptance loss; overridable up to `16384` via `CHONKMETAL_DF2_GLOBAL_WINDOW`), GPU `CandidateSelector` tree walk (`up to 16 nodes`), single-pass batched multi-lane DFlash2 draft + absorb (`B = 2..=4`, `M = B * 16`, up to `173.5 tok/s` bit-exact), automatic MTP prefill/KV skip when active, and exact greedy/stochastic verification (`0` parity mismatches)
+    - Native pure-Rust Metal 3.2 `DFlash2` + `Tree-DFlash2` 5-layer block-diffusion drafter (`--drafter <DIR>`) with target block-readout tap absorption (`[0, 10, 19, 29, 39]`), 4-row cooperative-tile ring GQA attention with `4096` default global window (`4x` less Layer-4 KV HBM & `+14% to +19%` faster 23K to 45K decode at zero acceptance loss; overridable up to `16384` via `CHONKMETAL_DF2_GLOBAL_WINDOW`), GPU `CandidateSelector` tree walk (`up to 16 nodes`), MTP KV kept complete inside the trunk's KV pages so a second lane can join and draft with MTP at once, and exact greedy/stochastic verification (`0` parity mismatches)
     - Constant-B adaptive 2-branch speculative tree (`M=4`, 1-pass `top2_margin_argmax` gate) recovering extra acceptance on uncertain step-1 drafts at zero extra verify width
     - Lossless coding-vocabulary shortlist option for SLC-hot MTP and DFlash2 drafting while trunk verification runs full 262,144 vocabulary
     - Wide `M=32` `BurstEdit` `SuffixDrafter` (up to `31` verbatim draft tokens, AIMD window adaptation, OpenAI `prediction` buffer support) + 16-node branching `SpecTree`
-    - Multi-lane `B=2..=4` lockstep speculative verification with 1-CB fused multi-lane commit + prime
+    - Multi-lane `B=2..=4` lockstep speculative verification with 1-CB fused multi-lane commit + prime. The drafter follows the lane count: DFlash2 alone, batched one-token MTP with 2 to 4 lanes, plain decode with 5 or more (`CHONKMETAL_LANE_DRAFTER=auto|plain|dflash2`, where `dflash2` batches DFlash2 drafts across 2 to 4 lanes)
     - Optional `--turbo` (`CHONKMETAL_SAFE_HIGH_K=10,4,3,2`) distance-decaying draft MoE routing (exact top-10 on anchor token; clearly opt-in and separate from exact lossless default)
     - Hot-reloadable learned drafter (`--drafter`), KL-anchored local DFlash2 LoRA adaptation (`tools/train_dflash2_lora.py`), per-request replay isolation (`record_dflash: false`), and online acceptance trace recording (`--trace-out`)
 - **Instant `<1ms` Zero-Copy GPU Prefix Forking & Multi-Turn L2 Prefix Caching**:
   - Atomic copy-on-write refcounted paged DSA KV + Lightning Indexer cache (`64` tokens/page, `11.25 KB/token` across all 9 attention layers) shares all full prefix pages with O(1) refcount retains (`0` bytes copied) + single COW tail page blit
   - Single batched `MTLBlitCommandEncoder` clones all 32 GDP recurrent states (`28.4 MB` total, `<0.1 ms` GPU DMA on M4 Max)
   - Automatic prompt-end checkpointing and exact-match prefix reuse across multi-turn chats with thinking and tool-call turns
-  - Disk-backed L2 prefix cache (`~/.cache/chonkmetal/l2_prefix/*.ckl2`, 4 GiB LRU): automatically persists reusable system + tool prefixes and explicit `cache_history: true` multi-turn checkpoints (full GDP + paged DSA KV/indexer + DFlash2 rings), restoring 5.5K-token sessions in `~75 to 100 ms` across RAM eviction or server restarts (`55x to 73x` faster than cold prefill)
+  - Disk-backed L2 prefix cache (`~/.cache/chonkmetal/l2_prefix/*.ckl2`, 4 GiB LRU): automatically persists reusable system + tool prefixes and explicit `cache_history: true` multi-turn checkpoints (full GDP + paged DSA KV/indexer + DFlash2 rings), restoring 5.5K-token sessions in `~75 to 100 ms` across RAM eviction or server restarts (`55x to 73x` faster than cold prefill). Capsules match one KV layout only: `auto` with a DFlash2 drafter and the other `CHONKMETAL_LANE_DRAFTER` settings do not share them. Unmatched capsules stay on disk and count toward the cap until they are evicted, oldest first
 - **4-Way Blended KV-Invariant LoRA (`max_blend_slots: 4`) + Local Pure-MLX 95B Trainer**:
   - Auto-discovers `~/.chonkmetal/adapters/*.safetensors` on startup with live `POST /v1/adapters/reload`
   - Per-lane SGMV LoRA on KV-invariant projections (`linear_attn.o_proj`, `self_attn.o_proj`, `mlp.shared_experts.{w1,w2}`, `mlp.routed_expert_up_proj`) with simultaneous multi-adapter weighted blends across concurrent `/v1/fork_batch` lanes plus phase-gated `think_lora_scale`
@@ -62,17 +62,27 @@ Measured head-to-head (`temperature=0`, `reasoning_effort=low`, `--no-cache` col
 
 ### 2. Coding-Specialized `DFlash2-Code` (`--drafter`, 100% Lossless, `0` Greedy Mismatches)
 
-Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code) (`--drafter <DIR>`, default `TREE_6`, `W=4096`, batched multi-lane `M = B * 16`) breaks past the 151 tok/s autoregressive M4 Max bandwidth wall on clean coding tasks while staying 100% lossless:
+Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code) (`--drafter <DIR>`, default `TREE_6`, `W=4096`) breaks past the 151 tok/s autoregressive M4 Max bandwidth wall on clean coding tasks while staying 100% lossless:
 
 | Workload (`chonkmetal` + `DFlash2-Code`) | Throughput | Acceptance (AL) | Notes |
 | --- | ---: | ---: | --- |
 | Structured JSON / TS Code / Reasoning-Low Fix | **151.5 to 181.7 tok/s** | `3.43x to 3.71x` | `162.5 tok/s` 3-probe mean (`0` greedy mismatches) |
 | Solo Long-Context Code (`16.7K` prompt, `T=0.0`) | **87.6 tok/s** (`1,175 tok/s` prefill) | `2.91x` | `+18.9%` vs `W=16384` with identical AL & hash |
 | Solo Long-Context Code (`31.0K` prompt, `T=0.0`) | **66.2 tok/s** (`1,075 tok/s` prefill) | `2.08x` | `+18.4%` vs `W=16384` (`55.3 tok/s` at `T=0.35`) |
-| 2-Lane Parallel Batched DFlash2 (`B=2`, `K=2`) | **154.2 tok/s** (`77.1/lane`) | `2.03x` | `+45.5%` vs unbatched multi-lane (`106.0 tok/s`) |
-| 3-Lane Parallel Batched DFlash2 (`B=3`, `K=2`) | **147.1 tok/s** (`49.0/lane`) | `2.11x` | `+16.7%` vs unbatched multi-lane (`126.1 tok/s`) |
-| 4-Lane Parallel Batched DFlash2 (`B=4`, `K=1`) | **173.5 tok/s** (`43.4/lane`) | `1.69x` | `+20.8%` vs unbatched multi-lane (`143.6 tok/s`) |
+| 2-Lane Batched DFlash2 (`CHONKMETAL_LANE_DRAFTER=dflash2`, `K=2`) | **154.2 tok/s** (`77.1/lane`) | `2.03x` | `+45.5%` vs unbatched multi-lane (`106.0 tok/s`) |
+| 3-Lane Batched DFlash2 (`CHONKMETAL_LANE_DRAFTER=dflash2`, `K=2`) | **147.1 tok/s** (`49.0/lane`) | `2.11x` | `+16.7%` vs unbatched multi-lane (`126.1 tok/s`) |
+| 4-Lane Batched DFlash2 (`CHONKMETAL_LANE_DRAFTER=dflash2`, `K=1`) | **173.5 tok/s** (`43.4/lane`) | `1.69x` | `+20.8%` vs unbatched multi-lane (`143.6 tok/s`) |
 | 2-Lane Parallel LoRA vs Base (`/v1/fork_batch`) | **57.3 vs 56.2 tok/s/lane** | n/a | Zero SGMV latency overhead (`surgical-editor` rank-16) |
+
+With several lanes the default drafts with MTP instead: at 4 lanes a DFlash2 draft takes about 18 ms of GPU time per step, an MTP draft under 1 ms, and both accept about 1.6 tokens per step. Total throughput in one session on a machine whose decode speed drifted between runs, so compare ranges:
+
+| Load (`--drafter`, 4 slots) | DFlash2 drafts (3 runs) | Default, MTP drafts (2 runs) | Ratio of means |
+| --- | ---: | ---: | ---: |
+| 2 lanes | 120.2 to 144.8 tok/s | 131.1 and 152.1 tok/s | `1.10x` |
+| 3 lanes | 117.8 to 140.3 tok/s | 164.9 and 214.1 tok/s | `1.51x` |
+| 4 lanes | 144.4 to 173.0 tok/s | **201.9 and 237.6 tok/s** | `1.42x` |
+| 4 lanes, reasoning low | 134.3 to 142.4 tok/s | **190.5 and 235.7 tok/s** | `1.55x` |
+| 8 clients on 4 slots | 122.7 to 132.5 tok/s | 172.9 and 207.0 tok/s | `1.47x` |
 
 > **Exact Lossless vs `--turbo`:** Default `chonkmetal` (native MTP-3 or `--drafter DFlash2-Code` + lossless 16K coding shortlist + BurstEdit + Apple Neural Engine prefill) is 100% exact lossless (token-identical greedy parity vs unfused serial `M=1`). Opt-in `--turbo` (`SafeHighK 10/4/3/2` on speculative draft rows while keeping anchor token `m=0` exact top-10) trades slight draft approximation for higher solo throughput and is disabled by default.
 
@@ -89,6 +99,7 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/speculate.rs` | 16-node `SpecTree`, lossless greedy + `T > 0` tree/chain/Leviathan verifiers, CPU reference Tree-GDP / Tree-DSA / Coalesced MXFP4 MoE |
 | `src/drafter.rs` | Hot-reloadable learned drafter state + `TraceRecorder` ring buffer & JSONL logger |
 | `src/dflash2.rs` / `src/dflash2.metal` | Native pure-Rust Metal 3.2 5-layer `DFlash2` + `Tree-DFlash2` drafter (`CandidateSelector` tree walk, `4096` ring GQA, batched multi-lane draft/absorb, in-place KV-invariant LoRA folding) |
+| `src/lane_drafter.rs` | Drafter choice by lane count and the state machine that keeps each slot's MTP cache in step with its trunk cache |
 | `src/dflash2_replay.rs` | Opt-in bounded circular `.df2span` tap replay recorder (`--replay-dir` / `POST /config/dflash-record`, per-request `record_dflash` isolation) |
 | `tools/train_dflash2_lora.py` | Zero-95B-RAM local Apple Silicon MLX rank-16 KL-anchored KV-invariant drafter LoRA trainer (`~4.4 GB` RSS) with whole-span holdout promotion gate |
 | `tools/train_nano_lora.py` | Standalone pure-MLX 2-stage low-RAM KV-invariant 95B Nano LoRA Instinct trainer (Schur-block WY GDP-H3 + native MXFP4 `gather_qmm`, `5.4 GiB` Stage-1 / `16.2 GiB` Stage-2 RSS) |
@@ -98,7 +109,7 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
 | `src/lora.rs` | Adapter loader, 4-way blend parser, per-lane SGMV Metal dispatcher |
 | `src/model.rs` | 40-layer trunk + MTP forward pass, rollback/compaction, sampler |
-| `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
+| `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + multi-lane MTP or DFlash2 spec, CPU mock |
 | `src/server.rs` | `para-core::ParaBackend` implementation, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters/reload`, constant-time auth & redaction |
 | `src/main.rs` | CLI (`serve`, `inspect`, `generate`, `bench`, `parity`) |
 
@@ -129,7 +140,7 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
   --reasoning-effort low
 ```
 
-Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. To run native MTP-3 without DFlash2, omit `--drafter` and add `--no-tree-spec`.
+Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. To run native MTP-3 without DFlash2, omit `--drafter` and add `--no-tree-spec`. To batch DFlash2 drafts across lanes as before, set `CHONKMETAL_LANE_DRAFTER=dflash2`.
 
 ## Local Adaptation: Drafter LoRA & Nano Instinct LoRA
 
