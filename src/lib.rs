@@ -11,6 +11,7 @@ pub mod dflash2_replay;
 pub mod drafter;
 pub mod encode_pool;
 pub mod l2_prefix;
+pub mod lane_drafter;
 pub mod lora;
 pub mod metal;
 pub mod model;

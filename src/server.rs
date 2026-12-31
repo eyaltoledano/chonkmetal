@@ -215,6 +215,7 @@ impl ParaBackend for ChonkBackend {
             "mtp_prompt_priming": true,
             "drafter_active": dr.drafter_active(),
             "drafter_kind": dr.kind.as_str(),
+            "lockstep_drafter": self.scheduler.lockstep_drafter,
             "drafter_adapter": drafter_adapter,
             "dflash_replay": dflash_replay,
             "gpu_residency": self.scheduler.metrics.gpu_residency_json(),
@@ -411,15 +412,24 @@ impl ParaBackend for ChonkBackend {
                 self.scheduler.max_context,
             )?;
 
-            let (adapters, adapter_label, meta_think_scale, meta_answer_scale) = {
+            let (
+                adapters,
+                adapter_label,
+                meta_think_scale,
+                meta_answer_scale,
+                meta_ramp_start,
+                meta_ramp_tokens,
+            ) = {
                 let cat = self.scheduler.catalog.lock().unwrap();
                 match cat.resolve_spec(req.adapter.as_deref()) {
                     Some((resolved, label)) => {
                         let ms = cat.metadata_think_lora_scale(&resolved);
                         let ans = cat.metadata_answer_lora_scale(&resolved);
-                        (resolved, Some(label), ms, ans)
+                        let rs = cat.metadata_think_ramp_start(&resolved);
+                        let rt = cat.metadata_think_ramp_tokens(&resolved);
+                        (resolved, Some(label), ms, ans, rs, rt)
                     }
-                    None => (Vec::new(), None, None, None),
+                    None => (Vec::new(), None, None, None, None, None),
                 }
             };
             let think_lora_scale = req
@@ -476,6 +486,8 @@ impl ParaBackend for ChonkBackend {
                     adapter_label,
                     think_lora_scale,
                     answer_lora_scale,
+                    think_ramp_start: req.think_ramp_start.or(meta_ramp_start),
+                    think_ramp_tokens: req.think_ramp_tokens.or(meta_ramp_tokens),
                     draft_hints,
                     tx,
                 }))
@@ -558,15 +570,24 @@ impl ParaBackend for ChonkBackend {
             let (prompt_tokens, reasoning_budget, preclosed_think, max_tokens) =
                 self.render_fork_lane(req, &lane).await?;
 
-            let (adapters, adapter_label, meta_think_scale, meta_answer_scale) = {
+            let (
+                adapters,
+                adapter_label,
+                meta_think_scale,
+                meta_answer_scale,
+                meta_ramp_start,
+                meta_ramp_tokens,
+            ) = {
                 let cat = self.scheduler.catalog.lock().unwrap();
                 match cat.resolve_spec(lane.adapter.as_deref()) {
                     Some((resolved, label)) => {
                         let ms = cat.metadata_think_lora_scale(&resolved);
                         let ans = cat.metadata_answer_lora_scale(&resolved);
-                        (resolved, Some(label), ms, ans)
+                        let rs = cat.metadata_think_ramp_start(&resolved);
+                        let rt = cat.metadata_think_ramp_tokens(&resolved);
+                        (resolved, Some(label), ms, ans, rs, rt)
                     }
-                    None => (Vec::new(), None, None, None),
+                    None => (Vec::new(), None, None, None, None, None),
                 }
             };
             let think_lora_scale = lane
@@ -623,6 +644,14 @@ impl ParaBackend for ChonkBackend {
                     adapter_label: adapter_label.clone(),
                     think_lora_scale,
                     answer_lora_scale,
+                    think_ramp_start: lane
+                        .think_ramp_start
+                        .or(req.think_ramp_start)
+                        .or(meta_ramp_start),
+                    think_ramp_tokens: lane
+                        .think_ramp_tokens
+                        .or(req.think_ramp_tokens)
+                        .or(meta_ramp_tokens),
                     draft_hints,
                     tx,
                 }))

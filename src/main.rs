@@ -13,6 +13,7 @@ use serde_json::Value;
 use chonkmetal::chat_protocol::{render_mistral_v15_prompt, ThinkBudgetStream};
 use chonkmetal::dflash2::{default_drafter_adapter_path, DFlash2Config};
 use chonkmetal::drafter::LearnedDrafterState;
+use chonkmetal::lane_drafter::LaneDrafterMode;
 use chonkmetal::model::ChonkEngine;
 use chonkmetal::scheduler::{SchedulerHandle, PREFILL_CHUNK};
 use chonkmetal::server::{build_chonk_router, ChonkBackend};
@@ -505,12 +506,15 @@ async fn cmd_serve(
     } else {
         0
     };
+    engine.configure_lane_drafter(LaneDrafterMode::from_env()?, eff_mtp);
     // 1-token GPU warmup wires unified memory pages into the Metal MMU before serving live traffic!
     {
         let empty: Vec<&[(usize, f32)]> = vec![&[]; 1];
         let _ = engine.forward_trunk(&[1], &[0], 1, false, &empty);
         if engine.weights.mtp.is_some() && !engine.dflash2_replaces_mtp() {
             let _ = engine.forward_mtp_prime_one_from_last_h(0, 1);
+        } else if engine.mtp_rides_dflash2() {
+            let _ = engine.forward_mtp_batch(&[0], &[1], true);
         }
         let _ = engine.reset_slot_all(0);
     }

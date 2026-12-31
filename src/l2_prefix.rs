@@ -134,6 +134,12 @@ pub fn capsule_key(model_sig: &str, prompt_tokens: &[u32]) -> String {
     hex
 }
 
+/// Signature of capsules whose state was computed under a LoRA blend. Adapters change hidden states,
+/// so these capsules may serve neither the base model nor any other blend.
+pub fn adapter_signature(model_sig: &str, blend_digest: &str) -> String {
+    format!("{model_sig}+lora:{blend_digest}")
+}
+
 pub fn encode_capsule_header(meta: &L2CapsuleMeta) -> Result<Vec<u8>> {
     let meta_bytes = serde_json::to_vec(meta)?;
     let pad = (8 - ((12 + meta_bytes.len()) % 8)) % 8;
@@ -274,6 +280,16 @@ impl L2PrefixIndex {
         self.entries.remove(key);
     }
 
+    /// Mark a capsule as just used, so `prune_lru` removes idle capsules first.
+    pub fn touch(&self, key: &str) {
+        if let Some(e) = self.entries.get(key) {
+            let _ = fs::File::options()
+                .append(true)
+                .open(&e.path)
+                .and_then(|f| f.set_modified(SystemTime::now()));
+        }
+    }
+
     pub fn has_exact(&self, model_sig: &str, prompt_tokens: &[u32]) -> bool {
         if !self.enabled {
             return false;
@@ -328,7 +344,21 @@ impl L2PrefixIndex {
     /// Find the longest L2 capsule matching `model_sig` whose `prompt_tokens` is a strict prefix
     /// of `query_tokens` (`entry.len < query_tokens.len()`).
     pub fn find_longest_prefix(&self, model_sig: &str, query_tokens: &[u32]) -> Option<L2IndexEntry> {
-        if !self.enabled || query_tokens.len() <= MIN_L2_TOKENS {
+        self.longest_match(model_sig, query_tokens, query_tokens.len().saturating_sub(1))
+    }
+
+    /// Like [`Self::find_longest_prefix`], but a capsule of the whole query counts too. For callers
+    /// that need the state after `query_tokens` and not its logits, which capsules do not hold.
+    pub fn find_longest_prefix_or_exact(
+        &self,
+        model_sig: &str,
+        query_tokens: &[u32],
+    ) -> Option<L2IndexEntry> {
+        self.longest_match(model_sig, query_tokens, query_tokens.len())
+    }
+
+    fn longest_match(&self, model_sig: &str, query_tokens: &[u32], max_len: usize) -> Option<L2IndexEntry> {
+        if !self.enabled || max_len < MIN_L2_TOKENS {
             return None;
         }
         let mut best: Option<&L2IndexEntry> = None;
@@ -337,7 +367,7 @@ impl L2PrefixIndex {
                 continue;
             }
             let n = e.prompt_tokens.len();
-            if n == 0 || n >= query_tokens.len() {
+            if n == 0 || n > max_len {
                 continue;
             }
             if best.is_some_and(|b| n <= b.prompt_tokens.len()) {
@@ -348,6 +378,20 @@ impl L2PrefixIndex {
             }
         }
         best.cloned()
+    }
+
+    /// Read the capsule behind `hit`. If the file is gone, damaged or holds another prefix, forget
+    /// the entry and return `None`: the caller prefills, and the next save rewrites the file.
+    pub fn load(&mut self, hit: &L2IndexEntry) -> Option<(L2CapsuleMeta, Vec<u8>)> {
+        let loaded = read_capsule_file(&hit.path).ok().filter(|(meta, _)| {
+            meta.model_sig == hit.model_sig
+                && meta.prompt_tokens == hit.prompt_tokens
+                && meta.seq_len == hit.prompt_tokens.len()
+        });
+        if loaded.is_none() {
+            self.remove_key(&hit.key);
+        }
+        loaded
     }
 
     pub fn save_capsule(&mut self, meta: L2CapsuleMeta, payload: &[u8]) -> Result<PathBuf> {
@@ -469,6 +513,131 @@ mod tests {
         // Tight LRU cap prunes older capsules cleanly
         let tiny = L2PrefixIndex::open(dir.clone(), 1, true);
         assert_eq!(tiny.len(), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn save_sig(idx: &mut L2PrefixIndex, sig: &str, toks: &[u32]) -> String {
+        let meta = sample_meta(sig, toks.to_vec());
+        let payload = vec![1u8; meta.payload_bytes().unwrap()];
+        idx.save_capsule(meta, &payload).unwrap();
+        capsule_key(sig, toks)
+    }
+
+    #[test]
+    fn adapter_capsules_serve_only_their_own_blend() {
+        let dir = std::env::temp_dir().join(format!("chonk_l2_lora_{}", uuid::Uuid::new_v4()));
+        let mut idx = L2PrefixIndex::open(dir.clone(), 1 << 20, true);
+        let (a, b) = (adapter_signature("m", "aa"), adapter_signature("m", "bb"));
+        let toks: Vec<u32> = (0..900).collect();
+        let query: Vec<u32> = (0..1000).collect();
+        save_sig(&mut idx, &a, &toks);
+        for foreign in ["m", b.as_str()] {
+            assert!(idx.find_longest_prefix(foreign, &query).is_none());
+            assert!(!idx.has_exact(foreign, &toks));
+        }
+        // The same tokens under the base model are a separate file, and both survive a restart.
+        save_sig(&mut idx, "m", &toks[..700]);
+        let idx = L2PrefixIndex::open(dir.clone(), 1 << 20, true);
+        assert_eq!(idx.find_longest_prefix(&a, &query).unwrap().prompt_tokens.len(), 900);
+        assert_eq!(idx.find_longest_prefix("m", &query).unwrap().prompt_tokens.len(), 700);
+        assert!(idx.find_longest_prefix(&b, &query).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn save_toks(idx: &mut L2PrefixIndex, toks: &[u32]) -> PathBuf {
+        let meta = sample_meta("sig", toks.to_vec());
+        let payload = vec![7u8; meta.payload_bytes().unwrap()];
+        idx.save_capsule(meta, &payload).unwrap()
+    }
+
+    #[test]
+    fn exact_lookup_adds_only_the_capsule_of_the_whole_query() {
+        let dir = std::env::temp_dir().join(format!("chonk_l2_test_{}", uuid::Uuid::new_v4()));
+        let mut idx = L2PrefixIndex::open(dir.clone(), 1024 * 1024, true);
+        let toks: Vec<u32> = (0..3_000).collect();
+        save_toks(&mut idx, &toks[..MIN_L2_TOKENS]);
+        save_toks(&mut idx, &toks[..2_000]);
+        let strict = |q: &[u32]| idx.find_longest_prefix("sig", q).map(|e| e.prompt_tokens.len());
+        let exact =
+            |q: &[u32]| idx.find_longest_prefix_or_exact("sig", q).map(|e| e.prompt_tokens.len());
+
+        // Query longer than any capsule: both take the longest one.
+        assert_eq!((strict(&toks), exact(&toks)), (Some(2_000), Some(2_000)));
+        // Query equal to a capsule.
+        assert_eq!((strict(&toks[..2_000]), exact(&toks[..2_000])), (Some(512), Some(2_000)));
+        assert_eq!((strict(&toks[..512]), exact(&toks[..512])), (None, Some(512)));
+        // A capsule longer than the query never counts, however well it starts.
+        assert_eq!(exact(&toks[..1_999]), Some(512));
+        assert_eq!(exact(&toks[..511]), None);
+        // One different token inside the capsule is a miss.
+        let mut other = toks.clone();
+        other[1_000] = 9;
+        assert_eq!(exact(&other), Some(512));
+        assert!(idx.find_longest_prefix_or_exact("other-sig", &toks).is_none());
+
+        let off = L2PrefixIndex::open(dir.clone(), 1024 * 1024, false);
+        assert!(off.find_longest_prefix_or_exact("sig", &toks).is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_used_capsule_outlives_an_idle_newer_one() {
+        let dir = std::env::temp_dir().join(format!("chonk_l2_touch_{}", uuid::Uuid::new_v4()));
+        let mut idx = L2PrefixIndex::open(dir.clone(), 1 << 20, true);
+        let toks: Vec<u32> = (0..2000).collect();
+        let used = save_sig(&mut idx, "m", &toks[..600]);
+        let idle = save_sig(&mut idx, "m", &toks[..700]);
+        for (key, age_s) in [(&used, 200), (&idle, 100)] {
+            let f = fs::File::options().append(true).open(&idx.entries[key].path).unwrap();
+            f.set_modified(SystemTime::now() - std::time::Duration::from_secs(age_s)).unwrap();
+        }
+        idx.touch(&used);
+        idx.touch("unknown key is ignored");
+        idx.max_bytes = idx.entries.values().map(|e| e.file_bytes).sum::<u64>() - 1;
+        idx.prune_lru();
+        assert!(idx.entries.contains_key(&used) && !idx.entries.contains_key(&idle));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unusable_capsules_are_forgotten_and_the_next_save_repairs_them() {
+        let dir = std::env::temp_dir().join(format!("chonk_l2_test_{}", uuid::Uuid::new_v4()));
+        let mut idx = L2PrefixIndex::open(dir.clone(), 1024 * 1024, true);
+        let toks: Vec<u32> = (0..2_000).collect();
+        let query: Vec<u32> = (0..2_100).collect();
+        let good = fs::read(save_toks(&mut idx, &toks)).unwrap();
+        let mut bad_magic = good.clone();
+        bad_magic[0] ^= 0xFF;
+        let mut other_prefix = Vec::new();
+        let mut meta = sample_meta("sig", toks.clone());
+        meta.prompt_tokens[5] = 77;
+        other_prefix.extend(encode_capsule_header(&meta).unwrap());
+        other_prefix.extend(vec![7u8; meta.payload_bytes().unwrap()]);
+        let damaged: [(&str, Option<&[u8]>); 6] = [
+            ("vanished", None),
+            ("empty", Some(&[])),
+            ("header cut", Some(&good[..100])),
+            ("payload cut", Some(&good[..good.len() / 2])),
+            ("bad magic", Some(&bad_magic)),
+            ("holds another prefix", Some(&other_prefix)),
+        ];
+        for (what, bytes) in damaged {
+            let path = save_toks(&mut idx, &toks);
+            match bytes {
+                Some(b) => fs::write(&path, b).unwrap(),
+                None => fs::remove_file(&path).unwrap(),
+            }
+            let hit = idx.find_longest_prefix_or_exact("sig", &query).unwrap();
+            assert!(idx.load(&hit).is_none(), "{what}");
+            assert!(!idx.has_exact("sig", &toks), "{what}: entry must be dropped");
+            assert!(idx.find_longest_prefix_or_exact("sig", &query).is_none(), "{what}");
+        }
+        save_toks(&mut idx, &toks);
+        let hit = idx.find_longest_prefix_or_exact("sig", &query).unwrap();
+        let (meta, payload) = idx.load(&hit).unwrap();
+        assert_eq!(meta.prompt_tokens, toks);
+        assert_eq!(payload.len(), meta.payload_bytes().unwrap());
+        assert!(idx.has_exact("sig", &toks), "a good capsule stays indexed");
         let _ = fs::remove_dir_all(&dir);
     }
 }
