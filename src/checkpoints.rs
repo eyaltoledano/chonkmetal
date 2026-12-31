@@ -10,16 +10,22 @@
 //! (consumes the recorder; the trail becomes visible to lookups) -> evicted (pages released).
 //! A dropped recorder publishes nothing.
 //!
+//! [`MemoryGate`] empties the store when memory is short or a copy fails. Whatever goes wrong here,
+//! the caller falls back to one checkpoint in an idle slot, or to a cold prefill.
+//!
 //! The store itself is pure CPU bookkeeping, generic over its GPU payloads, so every rule here is
 //! tested without Metal. The Metal half is the `impl ChonkEngine` block at the end.
 
 use std::collections::HashSet;
 use std::rc::Rc;
+use std::time::{Duration, Instant};
 
-use anyhow::{ensure, Result};
+use anyhow::{anyhow, ensure, Result};
+use objc2_metal::{MTLCommandBuffer, MTLCommandBufferStatus};
 use serde::Serialize;
 
 use crate::dflash2::DFlash2Drafter;
+use crate::faults;
 use crate::metal::{Buffer, MetalContext};
 use crate::model::{prefill_chunk_size, sample_from_logits, ChonkEngine, SampleParams};
 use crate::state::{
@@ -34,6 +40,69 @@ const MAX_SMALL_TRAILS: usize = 8;
 const DEFAULT_BUDGET_MB: usize = 2048;
 /// Below this the store cannot hold one long prompt; the single-slot checkpoint is used instead.
 const MIN_BUDGET_BYTES: usize = 192 << 20;
+/// How long memory must stay fine before the store fills again.
+const COOL_DOWN: Duration = Duration::from_secs(30);
+
+/// Whether the store may hold memory.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum MemoryGate {
+    /// Never holds anything: no budget, or a KV layout this module cannot copy. Final.
+    #[default]
+    Off,
+    Open,
+    /// Emptied because memory was short. Opens again after [`COOL_DOWN`] without a shortage.
+    Shut { calm_since: Option<Instant> },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MemoryEvent {
+    /// A look at the system's memory pressure.
+    Reading { now: Instant, short: bool },
+    /// A save or restore could not allocate or copy.
+    CopyFailed,
+    TurnOff,
+}
+
+impl MemoryGate {
+    pub fn next(self, event: MemoryEvent) -> Self {
+        use MemoryEvent::*;
+        match (self, event) {
+            (Self::Off, _) | (_, TurnOff) => Self::Off,
+            (_, CopyFailed) | (_, Reading { short: true, .. }) => Self::Shut { calm_since: None },
+            (Self::Open, Reading { .. }) => Self::Open,
+            (Self::Shut { calm_since: None }, Reading { now, .. }) => Self::Shut { calm_since: Some(now) },
+            (Self::Shut { calm_since: Some(t) }, Reading { now, .. }) if now.saturating_duration_since(t) >= COOL_DOWN => Self::Open,
+            (Self::Shut { .. }, Reading { .. }) => self,
+        }
+    }
+
+    fn name(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::Open => "open",
+            Self::Shut { .. } => "shut",
+        }
+    }
+}
+
+/// macOS reports 1 = normal, 2 = warning, 4 = critical. An unreadable level counts as pressure.
+pub fn under_memory_pressure() -> bool {
+    if faults::on("pressure") {
+        return true;
+    }
+    let mut level: libc::c_int = 0;
+    let mut size = std::mem::size_of::<libc::c_int>();
+    let rc = unsafe {
+        libc::sysctlbyname(
+            c"kern.memorystatus_vm_pressure_level".as_ptr(),
+            (&raw mut level).cast(),
+            &mut size,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    rc != 0 || level > 1
+}
 
 /// Which weights produced a slot's state. Adapters change hidden states, hence GDP state and KV,
 /// so state is reusable only by a prefill that would run under the same effective adapters.
@@ -192,10 +261,18 @@ pub struct CheckpointStats {
     pub full_hits: u64,
     pub reused_tokens: u64,
     pub evicted: u64,
+    /// `open`, `shut` (memory was short) or `off`.
+    pub gate: &'static str,
+    /// Times the store was emptied because memory was short.
+    pub memory_drops: u64,
+    /// Saves and restores that failed and fell back.
+    pub failures: u64,
 }
 
 pub struct CheckpointStore<S, R> {
     budget: usize,
+    gate: MemoryGate,
+    memory_short: fn() -> bool,
     trails: Vec<Trail<S, R>>,
     clock: u64,
     next_id: u64,
@@ -204,9 +281,11 @@ pub struct CheckpointStore<S, R> {
 
 impl<S: Weighed, R: RingRows> CheckpointStore<S, R> {
     /// A zero budget disables the store.
-    pub fn new(budget: usize) -> Self {
+    pub fn new(budget: usize, memory_short: fn() -> bool) -> Self {
         Self {
             budget,
+            gate: if budget > 0 { MemoryGate::Open } else { MemoryGate::Off },
+            memory_short,
             trails: Vec::new(),
             clock: 0,
             next_id: 1,
@@ -215,7 +294,45 @@ impl<S: Weighed, R: RingRows> CheckpointStore<S, R> {
     }
 
     pub fn enabled(&self) -> bool {
-        self.budget > 0
+        self.gate != MemoryGate::Off
+    }
+
+    fn is_open(&self) -> bool {
+        self.gate == MemoryGate::Open
+    }
+
+    /// Look at the system's memory pressure and empty the store if memory is short.
+    /// Returns whether the store may be used.
+    pub fn check_memory(&mut self, pool: &mut PagePoolAllocator) -> bool {
+        if self.enabled() {
+            let short = (self.memory_short)();
+            self.step(MemoryEvent::Reading { now: Instant::now(), short }, "macOS reports memory pressure", pool);
+        }
+        self.is_open()
+    }
+
+    /// A save or restore failed. The caller falls back, and an empty store cannot fail again.
+    fn note_failure(&mut self, event: MemoryEvent, why: &str, pool: &mut PagePoolAllocator) {
+        self.stats.failures += 1;
+        self.step(event, why, pool);
+    }
+
+    fn step(&mut self, event: MemoryEvent, why: &str, pool: &mut PagePoolAllocator) {
+        let was = self.gate;
+        self.gate = was.next(event);
+        if was.name() == self.gate.name() {
+            return;
+        }
+        let mb = self.bytes() >> 20;
+        let dropped = if self.is_open() { 0 } else { self.clear(pool) };
+        match self.gate {
+            MemoryGate::Open => eprintln!("[chonkmetal-prefix] memory is fine again, saving prompts"),
+            MemoryGate::Shut { .. } => {
+                self.stats.memory_drops += 1;
+                eprintln!("[chonkmetal-prefix] {why}: dropped {dropped} saved prompts ({mb} MB)");
+            }
+            MemoryGate::Off => eprintln!("[chonkmetal-prefix] {why}: store turned off, {dropped} saved prompts dropped"),
+        }
     }
 
     pub fn stats(&self) -> CheckpointStats {
@@ -224,6 +341,7 @@ impl<S: Weighed, R: RingRows> CheckpointStore<S, R> {
             bytes: self.bytes(),
             trails: self.trails.len(),
             points: self.trails.iter().map(|t| t.points.len()).sum(),
+            gate: self.gate.name(),
             ..self.stats
         }
     }
@@ -255,11 +373,12 @@ impl<S: Weighed, R: RingRows> CheckpointStore<S, R> {
     /// Longest rewind point usable for `prompt` under `key`, at least `min_len` long.
     /// A point at the very end of `prompt` counts only if its output was saved or `need_exit` is off.
     pub fn find(&self, prompt: &[u32], key: &PrefixKey, min_len: usize, need_exit: bool) -> Option<Hit> {
+        let resume_limit = faults::value("resume_at_most").unwrap_or(usize::MAX);
         let mut best: Option<(Hit, u64)> = None;
         for t in self.trails.iter().filter(|t| t.key.serves(key)) {
             let common = common_prefix(&t.tokens, prompt);
             let point = t.points.iter().rev().find(|p| {
-                p.len <= common && (p.len < prompt.len() || !need_exit || p.exit.is_some())
+                p.len <= common && p.len <= resume_limit && (p.len < prompt.len() || !need_exit || p.exit.is_some())
             });
             if let Some(p) = point.filter(|p| p.len >= min_len.max(1)) {
                 if best.is_none_or(|(b, used)| (p.len, t.last_used) > (b.len, used)) {
@@ -356,7 +475,7 @@ impl<S: Weighed, R: RingRows> CheckpointStore<S, R> {
 
     /// Evict least recently used trails until `incoming` more bytes fit the budget.
     fn make_room(&mut self, incoming: usize, keep: Option<u64>, pool: &mut PagePoolAllocator) -> bool {
-        if incoming > self.budget {
+        if incoming > self.budget || !self.is_open() {
             return false;
         }
         while self.bytes() + incoming > self.budget {
@@ -464,6 +583,7 @@ fn common_prefix(a: &[u32], b: &[u32]) -> usize {
 }
 
 /// Fork the first `len` tokens of `src` into `dst`: full pages are shared, a partial tail is copied.
+/// A sequence without the pages for its tokens is an error, never a shorter copy.
 fn fork_at(
     src: &PagedSequence,
     len: usize,
@@ -471,12 +591,47 @@ fn fork_at(
     pool: &mut PagePoolAllocator,
 ) -> Result<Option<PageCopyOp>> {
     ensure!(len <= src.seq_len, "cannot fork {len} of {} tokens", src.seq_len);
+    let need = len.div_ceil(PAGE_TOKENS);
+    ensure!(src.pages.len() >= need, "{len} tokens need {need} KV pages, the sequence has {}", src.pages.len());
     let view = PagedSequence {
-        pages: src.pages[..len.div_ceil(PAGE_TOKENS)].to_vec(),
+        pages: src.pages[..need].to_vec(),
         seq_len: len,
         limit: None,
     };
     view.fork_into(dst, pool, true)
+}
+
+/// Whether `slot` owns a page for every token of both its sequences, which is all [`fork_at`] can copy.
+fn owns_its_pages(mgr: &SlotPageManager, slot: usize) -> bool {
+    [&mgr.trunk_seq[slot], &mgr.mtp_seq[slot]].iter().all(|s| s.pages.len() >= s.seq_len.div_ceil(PAGE_TOKENS))
+}
+
+type PagePlan = [Option<PageCopyOp>; 2];
+
+/// Page half of a save: both sequences of `slot`, plus the page copies to run. Takes nothing on error.
+fn save_pages(mgr: &mut SlotPageManager, slot: usize) -> Result<(PagedSequence, PagedSequence, PagePlan)> {
+    let (mut trunk, mut mtp) = (PagedSequence::default(), PagedSequence::default());
+    let a = fork_at(&mgr.trunk_seq[slot], mgr.trunk_seq[slot].seq_len, &mut trunk, &mut mgr.pool)?;
+    match fork_at(&mgr.mtp_seq[slot], mgr.mtp_seq[slot].seq_len, &mut mtp, &mut mgr.pool) {
+        Ok(b) => Ok((trunk, mtp, [a, b])),
+        Err(e) => {
+            trunk.clear(&mut mgr.pool);
+            Err(e)
+        }
+    }
+}
+
+/// Page half of a restore into `slot`, which is emptied first and left empty on error.
+fn load_pages<S, R>(mgr: &mut SlotPageManager, slot: usize, trail: &Trail<S, R>, point: &RewindPoint<S>) -> Result<PagePlan> {
+    mgr.reset_slot(slot);
+    let plan = fork_at(&trail.trunk, point.len, &mut mgr.trunk_seq[slot], &mut mgr.pool).and_then(|a| {
+        let b = fork_at(&trail.mtp, point.mtp_len, &mut mgr.mtp_seq[slot], &mut mgr.pool)?;
+        Ok([a, b])
+    });
+    if plan.is_err() {
+        mgr.reset_slot(slot);
+    }
+    plan
 }
 
 /// Where absolute positions `lo..hi` live in a ring of `ring` rows: `(ring_row, rows after lo, count)`.
@@ -611,7 +766,7 @@ impl DFlash2Drafter {
         let rows: Vec<usize> = (0..cfg.num_layers).map(|l| (end - from).min(cfg.layer_ring(l))).collect();
         let bytes = rows.iter().sum::<usize>() * cfg.kv_width() * 2 * 2;
         let intact = (0..cfg.num_layers).map(|l| cfg.layer_span(l)).min().unwrap_or(0);
-        let buf = ctx.alloc_private(bytes)?;
+        let buf = alloc_for_store(ctx, bytes)?;
         Ok(Some(GpuRing { buf, bytes, from, end, rows, intact }))
     }
 }
@@ -638,6 +793,26 @@ fn resolve_budget(asked_mb: Option<usize>, free_bytes: usize) -> usize {
     }
 }
 
+/// Buffer for a copy that will live in the store.
+fn alloc_for_store(ctx: &MetalContext, bytes: usize) -> Result<Buffer> {
+    ensure!(!faults::on("fail_alloc"), "injected allocation failure");
+    ctx.alloc_private(bytes)
+}
+
+/// Run `copies` and wait. Unlike `blit_copy_regions` this reports a copy the GPU gave up on (out of
+/// memory), which would otherwise leave garbage behind as a valid-looking prompt state.
+fn copy_checked(ctx: &MetalContext, copies: &[Copy<'_>]) -> Result<()> {
+    let Some(cmd) = ctx.blit_copy_regions_async(copies)? else {
+        return Ok(());
+    };
+    cmd.waitUntilCompleted();
+    ensure!(!faults::on("fail_copy"), "injected copy failure");
+    match (cmd.status(), cmd.error()) {
+        (MTLCommandBufferStatus::Completed, None) => Ok(()),
+        (status, e) => Err(anyhow!("GPU copy ended with status {status:?}: {e:?}")),
+    }
+}
+
 impl ChonkEngine {
     pub fn prefix_key(&self, scaled_adapters: &[(usize, f32)]) -> PrefixKey {
         PrefixKey::new(self.adapter_epoch, scaled_adapters)
@@ -647,42 +822,70 @@ impl ChonkEngine {
         self.checkpoints.clear(&mut self.state.mgr.pool)
     }
 
+    /// Empty the store if memory is short. Returns whether it may be used.
+    pub fn check_checkpoint_memory(&mut self) -> bool {
+        self.checkpoints.check_memory(&mut self.state.mgr.pool)
+    }
+
     /// Start recording rewind points for a prompt of `total` tokens resumed from `parent`.
     pub fn start_trail(&self, key: &PrefixKey, total: usize, parent: Option<Hit>) -> Option<GpuTrailRecorder> {
         self.checkpoints
-            .enabled()
+            .is_open()
             .then(|| self.checkpoints.recorder(key, total, prefill_chunk_size(), parent))
     }
 
     fn snapshot_slot(&self, slot: usize) -> Result<GpuSnap> {
         let bytes = self.state.snap_bytes();
-        let buf = self.ctx.alloc_private(bytes)?;
-        self.ctx.blit_copy_regions(&self.state.snap_copies(slot, &buf, true))?;
+        let buf = alloc_for_store(&self.ctx, bytes)?;
+        copy_checked(&self.ctx, &self.state.snap_copies(slot, &buf, true))?;
         Ok(GpuSnap { buf, bytes })
     }
 
     /// Called after every completed prefill chunk; saves a rewind point where one is wanted.
-    pub fn record_point(&mut self, rec: &mut GpuTrailRecorder, slot: usize) -> Result<()> {
+    pub fn record_point(&mut self, rec: &mut GpuTrailRecorder, slot: usize) {
         let len = self.state.mgr.trunk_seq[slot].seq_len;
-        if !rec.wants(len) {
-            return Ok(());
+        if !rec.wants(len) || !self.check_checkpoint_memory() {
+            return;
         }
         let incoming = rec.private_bytes() + self.state.snap_bytes();
         let keep = rec.parent.map(|h| h.trail);
         if !self.checkpoints.make_room(incoming, keep, &mut self.state.mgr.pool) {
-            return Ok(());
+            return;
         }
-        rec.push(RewindPoint {
-            len,
-            mtp_len: self.state.mgr.mtp_seq[slot].seq_len,
-            snap: Rc::new(self.snapshot_slot(slot)?),
-            exit: None,
-        })
+        let mtp_len = self.state.mgr.mtp_seq[slot].seq_len;
+        let saved = self
+            .snapshot_slot(slot)
+            .and_then(|s| rec.push(RewindPoint { len, mtp_len, snap: Rc::new(s), exit: None }));
+        if let Err(e) = saved {
+            self.save_failed(&e);
+        }
+    }
+
+    fn save_failed(&mut self, e: &anyhow::Error) {
+        let why = format!("saving a prompt failed ({e:#})");
+        self.checkpoints
+            .note_failure(MemoryEvent::CopyFailed, &why, &mut self.state.mgr.pool);
     }
 
     /// Make `slot`'s current position reusable. `with_exit` says the logits of its last token are
-    /// still in the workspace. Best effort: returns false when memory or KV pages do not allow it.
-    pub fn publish_trail(&mut self, mut rec: GpuTrailRecorder, slot: usize, tokens: &[u32], with_exit: bool) -> Result<bool> {
+    /// still in the workspace. Returns false when it could not be saved; the slot is never touched.
+    pub fn publish_trail(&mut self, rec: GpuTrailRecorder, slot: usize, tokens: &[u32], with_exit: bool) -> bool {
+        if !self.check_checkpoint_memory() {
+            return false;
+        }
+        if !owns_its_pages(&self.state.mgr, slot) {
+            let why = "a slot's tokens are not all in its own KV pages";
+            self.checkpoints
+                .note_failure(MemoryEvent::TurnOff, why, &mut self.state.mgr.pool);
+            return false;
+        }
+        self.try_publish(rec, slot, tokens, with_exit).unwrap_or_else(|e| {
+            self.save_failed(&e);
+            false
+        })
+    }
+
+    fn try_publish(&mut self, mut rec: GpuTrailRecorder, slot: usize, tokens: &[u32], with_exit: bool) -> Result<bool> {
         let len = self.state.mgr.trunk_seq[slot].seq_len;
         ensure!(len == tokens.len() && len >= PAGE_TOKENS, "slot {slot} holds {len} of {} tokens", tokens.len());
         let ring = match &self.dflash2 {
@@ -715,24 +918,15 @@ impl ChonkEngine {
             })?;
         }
 
-        let mgr = &mut self.state.mgr;
-        let (mut trunk, mut mtp) = (PagedSequence::default(), PagedSequence::default());
-        let forked = fork_at(&mgr.trunk_seq[slot], len, &mut trunk, &mut mgr.pool).and_then(|a| {
-            let b = fork_at(&mgr.mtp_seq[slot], mgr.mtp_seq[slot].seq_len, &mut mtp, &mut mgr.pool)?;
-            Ok([a, b])
-        });
-        let ops = match forked {
-            Ok(ops) => ops,
-            Err(_) => {
-                trunk.clear(&mut mgr.pool);
-                return Ok(false);
-            }
+        // The only way this fails here is a KV pool without a free page for the tail.
+        let Ok((mut trunk, mut mtp, plan)) = save_pages(&mut self.state.mgr, slot) else {
+            return Ok(false);
         };
-        let mut copies: Vec<Copy<'_>> = ops.iter().flatten().flat_map(|op| self.state.page_copies(op)).collect();
+        let mut copies: Vec<Copy<'_>> = plan.iter().flatten().flat_map(|op| self.state.page_copies(op)).collect();
         if let (Some(r), Some(df2)) = (&ring, &self.dflash2) {
             copies.extend(df2.ring_copies(slot, r, r.from, r.end, true));
         }
-        if let Err(e) = self.ctx.blit_copy_regions(&copies) {
+        if let Err(e) = copy_checked(&self.ctx, &copies) {
             trunk.clear(&mut self.state.mgr.pool);
             mtp.clear(&mut self.state.mgr.pool);
             return Err(e);
@@ -742,30 +936,45 @@ impl ChonkEngine {
         Ok(true)
     }
 
-    /// Load a rewind point into `slot`. Returns the saved prompt output on a full match.
-    /// On error the slot is dirty and must be reset by the caller.
-    pub fn restore_checkpoint(&mut self, slot: usize, hit: Hit, prompt: &[u32]) -> Result<Option<Rc<PromptExit>>> {
+    /// Load a rewind point into `slot`. `None` means the slot must be reset and the prompt read in
+    /// full. Otherwise returns the saved prompt output, if the whole prompt matched.
+    pub fn restore_checkpoint(&mut self, slot: usize, hit: Hit, prompt: &[u32]) -> Option<Option<Rc<PromptExit>>> {
+        match self.try_restore(slot, hit, prompt) {
+            Ok(exit) => Some(exit),
+            Err(e) => {
+                let why = format!("resuming a saved prompt failed ({e:#})");
+                self.checkpoints
+                    .note_failure(MemoryEvent::CopyFailed, &why, &mut self.state.mgr.pool);
+                None
+            }
+        }
+    }
+
+    fn try_restore(&mut self, slot: usize, hit: Hit, prompt: &[u32]) -> Result<Option<Rc<PromptExit>>> {
         self.wait_pending_async();
-        let Some((trail, point)) = self.checkpoints.trail(hit.trail).and_then(|t| {
-            t.points.iter().find(|p| p.len == hit.len).map(|p| (t, p.clone()))
-        }) else {
-            anyhow::bail!("checkpoint {hit:?} is gone");
-        };
+        let (trail, point) = self
+            .checkpoints
+            .trail(hit.trail)
+            .and_then(|t| t.points.iter().find(|p| p.len == hit.len).map(|p| (t, p.clone())))
+            .ok_or_else(|| anyhow!("{hit:?} is gone"))?;
         let key = trail.key.clone();
-        self.state.mgr.reset_slot(slot);
-        let mgr = &mut self.state.mgr;
-        let ops = [
-            fork_at(&trail.trunk, point.len, &mut mgr.trunk_seq[slot], &mut mgr.pool)?,
-            fork_at(&trail.mtp, point.mtp_len, &mut mgr.mtp_seq[slot], &mut mgr.pool)?,
-        ];
+        let plan = load_pages(&mut self.state.mgr, slot, trail, &point)?;
+        if faults::on("damage_page") {
+            let pages = &mut self.state.mgr.trunk_seq[slot].pages;
+            let middle = pages.len() / 2;
+            pages.swap(0, middle);
+        }
         let ring = self.checkpoints.best_ring(prompt, &key, point.len);
         let ring_from = ring.map_or(point.len, |r| r.usable_from(point.len));
         let mut copies = self.state.snap_copies(slot, &point.snap.buf, false);
-        copies.extend(ops.iter().flatten().flat_map(|op| self.state.page_copies(op)));
+        if faults::on("damage_state") {
+            copies[33].1 = copies[1].1; // Layer 16 gets the recurrent state of layer 0.
+        }
+        copies.extend(plan.iter().flatten().flat_map(|op| self.state.page_copies(op)));
         if let (Some(r), Some(df2)) = (ring, &self.dflash2) {
             copies.extend(df2.ring_copies(slot, r, ring_from, point.len, false));
         }
-        self.ctx.blit_copy_regions(&copies)?;
+        copy_checked(&self.ctx, &copies)?;
         if let Some(df2) = &mut self.dflash2 {
             df2.slot_caches[slot].from = ring_from;
             df2.slot_caches[slot].end = point.len;
@@ -805,6 +1014,10 @@ mod tests {
         }
     }
     type Store = CheckpointStore<Snap, Ring>;
+
+    fn store(budget: usize) -> Store {
+        Store::new(budget, || false)
+    }
 
     fn toks(seed: u32, n: usize) -> Vec<u32> {
         (0..n as u32).map(|i| seed * 1_000_000 + i).collect()
@@ -861,7 +1074,7 @@ mod tests {
 
     #[test]
     fn identical_repeat_edited_tail_and_interleaved_chats_all_resume() {
-        let (mut s, mut pool) = (Store::new(1 << 20), PagePoolAllocator::new(4096));
+        let (mut s, mut pool) = (store(1 << 20), PagePoolAllocator::new(4096));
         let base = PrefixKey::Base;
         let a = toks(1, 13_650);
         assert_eq!(run(&mut s, &mut pool, &a, &base), 0);
@@ -891,7 +1104,7 @@ mod tests {
     #[test]
     fn an_edit_costs_at_most_twice_its_distance_from_the_end() {
         for total in [700usize, 1024, 1025, 4_600, 13_650, 65_536, 131_000] {
-            let (mut s, mut pool) = (Store::new(1 << 20), PagePoolAllocator::new(4096));
+            let (mut s, mut pool) = (store(1 << 20), PagePoolAllocator::new(4096));
             let a = toks(1, total);
             run(&mut s, &mut pool, &a, &PrefixKey::Base);
             let points = s.trails[0].points.len();
@@ -911,7 +1124,7 @@ mod tests {
 
     #[test]
     fn state_never_crosses_adapters_and_reload_drops_it() {
-        let (mut s, mut pool) = (Store::new(1 << 20), PagePoolAllocator::new(4096));
+        let (mut s, mut pool) = (store(1 << 20), PagePoolAllocator::new(4096));
         let a = PrefixKey::new(0, &[(0, 1.0)]);
         let p = toks(1, 3_000);
         run(&mut s, &mut pool, &p, &a);
@@ -950,7 +1163,7 @@ mod tests {
 
     #[test]
     fn recorder_rejects_points_that_do_not_advance() {
-        let s = Store::new(1 << 20);
+        let s = store(1 << 20);
         let mut rec = s.recorder(&PrefixKey::Base, 5_000, 1024, None);
         let point = |len| RewindPoint { len, mtp_len: 0, snap: Rc::new(Snap(1)), exit: None };
         assert!(rec.wants(4096) && !rec.wants(5_000) && !rec.wants(32));
@@ -963,7 +1176,7 @@ mod tests {
 
     #[test]
     fn a_full_match_without_saved_output_is_only_usable_when_no_output_is_needed() {
-        let (mut s, mut pool) = (Store::new(1 << 20), PagePoolAllocator::new(4096));
+        let (mut s, mut pool) = (store(1 << 20), PagePoolAllocator::new(4096));
         let p = toks(1, 2_000);
         let mut slot = PagedSequence::default();
         slot.ensure_capacity_for_append(&mut pool, p.len()).unwrap();
@@ -983,10 +1196,10 @@ mod tests {
     fn byte_budget_evicts_least_recently_used_and_counts_shared_points_once() {
         // Each 4,600-token trail: points at 1K..4K near the end + end, 100 bytes each, ring 10.
         let mut pool = PagePoolAllocator::new(4096);
-        let mut s = Store::new(1 << 20);
+        let mut s = store(1 << 20);
         run(&mut s, &mut pool, &toks(1, 4_600), &PrefixKey::Base);
         let one = s.bytes();
-        let mut s2 = Store::new(one * 2 + 50);
+        let mut s2 = store(one * 2 + 50);
         s.clear(&mut pool);
         for seed in 1..=2 {
             run(&mut s2, &mut pool, &toks(seed, 4_600), &PrefixKey::Base);
@@ -999,7 +1212,7 @@ mod tests {
         assert_eq!(pool.refcounts, store_pages(&s2));
         // A branch shares its parent's points: it adds less than a full trail.
         s2.clear(&mut pool);
-        let mut s3 = Store::new(1 << 20);
+        let mut s3 = store(1 << 20);
         run(&mut s3, &mut pool, &toks(1, 4_600), &PrefixKey::Base);
         let mut branch = toks(1, 4_600);
         branch[4_500..].fill(3);
@@ -1012,7 +1225,7 @@ mod tests {
 
     #[test]
     fn page_pressure_evicts_oldest_but_never_the_kept_or_unhelpful_trail() {
-        let (mut s, mut pool) = (Store::new(1 << 20), PagePoolAllocator::new(200));
+        let (mut s, mut pool) = (store(1 << 20), PagePoolAllocator::new(200));
         for seed in 1..=3 {
             run(&mut s, &mut pool, &toks(seed, 3_200), &PrefixKey::Base); // 50 full pages each
         }
@@ -1039,7 +1252,7 @@ mod tests {
         // 256 pages. Slot 0 decodes, slot 1 is idle, slot 2 is pinned by a live batch, slot 3 is the
         // target of a new 8,192-token (128 page) prompt. Three chats sit in the store.
         let mut mgr = SlotPageManager::new(4, 16_384, 256);
-        let mut s = Store::new(1 << 20);
+        let mut s = store(1 << 20);
         for (slot, tokens) in [(0usize, 1_280usize), (1, 640), (2, 640)] {
             mgr.prepare_append_trunk_bounded(slot, tokens).unwrap();
             mgr.trunk_seq[slot].seq_len = tokens;
@@ -1075,7 +1288,7 @@ mod tests {
 
     #[test]
     fn a_burst_of_short_prompts_does_not_flush_a_long_one() {
-        let (mut s, mut pool) = (Store::new(1 << 20), PagePoolAllocator::new(4096));
+        let (mut s, mut pool) = (store(1 << 20), PagePoolAllocator::new(4096));
         let long = toks(1, 13_650);
         run(&mut s, &mut pool, &long, &PrefixKey::Base);
         for seed in 2..40 {
@@ -1088,7 +1301,7 @@ mod tests {
 
     #[test]
     fn a_rewound_ring_only_claims_rows_that_survived() {
-        let (mut s, mut pool) = (Store::new(1 << 20), PagePoolAllocator::new(4096));
+        let (mut s, mut pool) = (store(1 << 20), PagePoolAllocator::new(4096));
         let p = toks(1, 13_650);
         run(&mut s, &mut pool, &p, &PrefixKey::Base);
         let from = |len| s.best_ring(&p, &PrefixKey::Base, len).map(|r| r.usable_from(len));
@@ -1117,6 +1330,363 @@ mod tests {
         assert_eq!(resolve_budget(None, 100 << 20), 0);
         assert_eq!(resolve_budget(Some(0), 40 << 30), 0);
         assert_eq!(resolve_budget(Some(4096), 1 << 30), 4 << 30);
+    }
+
+    #[test]
+    fn memory_gate_transitions() {
+        use MemoryGate::*;
+        let t0 = Instant::now();
+        let read = |secs, short| MemoryEvent::Reading { now: t0 + Duration::from_secs(secs), short };
+        assert_eq!(Open.next(read(0, false)), Open);
+        let shut = Open.next(read(0, true));
+        assert_eq!(shut, Shut { calm_since: None });
+        assert_eq!(Open.next(MemoryEvent::CopyFailed), shut);
+        // Thirty calm seconds reopen it. A new shortage starts the wait again.
+        let calm = shut.next(read(10, false));
+        assert_eq!(calm, Shut { calm_since: Some(t0 + Duration::from_secs(10)) });
+        assert_eq!(calm.next(read(39, false)), calm);
+        assert_eq!(calm.next(read(40, false)), Open);
+        assert_eq!(calm.next(read(39, true)), shut);
+        assert_eq!(calm.next(MemoryEvent::CopyFailed), shut);
+        // Off is final, whatever happens next.
+        for gate in [Open, shut, calm, Off] {
+            assert_eq!(gate.next(MemoryEvent::TurnOff), Off);
+        }
+        for event in [read(99, false), read(99, true), MemoryEvent::CopyFailed] {
+            assert_eq!(Off.next(event), Off);
+        }
+    }
+
+    thread_local!(static SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) });
+
+    #[test]
+    fn memory_pressure_empties_the_store_and_blocks_saves_until_it_is_over() {
+        let mut pool = PagePoolAllocator::new(4096);
+        let mut s = Store::new(1 << 20, || SHORT.get());
+        let p = toks(1, 3_000);
+        run(&mut s, &mut pool, &p, &PrefixKey::Base);
+        assert!(s.check_memory(&mut pool) && s.bytes() > 0);
+        SHORT.set(true);
+        assert!(!s.check_memory(&mut pool));
+        assert_eq!((s.bytes(), pool.used_pages()), (0, 0));
+        assert_eq!(s.find(&p, &PrefixKey::Base, 0, false), None);
+        assert!(!s.make_room(1, None, &mut pool), "a shut store must refuse saves");
+        SHORT.set(false);
+        assert!(!s.check_memory(&mut pool), "reopened without waiting");
+        let later = Instant::now() + COOL_DOWN;
+        s.step(MemoryEvent::Reading { now: later, short: false }, "", &mut pool);
+        assert!(s.make_room(1, None, &mut pool));
+        // A failed copy does the same.
+        run(&mut s, &mut pool, &p, &PrefixKey::Base);
+        s.note_failure(MemoryEvent::CopyFailed, "test", &mut pool);
+        assert_eq!((s.bytes(), pool.used_pages(), s.is_open(), s.enabled()), (0, 0, false, true));
+        let stats = s.stats();
+        assert_eq!((stats.gate, stats.memory_drops, stats.failures), ("shut", 2, 1));
+    }
+
+    #[test]
+    fn a_zero_budget_never_stores_or_finds_anything() {
+        let mut pool = PagePoolAllocator::new(64);
+        let mut s = Store::new(0, || panic!("an unused store must not poll the system"));
+        assert!(!s.enabled() && !s.check_memory(&mut pool) && !s.make_room(0, None, &mut pool));
+        s.note_failure(MemoryEvent::CopyFailed, "test", &mut pool);
+        assert_eq!((s.stats().gate, s.stats().budget_bytes), ("off", 0));
+    }
+
+    /// The layout of a server whose MTP layer writes into the trunk's pages: tokens, but no pages.
+    #[test]
+    fn a_sequence_without_its_pages_is_refused_not_copied_short() {
+        let mut mgr = SlotPageManager::new(2, 4096, 64);
+        mgr.prepare_append_trunk_bounded(0, 150).unwrap();
+        (mgr.trunk_seq[0].seq_len, mgr.mtp_seq[0].seq_len) = (150, 149);
+        assert!(!owns_its_pages(&mgr, 0));
+        assert!(save_pages(&mut mgr, 0).is_err());
+        assert_eq!(mgr.pool.used_pages(), 3, "a refused save must give its pages back");
+        for keep in [0, 1] {
+            let mut short = mgr.trunk_seq[0].clone();
+            short.pages.truncate(keep);
+            assert!(fork_at(&short, 150, &mut PagedSequence::default(), &mut mgr.pool).is_err());
+        }
+        mgr.mtp_seq[0].seq_len = 0;
+        assert!(owns_its_pages(&mgr, 0));
+        let (mut trunk, _, plan) = save_pages(&mut mgr, 0).unwrap();
+        assert!(plan[0].is_some());
+        trunk.clear(&mut mgr.pool);
+        assert_eq!(mgr.pool.used_pages(), 3);
+    }
+
+    /// The engine without a GPU: page contents, recurrent state and token history are simulated, the
+    /// page and store code is the real one.
+    struct World {
+        mgr: SlotPageManager,
+        store: CheckpointStore<State, Ring>,
+        memory: Vec<[u32; PAGE_TOKENS]>,
+        state: Vec<u64>,
+        rng: u64,
+        exhausted: usize,
+        resumed: usize,
+        slot_forks: usize,
+    }
+
+    /// Recurrent state after some tokens, as a hash of them.
+    struct State(u64);
+    impl Weighed for State {
+        fn bytes(&self) -> usize {
+            100
+        }
+    }
+    fn state_after(tokens: &[u32]) -> u64 {
+        tokens.iter().fold(7, |h, &t| (h ^ u64::from(t)).wrapping_mul(0x100_0000_01b3))
+    }
+    /// The MTP layer stores something else for the same token.
+    const MTP: u32 = 1 << 31;
+
+    impl World {
+        fn new(seed: u64) -> Self {
+            const PAGES: usize = 110;
+            Self {
+                mgr: SlotPageManager::new(4, 4096, PAGES),
+                store: CheckpointStore::new(4_000, || false),
+                memory: vec![[u32::MAX; PAGE_TOKENS]; PAGES],
+                state: vec![0; 4],
+                rng: seed,
+                exhausted: 0,
+                resumed: 0,
+                slot_forks: 0,
+            }
+        }
+
+        fn below(&mut self, n: usize) -> usize {
+            self.rng = self.rng.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1_442_695_040_888_963_407);
+            (self.rng >> 33) as usize % n
+        }
+
+        fn copy_pages(&mut self, plan: PagePlan) {
+            for op in plan.into_iter().flatten() {
+                assert_eq!(self.mgr.pool.refcount(op.dst_page), 1);
+                self.memory[op.dst_page as usize] = self.memory[op.src_page as usize];
+            }
+        }
+
+        fn append(&mut self, slot: usize, tokens: &[u32]) -> Result<()> {
+            let trunk = self.mgr.prepare_append_trunk_bounded(slot, tokens.len())?;
+            self.copy_pages([trunk, None]);
+            let mtp = self.mgr.prepare_append_mtp_bounded(slot, tokens.len())?;
+            self.copy_pages([mtp, None]);
+            let Self { mgr, memory, .. } = self;
+            for (seq, mark) in [(&mut mgr.trunk_seq[slot], 0), (&mut mgr.mtp_seq[slot], MTP)] {
+                for &t in tokens {
+                    let page = seq.pages[seq.seq_len / PAGE_TOKENS];
+                    assert_eq!(mgr.pool.refcount(page), 1, "wrote to a shared page");
+                    memory[page as usize][seq.seq_len % PAGE_TOKENS] = t | mark;
+                    seq.seq_len += 1;
+                }
+            }
+            mgr.token_history[slot].extend(tokens);
+            self.state[slot] = state_after(&mgr.token_history[slot]);
+            Ok(())
+        }
+
+        fn check(&self) {
+            let mut held = vec![0; self.mgr.pool.max_pages];
+            let mut reads = |seq: &PagedSequence, tokens: &[u32], mark: u32| {
+                seq.pages.iter().for_each(|&p| held[p as usize] += 1);
+                assert_eq!(seq.seq_len, tokens.len());
+                for (i, &t) in tokens.iter().enumerate() {
+                    let page = seq.pages[i / PAGE_TOKENS] as usize;
+                    assert_eq!(self.memory[page][i % PAGE_TOKENS], t | mark, "token {i} reads foreign data");
+                }
+            };
+            for s in 0..4 {
+                let tokens = &self.mgr.token_history[s];
+                reads(&self.mgr.trunk_seq[s], tokens, 0);
+                reads(&self.mgr.mtp_seq[s], tokens, MTP);
+                if !tokens.is_empty() {
+                    assert_eq!(self.state[s], state_after(tokens));
+                }
+            }
+            for t in &self.store.trails {
+                reads(&t.trunk, &t.tokens, 0);
+                reads(&t.mtp, &t.tokens, MTP);
+                for p in &t.points {
+                    assert_eq!((p.snap.0, p.mtp_len), (state_after(&t.tokens[..p.len]), p.len));
+                }
+            }
+            assert_eq!(self.mgr.pool.refcounts, held);
+            assert_eq!(self.mgr.pool.used_pages(), held.iter().filter(|&&n| n > 0).count());
+        }
+
+        fn reclaim(&mut self, slot: usize, keep_slot: Option<usize>, keep_trail: Option<u64>, need: usize) {
+            let active: Vec<usize> = (0..4).filter(|&s| self.mgr.active[s]).collect();
+            let keep: Vec<usize> = keep_slot.into_iter().chain([slot]).collect();
+            while self.mgr.pool.free_pages() < need {
+                match reclaim_step(&mut self.mgr, &mut self.store, &active, &[], &keep, keep_trail) {
+                    Reclaimed::Slot(v) => self.mgr.reset_slot(v),
+                    Reclaimed::Trail => {}
+                    Reclaimed::Nothing => break,
+                }
+            }
+        }
+
+        /// Same steps as admission: look up, free pages, resume, prefill in chunks, save.
+        fn admit(&mut self, prompt: &[u32], cancel_after: usize, fail_restore: bool) -> Result<()> {
+            let base = PrefixKey::Base;
+            let Some(slot) = (0..4).find(|&s| !self.mgr.active[s]) else {
+                return Ok(());
+            };
+            let from_slot = self.mgr.find_best_prefix_slot(prompt, &base);
+            let hit = self.store.find(prompt, &base, from_slot.map_or(0, |(_, n)| n), true);
+            let from_slot = from_slot.filter(|_| hit.is_none());
+            let matched = hit.map_or(from_slot.map_or(0, |(_, n)| n), |h| h.len);
+            let pages = |tokens: usize| tokens.div_ceil(PAGE_TOKENS) * 2 + 4;
+            self.reclaim(slot, from_slot.map(|(s, _)| s), hit.map(|h| h.trail), pages(prompt.len() - matched));
+
+            let mut resumed = 0;
+            let mut parent = None;
+            if let Some(h) = hit {
+                let trail = self.store.trail(h.trail).unwrap();
+                let point = trail.points.iter().find(|p| p.len == h.len).unwrap().clone();
+                let loaded = load_pages(&mut self.mgr, slot, trail, &point);
+                if let Some(plan) = loaded.ok().filter(|_| !fail_restore) {
+                    self.copy_pages(plan);
+                    self.state[slot] = point.snap.0;
+                    self.store.note_hit(h, prompt.len());
+                    (resumed, parent) = (h.len, Some(h));
+                    self.resumed += 1;
+                } else {
+                    self.mgr.reset_slot(slot);
+                    self.store.note_failure(MemoryEvent::CopyFailed, "test", &mut self.mgr.pool);
+                    self.reclaim(slot, None, None, pages(prompt.len()));
+                }
+            } else if let Some((src, n)) = from_slot.filter(|&(s, n)| n == self.mgr.trunk_seq[s].seq_len) {
+                if src != slot {
+                    let (a, b) = self.mgr.fork_slot_pages(src, slot, true)?;
+                    self.copy_pages([a, b]);
+                    self.state[slot] = self.state[src];
+                }
+                resumed = n;
+                self.slot_forks += 1;
+            } else {
+                self.mgr.reset_slot(slot);
+            }
+            self.mgr.token_history[slot] = prompt[..resumed].to_vec();
+            self.check();
+            if resumed == prompt.len() {
+                self.mgr.active[slot] = true;
+                return Ok(());
+            }
+
+            let mut rec = self.store.recorder(&base, prompt.len(), 256, parent);
+            let mut pos = resumed;
+            while pos < prompt.len() && pos < cancel_after {
+                let end = (pos + 256).min(prompt.len());
+                self.append(slot, &prompt[pos..end])?;
+                pos = end;
+                if rec.wants(pos) && self.store.make_room(rec.private_bytes() + 100, parent.map(|h| h.trail), &mut self.mgr.pool) {
+                    rec.push(RewindPoint { len: pos, mtp_len: pos, snap: Rc::new(State(self.state[slot])), exit: None })?;
+                }
+            }
+            let done = pos == prompt.len();
+            if pos >= PAGE_TOKENS && self.store.is_open() {
+                let exit = done.then(|| Rc::new(PromptExit { greedy: 7, logits: vec![] }));
+                if rec.points.last().is_some_and(|p| p.len == pos) {
+                    rec.points.last_mut().unwrap().exit = exit;
+                } else {
+                    rec.push(RewindPoint { len: pos, mtp_len: pos, snap: Rc::new(State(self.state[slot])), exit })?;
+                }
+                if let Ok((trunk, mtp, plan)) = save_pages(&mut self.mgr, slot) {
+                    self.copy_pages(plan);
+                    let ring = Some(Ring(0, pos));
+                    self.store.publish(rec, prompt[..pos].to_vec(), trunk, mtp, ring, &mut self.mgr.pool);
+                }
+            }
+            if done {
+                self.mgr.active[slot] = true;
+            } else {
+                self.mgr.reset_slot(slot);
+            }
+            Ok(())
+        }
+
+        /// Decode with speculation: write some tokens, then take the rejected ones back.
+        fn decode(&mut self, slot: usize) -> Result<()> {
+            let (n, seed) = (1 + self.below(24), self.below(1 << 20) as u32);
+            self.append(slot, &toks(seed % 97, n))?;
+            let rejected = self.below(n);
+            let kept = self.mgr.token_history[slot].len() - rejected;
+            self.mgr.trunk_seq[slot].trim_tail(&mut self.mgr.pool, rejected);
+            self.mgr.mtp_seq[slot].trim_tail(&mut self.mgr.pool, rejected);
+            self.mgr.token_history[slot].truncate(kept);
+            self.state[slot] = state_after(&self.mgr.token_history[slot]);
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn random_traffic_on_a_tiny_page_pool_never_reads_foreign_data() {
+        let mut totals = [0usize; 6];
+        for seed in 1..=12 {
+            let mut w = World::new(seed);
+            let mut seen: Vec<Vec<u32>> = Vec::new();
+            for step in 0..1_500 {
+                let mut failed = None;
+                match w.below(10) {
+                    0..=3 => {
+                        let mut p = match w.below(seen.len().min(8) + 1) {
+                            0 => toks(step + 100, 40 + w.below(1_700)),
+                            i => seen[seen.len() - i].clone(),
+                        };
+                        match w.below(3) {
+                            0 => {
+                                let at = p.len() - w.below(p.len().min(700));
+                                p[at..].fill(step);
+                            }
+                            1 => p.extend(toks(step + 100, w.below(300))),
+                            _ => {}
+                        }
+                        p.truncate(3_000);
+                        seen.push(p.clone());
+                        let cancel_after = if w.below(5) == 0 { w.below(p.len()) } else { usize::MAX };
+                        let fail_restore = w.below(12) == 0;
+                        let slot = (0..4).find(|&s| !w.mgr.active[s]);
+                        failed = w.admit(&p, cancel_after, fail_restore).err().and(slot);
+                    }
+                    4..=6 => {
+                        let slot = w.below(4);
+                        if w.mgr.active[slot] {
+                            failed = w.decode(slot).err().map(|_| slot);
+                        }
+                    }
+                    7 | 8 => {
+                        // The request ends; its slot stays warm.
+                        let slot = w.below(4);
+                        w.mgr.active[slot] = false;
+                    }
+                    _ => {
+                        // Memory is fine again (after an injected failure).
+                        let now = Instant::now();
+                        for now in [now, now + COOL_DOWN] {
+                            w.store.step(MemoryEvent::Reading { now, short: false }, "", &mut w.mgr.pool);
+                        }
+                    }
+                }
+                if let Some(slot) = failed {
+                    w.exhausted += 1;
+                    w.mgr.reset_slot(slot);
+                    w.mgr.active[slot] = false;
+                }
+                w.check();
+            }
+            let stats = w.store.stats();
+            for (t, n) in totals.iter_mut().zip([w.exhausted, w.resumed, w.slot_forks, stats.evicted as usize, stats.failures as usize, stats.full_hits as usize]) {
+                *t += n;
+            }
+            w.store.clear(&mut w.mgr.pool);
+            (0..4).for_each(|s| w.mgr.reset_slot(s));
+            assert_eq!(w.mgr.pool.used_pages(), 0);
+        }
+        eprintln!("exhausted, resumed, slot forks, evicted, failed restores, full hits: {totals:?}");
+        assert!(totals.iter().all(|&n| n >= 20), "a case was barely exercised: {totals:?}");
     }
 
     /// Real buffers, no model: state, KV tail pages and page counts survive save -> overwrite -> load.

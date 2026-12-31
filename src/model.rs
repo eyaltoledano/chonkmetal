@@ -1228,7 +1228,7 @@ impl ChonkEngine {
             mtp_lm_head_short: None,
             ane,
             dflash2: None,
-            checkpoints: GpuCheckpoints::new(0),
+            checkpoints: GpuCheckpoints::new(0, || false),
             adapter_epoch: 0,
             ws,
             pending_cmd: None,

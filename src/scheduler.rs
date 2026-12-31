@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, Result};
 use para_core::{
@@ -23,8 +23,8 @@ use crate::chat_protocol::{
     render_v15_with_format, resolve_reasoning_budget, StreamTokenAction, ThinkBudgetStream,
 };
 use crate::checkpoints::{
-    checkpoint_budget, first_token_seed, reclaim_step, CheckpointStats, GpuCheckpoints,
-    GpuTrailRecorder, PrefixKey, Reclaimed,
+    checkpoint_budget, first_token_seed, reclaim_step, under_memory_pressure, CheckpointStats,
+    GpuCheckpoints, GpuTrailRecorder, PrefixKey, Reclaimed,
 };
 use crate::config::NemoChonkConfig;
 use crate::dflash2::{is_dflash2_lora_file, DFlash2Config, DrafterLoraPatch};
@@ -33,6 +33,7 @@ use crate::dflash2_replay::{
     ReplayWriter, MAX_PROMPT_CTX_CAPTURE,
 };
 use crate::drafter::{hash_prompt_tokens, LearnedDrafterState, TraceEntry, TraceRecorder};
+use crate::faults;
 use crate::l2_prefix::{
     configured_l2_max_bytes, default_l2_dir, l2_enabled, read_capsule_file, L2PrefixIndex,
     MAX_L2_TOKENS, MIN_L2_TOKENS,
@@ -101,6 +102,8 @@ pub enum SchedulerCmd {
     ClearPrefixes {
         reply: oneshot::Sender<usize>,
     },
+    /// macOS is short of memory: release what the checkpoint store holds.
+    MemoryPressure,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -286,6 +289,7 @@ impl SchedulerHandle {
         let worker_drafter = drafter.clone();
         let worker_traces = traces.clone();
         let worker_replay = replay_writer.clone();
+        watch_memory_pressure(cmd_tx.downgrade(), metrics.clone());
 
         thread::Builder::new()
             .name("chonkmetal-engine".into())
@@ -674,8 +678,29 @@ fn pick_prompt_cache_slot(
         .min_by_key(|&s| mgr.trunk_seq[s].seq_len)
 }
 
+/// An idle engine sleeps on its command queue, so wake it when memory gets short while the
+/// checkpoint store holds some. The engine then looks for itself. Ends with the server.
+fn watch_memory_pressure(
+    cmd_tx: tokio_mpsc::WeakUnboundedSender<SchedulerCmd>,
+    metrics: Arc<SchedulerMetrics>,
+) {
+    let watch = move || loop {
+        thread::sleep(Duration::from_secs(1));
+        let Some(cmd_tx) = cmd_tx.upgrade() else {
+            return;
+        };
+        let held = metrics.checkpoints.lock().unwrap().bytes;
+        if held > 0 && under_memory_pressure() {
+            let _ = cmd_tx.send(SchedulerCmd::MemoryPressure);
+        }
+    };
+    if let Err(e) = thread::Builder::new().name("prefix-memory-watch".into()).spawn(watch) {
+        eprintln!("[chonkmetal-prefix] memory pressure is only checked during requests: {e}");
+    }
+}
+
 /// Make the prompt end in `slot` reusable: in the checkpoint store, or in one idle slot when the
-/// store is off. Best effort; a miss only costs a later prefill.
+/// store is off or could not take it. Best effort; a miss only costs a later prefill.
 #[allow(clippy::too_many_arguments)]
 fn save_prompt_checkpoint(
     engine: &mut ChonkEngine,
@@ -688,16 +713,15 @@ fn save_prompt_checkpoint(
     max_slots: usize,
     last_cache_slot: &mut Option<usize>,
 ) {
-    if let Some(rec) = trail {
-        let _ = engine.publish_trail(rec, slot, tokens, with_exit);
-    } else if !engine.checkpoints.enabled() {
-        let mgr = &engine.state.mgr;
-        if let Some(dst) =
-            pick_prompt_cache_slot(max_slots, active, pinned_slots, mgr, slot, *last_cache_slot)
-        {
-            if engine.fork_slot_all(slot, dst).is_ok() {
-                *last_cache_slot = Some(dst);
-            }
+    if trail.is_some_and(|rec| engine.publish_trail(rec, slot, tokens, with_exit)) {
+        return;
+    }
+    let mgr = &engine.state.mgr;
+    if let Some(dst) =
+        pick_prompt_cache_slot(max_slots, active, pinned_slots, mgr, slot, *last_cache_slot)
+    {
+        if engine.fork_slot_all(slot, dst).is_ok() {
+            *last_cache_slot = Some(dst);
         }
     }
 }
@@ -871,7 +895,7 @@ fn prefill_with_mtp_prime(
             }
         }
         if let Some(rec) = trail.as_deref_mut() {
-            let _ = engine.record_point(rec, slot); // Out of memory only means a later re-prefill.
+            engine.record_point(rec, slot);
         }
         if primed > 0 {
             metrics
@@ -911,7 +935,10 @@ fn run_live_engine_loop(
     let mut active: Vec<ActiveLane> = Vec::new();
     let mut batch_prime_slot: HashMap<String, usize> = HashMap::new();
     let mut last_prompt_cache_slot: Option<usize> = None;
-    engine.checkpoints = GpuCheckpoints::new(checkpoint_budget(&engine.ctx));
+    engine.checkpoints = GpuCheckpoints::new(checkpoint_budget(&engine.ctx), under_memory_pressure);
+    if let Some(pages) = faults::kv_pages() {
+        engine.state.mgr.pool.hide_pages(pages);
+    }
     let mut session_suffix_segs: Vec<Vec<u32>> = Vec::new();
     let mut session_suffix_total: usize = 0;
     let use_session_suffix = std::env::var("CHONKMETAL_NO_SESSION_SUFFIX")
@@ -1025,6 +1052,7 @@ fn run_live_engine_loop(
 
         // Admit pending requests into free slots (zero-copy GPU prefix fork + MTP prompt priming!)
         while !pending.is_empty() && active.len() < max_slots {
+            engine.check_checkpoint_memory();
             let prefill_adapters = scale_adapters(&pending[0].adapters, pending[0].answer_lora_scale);
             let prefill_key = engine.prefix_key(&prefill_adapters);
             // Find the best warm prefix slot BEFORE picking the target slot so we never evict it.
@@ -1178,12 +1206,24 @@ fn run_live_engine_loop(
                 }
                 let mut restored_ram = false;
                 if let Some(hit) = ram_hit.filter(|_| !restored_l2) {
-                    if let Ok(exit) = engine.restore_checkpoint(slot, hit, &req.prompt_tokens) {
+                    if let Some(exit) = engine.restore_checkpoint(slot, hit, &req.prompt_tokens) {
                         batch_prime_slot.retain(|_, &mut s| s != slot);
                         cached = hit.len;
                         saved_exit = exit;
                         parent = Some(hit);
                         restored_ram = true;
+                    } else {
+                        // The cold read needs pages for the whole prompt, not only for its new part.
+                        let all_pages = prompt_len.div_ceil(PAGE_TOKENS) * mtp_mult + 4;
+                        evict_idle_cached_slots_for_pages(
+                            &mut engine,
+                            &active,
+                            &pending,
+                            &mut batch_prime_slot,
+                            &[slot],
+                            None,
+                            all_pages,
+                        );
                     }
                 }
                 if !restored_l2 && !restored_ram {
@@ -1472,7 +1512,7 @@ fn run_live_engine_loop(
                         let done = engine.state.mgr.trunk_seq[slot].seq_len;
                         if done > cached.max(PAGE_TOKENS) {
                             let whole = done == prompt_len;
-                            let _ = engine.publish_trail(rec, slot, &req.prompt_tokens[..done], whole);
+                            engine.publish_trail(rec, slot, &req.prompt_tokens[..done], whole);
                         }
                     }
                     let _ = engine.reset_slot_all(slot);
@@ -2990,6 +3030,7 @@ fn handle_live_cmd(
                         prompt_tokens.len()
                     );
                 }
+                engine.check_checkpoint_memory();
                 let key = PrefixKey::Base;
                 let best_src = engine.state.mgr.find_best_prefix_slot(&prompt_tokens, &key);
                 let slot_len = best_src.map_or(0, |(_, m)| m);
@@ -3025,7 +3066,18 @@ fn handle_live_cmd(
                 );
                 let mut cached = 0usize;
                 let restored = ram_hit
-                    .filter(|&h| engine.restore_checkpoint(slot, h, &prompt_tokens).is_ok());
+                    .filter(|&h| engine.restore_checkpoint(slot, h, &prompt_tokens).is_some());
+                if ram_hit.is_some() && restored.is_none() {
+                    evict_idle_cached_slots_for_pages(
+                        engine,
+                        active,
+                        pending,
+                        batch_prime_slot,
+                        &[slot],
+                        None,
+                        prompt_tokens.len().div_ceil(PAGE_TOKENS) * mtp_mult + 4,
+                    );
+                }
                 if let Some(hit) = restored {
                     batch_prime_slot.retain(|_, &mut s| s != slot);
                     cached = hit.len;
@@ -3065,7 +3117,7 @@ fn handle_live_cmd(
                         let _ = engine.state.reset_slot(&engine.ctx, slot);
                     })?;
                     if let Some(rec) = trail.filter(|_| prompt_tokens.len() >= PAGE_TOKENS) {
-                        let _ = engine.publish_trail(rec, slot, &prompt_tokens, true);
+                        engine.publish_trail(rec, slot, &prompt_tokens, true);
                     }
                 }
                 engine.state.mgr.token_history[slot] = prompt_tokens.clone();
@@ -3073,6 +3125,10 @@ fn handle_live_cmd(
                 Ok((prompt_tokens.len(), cached))
             })();
             let _ = reply.send(res);
+        }
+        SchedulerCmd::MemoryPressure => {
+            engine.check_checkpoint_memory();
+            *metrics.checkpoints.lock().unwrap() = engine.checkpoints.stats();
         }
         SchedulerCmd::ReloadAdapters { reply } => {
             let res = engine.reload_adapters().map(|_| {
@@ -3296,6 +3352,7 @@ fn run_mock_cpu_loop(
                                     let _ = reply.send(Ok((0, 0)));
                                 }
                                 SchedulerCmd::Submit(r) => batch.push(r),
+                                SchedulerCmd::MemoryPressure => {}
                             }
                         }
                         Err(_) => break,
@@ -3631,6 +3688,7 @@ fn run_mock_cpu_loop(
                 }
                 let _ = reply.send(out);
             }
+            SchedulerCmd::MemoryPressure => {}
             SchedulerCmd::ClearPrefixes { reply } => {
                 let mut cleared = 0usize;
                 for s in 0..max_slots {

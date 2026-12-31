@@ -77,6 +77,11 @@ impl PagePoolAllocator {
     pub fn free_pages(&self) -> usize {
         self.free_list.len()
     }
+
+    /// Leave at most `keep` free pages, to test a full pool (see `faults`).
+    pub fn hide_pages(&mut self, keep: usize) {
+        self.free_list.truncate(keep);
+    }
 }
 
 /// Logical-to-physical page map for one attention sequence (trunk DSA or MTP DSA).
