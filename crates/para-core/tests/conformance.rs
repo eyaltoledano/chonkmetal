@@ -154,55 +154,57 @@ impl ParaBackend for MockBackend {
         Box::pin(async { Ok((256, 128)) })
     }
 
-    fn submit_fork_lane(
-        &self,
-        _batch_id: &str,
+    fn submit_fork_lane<'a>(
+        &'a self,
+        _batch_id: &'a str,
         idx: usize,
-        req: &mut ForkBatchRequest,
+        req: &'a mut ForkBatchRequest,
         lane: ForkLaneSpec,
-    ) -> Result<LaneHandle, BackendError> {
-        let id = lane.id.unwrap_or_else(|| format!("lane-{idx}"));
-        let hold = lane
-            .prompt
-            .as_deref()
-            .is_some_and(|p| p.contains("HOLD_FORK"));
-        let prefix_len = req.prefix_messages.len();
-        let (tx, rx) = tokio_mpsc::unbounded_channel();
-        let cancel_flag = self.fork_cancelled.clone();
-        if hold {
-            tokio::spawn(async move {
-                let _ = tx.send(StreamEvent::Delta("working".into(), 6));
-                tx.closed().await;
-                cancel_flag.store(true, Ordering::SeqCst);
-            });
-        } else {
-            let reply = format!("lane={id} prefix_msgs={prefix_len}");
-            tokio::spawn(async move {
-                let _ = tx.send(StreamEvent::ReasoningDelta("step".into(), 6));
-                let _ = tx.send(StreamEvent::Delta(reply.clone(), 6));
-                let _ = tx.send(StreamEvent::Done {
-                    finish_reason: "stop".into(),
-                    full_text: reply,
-                    reasoning_text: "step".into(),
-                    tool_calls: None,
-                    prompt_tokens: 260,
-                    cached_tokens: 256,
-                    completion_tokens: 12,
-                    reasoning_tokens: 6,
-                    prefill_ms: 2.0,
-                    decode_ms: 100.0,
-                    mean_accept: 4.0,
-                    state_vec: None,
+    ) -> BoxFuture<'a, Result<LaneHandle, BackendError>> {
+        Box::pin(async move {
+            let id = lane.id.unwrap_or_else(|| format!("lane-{idx}"));
+            let hold = lane
+                .prompt
+                .as_deref()
+                .is_some_and(|p| p.contains("HOLD_FORK"));
+            let prefix_len = req.prefix_messages.len();
+            let (tx, rx) = tokio_mpsc::unbounded_channel();
+            let cancel_flag = self.fork_cancelled.clone();
+            if hold {
+                tokio::spawn(async move {
+                    let _ = tx.send(StreamEvent::Delta("working".into(), 6));
+                    tx.closed().await;
+                    cancel_flag.store(true, Ordering::SeqCst);
                 });
-            });
-        }
-        Ok(LaneHandle {
-            idx,
-            id,
-            loop_passes: lane.loop_passes.unwrap_or(1),
-            adapter: lane.adapter,
-            max_tokens: lane.max_tokens.unwrap_or(self.default_max_tokens()),
-            rx,
+            } else {
+                let reply = format!("lane={id} prefix_msgs={prefix_len}");
+                tokio::spawn(async move {
+                    let _ = tx.send(StreamEvent::ReasoningDelta("step".into(), 6));
+                    let _ = tx.send(StreamEvent::Delta(reply.clone(), 6));
+                    let _ = tx.send(StreamEvent::Done {
+                        finish_reason: "stop".into(),
+                        full_text: reply,
+                        reasoning_text: "step".into(),
+                        tool_calls: None,
+                        prompt_tokens: 260,
+                        cached_tokens: 256,
+                        completion_tokens: 12,
+                        reasoning_tokens: 6,
+                        prefill_ms: 2.0,
+                        decode_ms: 100.0,
+                        mean_accept: 4.0,
+                        state_vec: None,
+                    });
+                });
+            }
+            Ok(LaneHandle {
+                idx,
+                id,
+                loop_passes: lane.loop_passes.unwrap_or(1),
+                adapter: lane.adapter,
+                max_tokens: lane.max_tokens.unwrap_or(self.default_max_tokens()),
+                rx,
+            })
         })
     }
 }

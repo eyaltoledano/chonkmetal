@@ -5,14 +5,24 @@
 //! - Token IDs `num_special_tokens .. vocab_size` (`1000..262144`): BPE byte pieces (`vocab[r].rank + num_special_tokens`)
 //!   where `r in 0..256` are the raw single-byte fallback pieces (`1000 + byte`).
 
-use std::collections::HashMap;
+use std::cmp::Reverse;
+use std::collections::{BinaryHeap, HashMap};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{anyhow, ensure, Context, Result};
 use base64::engine::general_purpose::STANDARD as B64;
 use base64::Engine;
 use fancy_regex::Regex;
 use serde::Deserialize;
+
+/// Split pattern shipped in Mistral v15 `tekken.json`. `encode_ordinary_into` may only take its
+/// digit-run shortcut when the loaded pattern is exactly this one.
+const V15_PATTERN: &str = r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+";
+
+/// Pieces of at least this many bytes merge through a heap instead of a repeated scan.
+/// Below it the scan is faster; both give the same tokens.
+const HEAP_MERGE_MIN_BYTES: usize = 128;
 
 /// Well-known Mistral v15 Tekken control token IDs (also looked up dynamically from `tekken.json`).
 #[derive(Debug, Clone, Copy)]
@@ -98,22 +108,30 @@ struct TekkenSpecialEntry {
     is_control: bool,
 }
 
+/// Clones share the vocabulary but get their own regex scratch space. A regex lends its scratch space
+/// to the first thread that uses it and makes every other thread go through a lock per match, so a
+/// long encode on another thread is about 20% faster on a clone. Making one costs about 0.1 ms.
+#[derive(Clone)]
 pub struct TekkenTokenizer {
     pub version: String,
     pub vocab_size: usize,
     pub num_special_tokens: u32,
     pub special: SpecialIds,
     regex: Regex,
+    /// Matches one `\p{N}`; present only when `regex` is [`V15_PATTERN`].
+    digit: Option<Regex>,
     /// Raw byte piece -> BPE merge rank (`0 .. vocab_size - num_special_tokens`).
-    encoder: HashMap<Vec<u8>, u32>,
+    encoder: Arc<HashMap<Vec<u8>, u32>>,
+    /// Longest key in `encoder`; anything longer cannot be a token.
+    max_piece_len: usize,
     /// BPE rank -> raw byte piece.
-    decoder: Vec<Vec<u8>>,
+    decoder: Arc<Vec<Vec<u8>>>,
     /// Special token ID (`0..num_special_tokens`) -> string representation + `is_control`.
-    special_by_id: Vec<Option<(String, bool)>>,
+    special_by_id: Arc<Vec<Option<(String, bool)>>>,
     /// Named special token string -> token ID.
-    special_by_str: HashMap<String, u32>,
+    special_by_str: Arc<HashMap<String, u32>>,
     /// Sorted longest-first special token strings for `encode_with_specials`.
-    special_match_order: Vec<(String, u32)>,
+    special_match_order: Arc<Vec<(String, u32)>>,
 }
 
 impl TekkenTokenizer {
@@ -144,6 +162,9 @@ impl TekkenTokenizer {
 
         let regex = Regex::new(&parsed.config.pattern)
             .with_context(|| format!("invalid Tekken regex pattern: {:?}", parsed.config.pattern))?;
+        let digit = (parsed.config.pattern == V15_PATTERN)
+            .then(|| Regex::new(r"\p{N}"))
+            .transpose()?;
 
         let mut encoder = HashMap::with_capacity(parsed.vocab.len().min(max_bpe_tokens));
         let mut decoder: Vec<Vec<u8>> = vec![Vec::new(); max_bpe_tokens];
@@ -166,6 +187,7 @@ impl TekkenTokenizer {
             }
             encoder.entry(key).or_insert(b as u32);
         }
+        let max_piece_len = encoder.keys().map(Vec::len).max().unwrap_or(1);
 
         let mut special_by_id: Vec<Option<(String, bool)>> = vec![None; num_special as usize];
         let mut special_by_str = HashMap::new();
@@ -215,11 +237,13 @@ impl TekkenTokenizer {
             num_special_tokens: num_special,
             special,
             regex,
-            encoder,
-            decoder,
-            special_by_id,
-            special_by_str,
-            special_match_order,
+            digit,
+            encoder: Arc::new(encoder),
+            max_piece_len,
+            decoder: Arc::new(decoder),
+            special_by_id: Arc::new(special_by_id),
+            special_by_str: Arc::new(special_by_str),
+            special_match_order: Arc::new(special_match_order),
         })
     }
 
@@ -273,7 +297,7 @@ impl TekkenTokenizer {
             .collect();
         let json = serde_json::json!({
             "config": {
-                "pattern": r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}| ?[^\s\p{L}\p{N}]+[\r\n/]*|\s*[\r\n]+|\s+(?!\S)|\s+",
+                "pattern": V15_PATTERN,
                 "num_vocab_tokens": 2048,
                 "default_vocab_size": 2048,
                 "default_num_special_tokens": 1000,
@@ -320,12 +344,52 @@ impl TekkenTokenizer {
                         self.bpe_encode_piece(piece, out);
                     }
                     pos = m.end().max(pos + 1);
+                    pos = self.encode_rest_of_digit_run(text, m.as_str(), pos, out);
                 }
                 _ => {
                     self.bpe_encode_piece(text[pos..].as_bytes(), out);
                     break;
                 }
             }
+        }
+    }
+
+    /// The v15 pattern splits a digit run from the right: one leading group of 1 to 3 digits, then
+    /// groups of exactly 3. Its lookahead rescans the rest of the run for every group, so letting it
+    /// find them all is quadratic. Once it has matched the leading group (`matched`), the rest of the
+    /// run is a multiple of 3 long and can be cut directly. Returns the new position in `text`.
+    ///
+    /// The leading group must still come from the regex: on runs of a million or more digits it can
+    /// hit its backtrack limit, and the caller then encodes all remaining text as one piece.
+    fn encode_rest_of_digit_run(
+        &self,
+        text: &str,
+        matched: &str,
+        mut pos: usize,
+        out: &mut Vec<u32>,
+    ) -> usize {
+        let Some(digit) = &self.digit else {
+            return pos;
+        };
+        // `is_numeric` screens out other scripts cheaply. The regex decides, because the two may
+        // follow different Unicode versions.
+        let is_digit = |c: char| {
+            if c.is_ascii() {
+                return c.is_ascii_digit();
+            }
+            c.is_numeric() && digit.is_match(c.encode_utf8(&mut [0; 4])).unwrap_or(false)
+        };
+        if !matched.starts_with(is_digit) {
+            return pos;
+        }
+        loop {
+            let mut group = text[pos..].chars().take(3).take_while(|&c| is_digit(c));
+            let (Some(a), Some(b), Some(c)) = (group.next(), group.next(), group.next()) else {
+                return pos;
+            };
+            let end = pos + a.len_utf8() + b.len_utf8() + c.len_utf8();
+            self.bpe_encode_piece(text[pos..end].as_bytes(), out);
+            pos = end;
         }
     }
 
@@ -341,7 +405,7 @@ impl TekkenTokenizer {
             let rest = &text[cur..];
             let mut matched = None;
             if rest.starts_with('[') || rest.starts_with('<') {
-                for (sp_str, sp_id) in &self.special_match_order {
+                for (sp_str, sp_id) in self.special_match_order.iter() {
                     if rest.starts_with(sp_str.as_str()) {
                         matched = Some((sp_str.len(), *sp_id));
                         break;
@@ -379,7 +443,17 @@ impl TekkenTokenizer {
             out.push(self.num_special_tokens + piece[0] as u32);
             return;
         }
+        // The heap version indexes with u32.
+        if (HEAP_MERGE_MIN_BYTES..u32::MAX as usize).contains(&piece.len()) {
+            self.merge_by_heap(piece, out);
+        } else {
+            self.merge_by_scan(piece, out);
+        }
+    }
 
+    /// Repeatedly merge the lowest-rank adjacent pair, leftmost first on ties, rescanning every pair
+    /// each time. O(n^2), but the fastest option for the short pieces that make up normal text.
+    fn merge_by_scan(&self, piece: &[u8], out: &mut Vec<u32>) {
         // `parts[i] = (start_byte, merged_rank_with_next)` with sentinel `(piece.len(), u32::MAX)`.
         let mut parts: Vec<(usize, u32)> = Vec::with_capacity(piece.len() + 1);
         for i in 0..piece.len() {
@@ -428,13 +502,77 @@ impl TekkenTokenizer {
         }
 
         for w in parts.windows(2) {
-            let seg = &piece[w[0].0..w[1].0];
-            if let Some(&rank) = self.encoder.get(seg) {
-                out.push(self.num_special_tokens + rank);
-            } else {
-                for &b in seg {
-                    out.push(self.num_special_tokens + b as u32);
+            self.push_segment(&piece[w[0].0..w[1].0], out);
+        }
+    }
+
+    /// Same merges in the same order as [`Self::merge_by_scan`], in O(n log n). Segments form a
+    /// linked list indexed by start byte; a heap ordered by (rank, start) yields the next merge.
+    fn merge_by_heap(&self, piece: &[u8], out: &mut Vec<u32>) {
+        const NONE: u32 = u32::MAX;
+        let n = piece.len();
+        let rank_of = |start: usize, end: usize| {
+            if end - start > self.max_piece_len {
+                return NONE;
+            }
+            self.encoder.get(&piece[start..end]).copied().unwrap_or(NONE)
+        };
+
+        // For a segment starting at `i`: where it ends, where the previous one starts, and the rank
+        // of merging it with the one after it.
+        let mut end_of: Vec<u32> = (1..=n as u32).collect();
+        let mut prev_of: Vec<u32> = (0..n as u32).map(|i| i.saturating_sub(1)).collect();
+        let mut rank_at: Vec<u32> = (0..n)
+            .map(|i| if i + 2 <= n { rank_of(i, i + 2) } else { NONE })
+            .collect();
+        let mut heap: BinaryHeap<Reverse<(u32, u32)>> = rank_at
+            .iter()
+            .zip(0u32..)
+            .filter(|(&rank, _)| rank != NONE)
+            .map(|(&rank, start)| Reverse((rank, start)))
+            .collect();
+
+        while let Some(Reverse((rank, start))) = heap.pop() {
+            let i = start as usize;
+            // Entries are not removed when a pair changes; skip the ones that no longer apply.
+            if rank_at[i] != rank {
+                continue;
+            }
+            let absorbed = end_of[i] as usize;
+            let end = end_of[absorbed] as usize;
+            end_of[i] = end as u32;
+            rank_at[absorbed] = NONE;
+            rank_at[i] = NONE;
+            if end < n {
+                prev_of[end] = start;
+                rank_at[i] = rank_of(i, end_of[end] as usize);
+                if rank_at[i] != NONE {
+                    heap.push(Reverse((rank_at[i], start)));
                 }
+            }
+            if i > 0 {
+                let p = prev_of[i] as usize;
+                rank_at[p] = rank_of(p, end);
+                if rank_at[p] != NONE {
+                    heap.push(Reverse((rank_at[p], p as u32)));
+                }
+            }
+        }
+
+        let mut start = 0;
+        while start < n {
+            let end = end_of[start] as usize;
+            self.push_segment(&piece[start..end], out);
+            start = end;
+        }
+    }
+
+    fn push_segment(&self, seg: &[u8], out: &mut Vec<u32>) {
+        if let Some(&rank) = self.encoder.get(seg) {
+            out.push(self.num_special_tokens + rank);
+        } else {
+            for &b in seg {
+                out.push(self.num_special_tokens + b as u32);
             }
         }
     }
@@ -579,6 +717,320 @@ mod tests {
         assert_eq!(dec.push_bytes(&crab[..2]), "");
         assert_eq!(dec.push_bytes(&crab[2..]), "🦀");
         assert_eq!(dec.flush(), "");
+    }
+
+    /// The encoder as it was before digit runs and long pieces got their own paths. Slow, kept as the
+    /// definition of the right answer.
+    mod reference {
+        use super::TekkenTokenizer;
+
+        pub fn encode(tok: &TekkenTokenizer, text: &str) -> Vec<u32> {
+            let mut out = Vec::new();
+            let mut pos = 0;
+            while pos < text.len() {
+                match tok.regex.find_from_pos(text, pos) {
+                    Ok(Some(m)) => {
+                        if m.start() > pos {
+                            piece(tok, text[pos..m.start()].as_bytes(), &mut out);
+                        }
+                        piece(tok, m.as_str().as_bytes(), &mut out);
+                        pos = m.end().max(pos + 1);
+                    }
+                    _ => {
+                        piece(tok, text[pos..].as_bytes(), &mut out);
+                        break;
+                    }
+                }
+            }
+            out
+        }
+
+        pub fn piece(tok: &TekkenTokenizer, piece: &[u8], out: &mut Vec<u32>) {
+            let base = tok.num_special_tokens;
+            let rank = |s: usize, e: usize| tok.encoder.get(&piece[s..e]).copied();
+            if piece.is_empty() {
+                return;
+            }
+            if let Some(r) = rank(0, piece.len()) {
+                out.push(base + r);
+                return;
+            }
+            let mut cuts: Vec<usize> = (0..=piece.len()).collect();
+            loop {
+                let best = (0..cuts.len().saturating_sub(2))
+                    .filter_map(|i| Some((rank(cuts[i], cuts[i + 2])?, i)))
+                    .min();
+                let Some((_, i)) = best else { break };
+                cuts.remove(i + 1);
+            }
+            for w in cuts.windows(2) {
+                match rank(w[0], w[1]) {
+                    Some(r) => out.push(base + r),
+                    None => out.extend(piece[w[0]..w[1]].iter().map(|&b| base + b as u32)),
+                }
+            }
+        }
+    }
+
+    struct Rng(u64);
+
+    impl Rng {
+        fn below(&mut self, n: usize) -> usize {
+            self.0 = self.0.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            (self.0 >> 33) as usize % n
+        }
+
+        fn string(&mut self, alphabet: &[char], chars: usize) -> String {
+            (0..chars).map(|_| alphabet[self.below(alphabet.len())]).collect()
+        }
+    }
+
+    /// Alphabets that reach every branch of the pattern, including multi-byte digits, combining
+    /// marks, zero-width characters and unusual whitespace.
+    fn alphabets() -> Vec<Vec<char>> {
+        [
+            "0123456789",
+            "٠١٢३४५６７８𝟗𝟘½²ⅣⅫ〇",
+            "0９a",
+            " ",
+            " \t",
+            "\n",
+            " \n\r\t",
+            "\u{a0}\u{2003}\u{3000}\u{85}\u{200b} ",
+            "=",
+            "=-",
+            "a",
+            "ab",
+            "abcdefghijklmnopqrstuvwxyz",
+            "ABCdef",
+            "ACGT",
+            "{}()[];:,.<>/\\\"'",
+            "/\r\n#",
+            "日本語中文字符",
+            "한국어かなカナー",
+            "e\u{301}a\u{308}\u{20dd}n\u{303}",
+            "🦀👩\u{200d}💻🏽🇯🇵\u{fe0f}",
+            "ǅʰβЖßİ",
+            "\u{0}\u{1}\u{7f}\u{fffd}\u{feff}\u{10ffff}",
+        ]
+        .iter()
+        .map(|s| s.chars().collect())
+        .collect()
+    }
+
+    /// Dense vocabulary over the test alphabets with shuffled ranks, so merges happen in an order
+    /// unrelated to length and often leave bytes of split UTF-8 characters joined.
+    fn dense_tokenizer() -> TekkenTokenizer {
+        let mut rng = Rng(11);
+        let mut pieces = std::collections::BTreeSet::new();
+        for alphabet in alphabets() {
+            for _ in 0..150 {
+                let chars = 1 + rng.below(5);
+                let bytes = rng.string(&alphabet, chars).into_bytes();
+                let start = rng.below(bytes.len());
+                pieces.insert(bytes[start..].to_vec());
+                pieces.insert(bytes);
+            }
+        }
+        for run in [2, 3, 4, 5, 8, 12, 16, 31, 64] {
+            for ch in [b' ', b'=', b'a', b'\n', b'0'] {
+                pieces.insert(vec![ch; run]);
+            }
+        }
+        let mut pieces: Vec<_> = pieces.into_iter().filter(|p| p.len() > 1).collect();
+        for i in (1..pieces.len()).rev() {
+            pieces.swap(i, rng.below(i + 1));
+        }
+        let singles = (0..=255u8).map(|b| vec![b]);
+        let vocab: Vec<_> = singles
+            .chain(pieces)
+            .enumerate()
+            .map(|(rank, p)| serde_json::json!({"rank": rank, "token_bytes": B64.encode(p)}))
+            .collect();
+        let size = vocab.len() + 1000;
+        let json = serde_json::json!({
+            "config": {
+                "pattern": V15_PATTERN,
+                "num_vocab_tokens": size,
+                "default_vocab_size": size,
+                "default_num_special_tokens": 1000,
+            },
+            "vocab": vocab,
+        });
+        TekkenTokenizer::from_json_str(&json.to_string()).unwrap()
+    }
+
+    /// Both built-in vocabularies, plus the real one when `CHONKMETAL_TEKKEN_JSON` points at it.
+    fn tokenizers() -> Vec<(&'static str, TekkenTokenizer)> {
+        let mut toks = vec![
+            ("synthetic", TekkenTokenizer::synthetic_v15()),
+            ("dense", dense_tokenizer()),
+        ];
+        if let Some(path) = std::env::var_os("CHONKMETAL_TEKKEN_JSON") {
+            toks.push(("real", TekkenTokenizer::from_file(Path::new(&path)).unwrap()));
+        }
+        for (name, tok) in &toks {
+            assert!(tok.digit.is_some(), "{name} does not take the digit-run path");
+        }
+        toks
+    }
+
+    fn assert_same_as_reference(name: &str, tok: &TekkenTokenizer, text: &str) {
+        let (got, want) = (tok.encode_ordinary(text), reference::encode(tok, text));
+        assert!(got == want, "{name} vocabulary, text {text:?}\n got {got:?}\nwant {want:?}");
+    }
+
+    #[test]
+    fn matches_reference_on_random_text() {
+        let alphabets = alphabets();
+        for (name, tok) in &tokenizers() {
+            let mut rng = Rng(1);
+            for case in 0..6000 {
+                let mut text = String::new();
+                for _ in 0..1 + rng.below(6) {
+                    let alphabet = &alphabets[rng.below(alphabets.len())];
+                    let max = if rng.below(12) == 0 { 300 } else { 24 };
+                    let chars = rng.below(max);
+                    text += &rng.string(alphabet, chars);
+                }
+                if case % 10 == 0 {
+                    let everything: Vec<char> = alphabets.concat();
+                    text += &rng.string(&everything, 60);
+                }
+                assert_same_as_reference(name, tok, &text);
+            }
+        }
+    }
+
+    #[test]
+    fn matches_reference_on_digit_runs_of_every_length() {
+        for (name, tok) in &tokenizers() {
+            let mut rng = Rng(2);
+            for digits in ["0123456789", "0", "٠١٢３４५𝟗½Ⅳ", "01２"] {
+                let digits: Vec<char> = digits.chars().collect();
+                for len in 1..=70 {
+                    for (before, after) in [
+                        ("", ""), ("", "x"), (" ", " "), ("-", "."), ("日", "年"), ("", "\u{301}"),
+                        ("\n", "\n12"), ("v", "e+10"), ("", "🦀"), ("1,", ",234"), ("", "\u{200b}7"),
+                    ] {
+                        let run = rng.string(&digits, len);
+                        assert_same_as_reference(name, tok, &format!("{before}{run}{after}"));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn matches_reference_on_source_and_protocol_fixtures() {
+        let fixtures: serde_json::Value =
+            serde_json::from_str(include_str!("../tests/tekken_v15.json")).unwrap();
+        let mut texts: Vec<String> = fixtures["cases"].as_array().unwrap().iter()
+            .flat_map(|c| [c["text"].as_str().unwrap().to_string(), c["request"].to_string()])
+            .collect();
+        for source in [
+            include_str!("tekken.rs"),
+            include_str!("chat_protocol.rs"),
+            include_str!("kernels.metal"),
+            include_str!("../README.md"),
+            include_str!("../tests/tekken_v15.json"),
+        ] {
+            let chars: Vec<char> = source.chars().take(120_000).collect();
+            texts.extend(chars.chunks(4000).map(|c| c.iter().collect()));
+        }
+        for (name, tok) in &tokenizers() {
+            for text in &texts {
+                assert_same_as_reference(name, tok, text);
+            }
+        }
+    }
+
+    #[test]
+    fn special_tokens_split_around_long_runs() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        let (digits, spaces) = ("7".repeat(1000), " ".repeat(1001));
+        let text = format!("{digits}[INST]{spaces}[/INST][NOT_SPECIAL]{digits}</s>");
+        let mut want = vec![tok.special.bos];
+        want.extend(reference::encode(&tok, &digits));
+        want.push(tok.special.inst);
+        want.extend(reference::encode(&tok, &spaces));
+        want.push(tok.special.inst_end);
+        want.extend(reference::encode(&tok, &format!("[NOT_SPECIAL]{digits}")));
+        want.push(tok.special.eos);
+        assert_eq!(tok.encode_with_specials(&text, true), want);
+    }
+
+    /// Covers both sides of `HEAP_MERGE_MIN_BYTES`, so moving it cannot change any token. Runs of one
+    /// character make every pair tie on rank, which checks that the leftmost goes first.
+    #[test]
+    fn heap_and_scan_merge_identically_at_every_length() {
+        let alphabets = alphabets();
+        for (name, tok) in &tokenizers() {
+            let mut rng = Rng(3);
+            for len in (2..=300).chain([511, 512, 513, 1024, 1500]) {
+                for alphabet in &alphabets {
+                    // Cutting at a byte offset leaves broken UTF-8, which merging must not care about.
+                    let bytes = &rng.string(alphabet, len).into_bytes()[..len];
+                    let (mut heap, mut scan, mut want) = (vec![], vec![], vec![]);
+                    tok.merge_by_heap(bytes, &mut heap);
+                    tok.merge_by_scan(bytes, &mut scan);
+                    assert!(heap == scan, "{name} vocabulary, {bytes:?}\nheap {heap:?}\nscan {scan:?}");
+                    if len <= 64 && !tok.encoder.contains_key(bytes) {
+                        reference::piece(tok, bytes, &mut want);
+                        assert_eq!(scan, want, "{name} vocabulary, {bytes:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Past a length that depends on the run, the regex gives up and the old encoder treated all
+    /// remaining text as one piece. That output is kept.
+    #[test]
+    fn matches_reference_where_the_regex_hits_its_limits() {
+        let tok = TekkenTokenizer::synthetic_v15();
+        let mut gave_up = 0;
+        for run in ["7".repeat(3_100_000), "7".repeat(3_100_001), "7".repeat(3_100_002), "\t".repeat(1_100_000)] {
+            let text = format!("{run}hello world");
+            gave_up += tok.regex.find_from_pos(&text, 0).is_err() as usize;
+            assert!(tok.encode_ordinary(&text) == reference::encode(&tok, &text));
+        }
+        assert_eq!(gave_up, 4);
+
+        // If the regex accepts the start of a run, it accepts every later group too.
+        for len in [600_000, 600_001, 600_002] {
+            let text = "7".repeat(len);
+            let first = tok.regex.find_from_pos(&text, 0).unwrap().unwrap().end();
+            assert_eq!(first, if len % 3 == 0 { 3 } else { len % 3 });
+            for group in [0, 1, 1000, 100_000, 199_990] {
+                let start = first + 3 * group;
+                let m = tok.regex.find_from_pos(&text, start).unwrap().unwrap();
+                assert_eq!((m.start(), m.end()), (start, (start + 3).min(len)));
+            }
+        }
+    }
+
+    /// Any other pattern may group digits differently, so it must not take the shortcut.
+    #[test]
+    fn other_patterns_do_not_use_the_digit_shortcut() {
+        let json = r#"{"config":{"pattern":"\\p{N}|[^\\p{N}]+","num_vocab_tokens":1256,
+            "default_vocab_size":1256,"default_num_special_tokens":1000},"vocab":[]}"#;
+        let tok = TekkenTokenizer::from_json_str(json).unwrap();
+        assert!(tok.digit.is_none());
+        assert_same_as_reference("bytes", &tok, "a1234567 89b");
+    }
+
+    /// The old encoder needed minutes for the digits and most of a minute for the others.
+    #[test]
+    fn long_runs_do_not_take_quadratic_time() {
+        let started = std::time::Instant::now();
+        for (name, tok) in &tokenizers() {
+            for unit in ["7", "９", " ", "=", "a", "\n", "ACGT", "日本"] {
+                let text = unit.repeat(262_144 / unit.len());
+                assert_eq!(tok.decode(&tok.encode_ordinary(&text), false), text, "{name} {unit:?}");
+            }
+        }
+        assert!(started.elapsed().as_secs() < 60, "took {:?}", started.elapsed());
     }
 
     #[test]

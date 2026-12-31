@@ -10,6 +10,7 @@
 #import <Metal/Metal.h>
 #import <objc/message.h>
 #import <objc/runtime.h>
+#import <os/lock.h>
 #include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <stdatomic.h>
@@ -120,7 +121,18 @@ struct ChonkAneEngine {
     ChonkAneOpState ops[CHONK_ANE_NUM_OPS];
     dispatch_semaphore_t inflight;
     _Atomic int failed;
+    os_unfair_lock error_lock;
+    char error[256]; // first runtime failure, guarded by error_lock
 };
+
+// Marks the engine unusable and keeps the first reason. Always returns -1.
+static int chonk_fail(ChonkAneEngine *s, NSString *why) {
+    os_unfair_lock_lock(&s->error_lock);
+    if (!s->error[0]) strlcpy(s->error, why.UTF8String ?: "unknown error", sizeof(s->error));
+    os_unfair_lock_unlock(&s->error_lock);
+    atomic_store(&s->failed, 1);
+    return -1;
+}
 
 static const char *kChonkAneMsl =
 "#include <metal_stdlib>\n"
@@ -440,35 +452,112 @@ static BOOL chonk_init_op(ChonkAneEngine *s, int op, const ChonkAneQ4Layer *laye
     return o->x.buf && o->tx.buf && o->y.buf && o->event && o->row_scales;
 }
 
-static BOOL chonk_load_program(ChonkAneEngine *s) {
-    NSString *mil_str = chonk_build_mil_program();
-    NSData *text = [mil_str dataUsingEncoding:NSUTF8StringEncoding];
+// Compile + load of the MIL program. Owned by the worker block until it hands over (see below).
+@interface ChonkAneProgram : NSObject {
+@public
+    id client, model;
+    NSString *error; // nil when loaded
+    BOOL compiled, healed;
+    _Atomic int phase; // 0 loading, 1 finished, 2 abandoned by the waiter
+}
+@end
+@implementation ChonkAneProgram
+@end
+
+// Directory holding an up-to-date model.mil, or nil if `root` is not usable. Never rewrites identical
+// bytes: aned ties a compiled entry to the exact file, so replacing it makes the entry stale.
+static NSString *chonk_program_dir(NSString *root, NSString *key, NSData *text) {
+    NSString *dir = [root stringByAppendingPathComponent:key];
+    NSString *mil = [dir stringByAppendingPathComponent:@"model.mil"];
+    if ([[NSData dataWithContentsOfFile:mil] isEqualToData:text]) return dir;
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    return [text writeToFile:mil atomically:YES] ? dir : nil;
+}
+
+static void chonk_program_load(ChonkAneProgram *p, NSString *root) {
+    NSData *text = [chonk_build_mil_program() dataUsingEncoding:NSUTF8StringEncoding];
     unsigned char digest[CC_SHA256_DIGEST_LENGTH];
     CC_SHA256(text.bytes, (CC_LONG)text.length, digest);
-    NSMutableString *hex = [NSMutableString string];
-    for (int i = 0; i < 8; ++i) [hex appendFormat:@"%02x", digest[i]];
-    NSString *dir = [[NSTemporaryDirectory() stringByAppendingPathComponent:@"chonkmetal-ane"] stringByAppendingPathComponent:hex];
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSError *err = nil;
-    if (![fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"model.mil"]]) {
-        if (![fm createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:&err]) return NO;
-        if (![text writeToFile:[dir stringByAppendingPathComponent:@"model.mil"] atomically:YES]) return NO;
+    NSMutableString *key = [NSMutableString string];
+    for (int i = 0; i < 8; ++i) [key appendFormat:@"%02x", digest[i]];
+    NSString *dir = chonk_program_dir(root, key, text);
+    if (!dir) {
+        NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"chonkmetal-ane"];
+        fprintf(stderr, "[chonkmetal-ane] cannot write %s; using %s\n", root.UTF8String, tmp.UTF8String);
+        dir = chonk_program_dir(tmp, key, text);
     }
-    s->model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:hex];
-    s->client = [NSClassFromString(@"_ANEClient") sharedConnection];
-    if (!s->model || !s->client) return NO;
-    if (![s->client compiledModelExistsFor:s->model] &&
-        ![s->client compileModel:s->model
+    if (!dir) { p->error = @"no writable directory for the ANE program"; return; }
+
+    p->client = [NSClassFromString(@"_ANEClient") sharedConnection];
+    p->model = [NSClassFromString(@"_ANEModel") modelAtURL:[NSURL fileURLWithPath:dir isDirectory:YES] key:key];
+    if (!p->client || !p->model) { p->error = @"no connection to the ANE service"; return; }
+    NSError *err = nil;
+    // `compiledModelExistsFor:` can say YES for a stale entry. The load then fails and evicts it, so
+    // compile and load once more instead of giving up.
+    const BOOL listed = [p->client compiledModelExistsFor:p->model];
+    if (listed) {
+        if ([p->client loadModel:p->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) return;
+        fprintf(stderr, "[chonkmetal-ane] cached program does not load, recompiling: %s\n", err.localizedDescription.UTF8String);
+        err = nil;
+    }
+    p->compiled = YES;
+    if (![p->client compileModel:p->model
                          options:@{@"kANEFModelType": @"kANEFModelMIL", @"kANEFNetPlistFilenameKey": @"model.mil"}
                              qos:QOS_CLASS_USER_INITIATED
                            error:&err]) {
-        fprintf(stderr, "[chonkmetal-ane] compile failed: %s\n", err.description.UTF8String);
-        return NO;
+        p->error = [NSString stringWithFormat:@"compile failed: %@", err.localizedDescription];
+        return;
     }
-    if (![s->client loadModel:s->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
-        fprintf(stderr, "[chonkmetal-ane] load failed: %s\n", err.description.UTF8String);
-        return NO;
+    if (![p->client loadModel:p->model options:@{} qos:QOS_CLASS_USER_INITIATED error:&err]) {
+        p->error = [NSString stringWithFormat:@"load failed after compile: %@", err.localizedDescription];
+        return;
     }
+    p->healed = listed;
+}
+
+// Runs the load on a worker thread and waits at most `timeout_s`: these are synchronous XPC calls with
+// no timeout of their own. A load that finishes after that is unloaded and dropped.
+static ChonkAneProgram *chonk_program_load_bounded(const char *root, double timeout_s, ChonkAneReport *report) {
+    ChonkAneProgram *p = [ChonkAneProgram new];
+    NSString *dir = @(root);
+    dispatch_semaphore_t done = dispatch_semaphore_create(0);
+    const uint64_t t0 = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        @autoreleasepool {
+            chonk_program_load(p, dir);
+            if (atomic_exchange(&p->phase, 1) == 2 && !p->error)
+                [p->client unloadModel:p->model options:@{} qos:QOS_CLASS_USER_INITIATED error:nil];
+            dispatch_semaphore_signal(done);
+        }
+    });
+    const BOOL late = dispatch_semaphore_wait(done, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeout_s * NSEC_PER_SEC))) != 0;
+    const BOOL abandoned = late && atomic_exchange(&p->phase, 2) == 0;
+    report->program_s = (double)(clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - t0) / NSEC_PER_SEC;
+    NSString *error = abandoned ? [NSString stringWithFormat:@"ANE service did not answer within %.0f s", timeout_s] : p->error;
+    if (error) {
+        strlcpy(report->error, error.UTF8String, sizeof(report->error));
+        return nil;
+    }
+    report->compiled = p->compiled;
+    report->healed = p->healed;
+    return p;
+}
+
+int chonk_ane_check_program(const char *cache_dir, double timeout_s, ChonkAneReport *report) {
+    @autoreleasepool {
+        memset(report, 0, sizeof(*report));
+        if (!chonk_check_api()) {
+            strlcpy(report->error, "AppleNeuralEngine private ABI check failed", sizeof(report->error));
+            return -1;
+        }
+        ChonkAneProgram *p = chonk_program_load_bounded(cache_dir, timeout_s, report);
+        if (!p) return -1;
+        [p->client unloadModel:p->model options:@{} qos:QOS_CLASS_USER_INITIATED error:nil];
+        return 0;
+    }
+}
+
+static BOOL chonk_bind_procedures(ChonkAneEngine *s) {
     NSDictionary *desc = [s->model modelAttributes][@"ANEFModelDescription"];
     NSArray *procedures = desc[@"ANEFModelProcedures"];
     s->symbols = desc[@"kANEFModelInputSymbolsArrayKey"];
@@ -497,41 +586,41 @@ ChonkAneEngine *chonk_ane_create(
     const ChonkAneQ4Layer *dsa_layers,
     int n_dsa,
     const ChonkAneQ4Layer *dense_layers,
-    int n_dense
+    int n_dense,
+    const char *cache_dir,
+    double timeout_s,
+    ChonkAneReport *report
 ) {
     @autoreleasepool {
-        if (!mtl_device) return NULL;
-        if (!chonk_check_api()) {
-            fprintf(stderr, "[chonkmetal-ane] AppleNeuralEngine private ABI check failed; falling back to GPU\n");
-            return NULL;
-        }
-        ChonkAneEngine *s = calloc(1, sizeof(*s));
-        if (!s) return NULL;
+        memset(report, 0, sizeof(*report));
+#define CHONK_REJECT(...) do { \
+            snprintf(report->error, sizeof(report->error), __VA_ARGS__); \
+            chonk_ane_destroy(s); \
+            return NULL; \
+        } while (0)
+        ChonkAneEngine *s = NULL;
+        if (!mtl_device) CHONK_REJECT("no Metal device");
+        if (!chonk_check_api()) CHONK_REJECT("AppleNeuralEngine private ABI check failed");
+        s = calloc(1, sizeof(*s));
+        if (!s) CHONK_REJECT("out of memory");
+        s->error_lock = OS_UNFAIR_LOCK_INIT;
         s->dev = (__bridge id<MTLDevice>)mtl_device;
         NSError *err = nil;
         id<MTLLibrary> lib = [s->dev newLibraryWithSource:@(kChonkAneMsl) options:nil error:&err];
-        if (!lib) {
-            fprintf(stderr, "[chonkmetal-ane] MSL compile failed: %s\n", err.description.UTF8String);
-            chonk_ane_destroy(s);
-            return NULL;
-        }
+        if (!lib) CHONK_REJECT("MSL compile failed: %s", err.localizedDescription.UTF8String);
         s->pso_scales_q4 = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"chonk_ane_scales_q4"] error:&err];
         s->pso_stage_q4 = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"chonk_ane_stage_q4"] error:&err];
         s->pso_pack = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"chonk_ane_pack_bf16"] error:&err];
         s->pso_unpack_split = [s->dev newComputePipelineStateWithFunction:[lib newFunctionWithName:@"chonk_ane_unpack_split_bf16"] error:&err];
-        if (!s->pso_scales_q4 || !s->pso_stage_q4 || !s->pso_pack || !s->pso_unpack_split) {
-            chonk_ane_destroy(s);
-            return NULL;
-        }
+        if (!s->pso_scales_q4 || !s->pso_stage_q4 || !s->pso_pack || !s->pso_unpack_split)
+            CHONK_REJECT("Metal pipeline creation failed: %s", err.localizedDescription.UTF8String);
 
         if (!chonk_init_op(s, CHONK_ANE_OP_GDP_IN, gdp_layers, n_gdp) ||
             !chonk_init_op(s, CHONK_ANE_OP_DSA_QKV, dsa_layers, n_dsa) ||
-            !chonk_init_op(s, CHONK_ANE_OP_DENSE_W1, dense_layers, n_dense)) {
-            chonk_ane_destroy(s);
-            return NULL;
-        }
+            !chonk_init_op(s, CHONK_ANE_OP_DENSE_W1, dense_layers, n_dense))
+            CHONK_REJECT("cannot allocate IOSurfaces for the ANE operands");
         s->inflight = dispatch_semaphore_create(CHONK_INFLIGHT);
-        if (!s->inflight) { chonk_ane_destroy(s); return NULL; }
+        if (!s->inflight) CHONK_REJECT("out of memory");
 
         // Precompute per-row peak scales once across all Q4_G64 layers in ONE command buffer (~3 ms!)
         id<MTLCommandQueue> q = [s->dev newCommandQueue];
@@ -558,10 +647,15 @@ ChonkAneEngine *chonk_ane_create(
         [enc endEncoding];
         [cb commit];
         [cb waitUntilCompleted];
-        if (cb.status != MTLCommandBufferStatusCompleted) { chonk_ane_destroy(s); return NULL; }
+        if (cb.status != MTLCommandBufferStatusCompleted) CHONK_REJECT("row-scale pass failed on the GPU");
 
-        if (!chonk_load_program(s)) { chonk_ane_destroy(s); return NULL; }
+        ChonkAneProgram *p = chonk_program_load_bounded(cache_dir, timeout_s, report);
+        if (!p) { chonk_ane_destroy(s); return NULL; }
+        s->client = p->client;
+        s->model = p->model;
+        if (!chonk_bind_procedures(s)) CHONK_REJECT("compiled ANE program has unexpected procedures");
         return s;
+#undef CHONK_REJECT
     }
 }
 
@@ -684,14 +778,14 @@ int chonk_ane_queue(ChonkAneEngine *s, int op, int set, int rows) {
         NSMutableArray *objects = [NSMutableArray arrayWithCapacity:CHONK_NAMES];
         for (NSNumber *index in o->input_indices[f]) {
             NSUInteger sym_idx = index.unsignedIntegerValue;
-            if (sym_idx >= s->symbols.count) return -1;
+            if (sym_idx >= s->symbols.count) return chonk_fail(s, @"unknown ANE input symbol");
             NSString *name = s->symbols[sym_idx];
             IOSurfaceRef surf = NULL;
             if ([name hasPrefix:@"tx"]) surf = o->tx.ref;
             else if ([name hasPrefix:@"sw"]) surf = o->sw[set].ref;
             else if ([name hasPrefix:@"x"]) surf = o->x.ref;
             else if ([name hasPrefix:@"w"]) surf = o->w[set].ref;
-            if (!surf) return -1;
+            if (!surf) return chonk_fail(s, @"unknown ANE input name");
             [objects addObject:[NSClassFromString(@"_ANEIOSurfaceObject") objectWithIOSurface:surf]];
         }
         id out = [NSClassFromString(@"_ANEIOSurfaceObject") objectWithIOSurface:o->y.ref];
@@ -704,28 +798,26 @@ int chonk_ane_queue(ChonkAneEngine *s, int op, int set, int rows) {
                                                           procedureIndex:o->procedure[f]
                                                             sharedEvents:events
                                                        transactionHandle:nil];
-        if (!request) return -1;
+        if (!request) return chonk_fail(s, @"cannot build an ANE request");
         o->value = base + 2;
         dispatch_semaphore_wait(s->inflight, DISPATCH_TIME_FOREVER);
         dispatch_semaphore_t inflight = s->inflight;
-        _Atomic int *failed = &s->failed;
         __block _Atomic int finished = 0;
-        void (^finish)(BOOL) = ^(BOOL success) {
+        void (^finish)(BOOL, NSError *) = ^(BOOL success, NSError *error) {
             if (atomic_exchange(&finished, 1)) return;
             if (!success) {
-                atomic_store(failed, 1);
+                // `s` is alive: chonk_ane_destroy waits for the inflight signal below.
+                chonk_fail(s, [NSString stringWithFormat:@"evaluate failed (op=%d): %@", op, error.localizedDescription ?: @"no reason given"]);
                 if (event.signaledValue < base + 2) event.signaledValue = base + 2;
             }
             dispatch_semaphore_signal(inflight);
         };
         [request setCompletionHandler:^(BOOL success, NSError *error) {
-            (void)error;
-            finish(success);
+            finish(success, error);
         }];
         NSError *err = nil;
         if (![s->client evaluateWithModel:s->model options:@{} request:request qos:QOS_CLASS_USER_INITIATED error:&err]) {
-            fprintf(stderr, "[chonkmetal-ane] evaluate failed (op=%d): %s\n", op, err.description.UTF8String);
-            finish(NO);
+            finish(NO, err);
             return -1;
         }
         return 0;
@@ -776,4 +868,10 @@ int chonk_ane_wait_and_unpack_split(
 
 int chonk_ane_failed(ChonkAneEngine *s) {
     return s ? atomic_load(&s->failed) : 1;
+}
+
+void chonk_ane_error(ChonkAneEngine *s, char *out, size_t len) {
+    os_unfair_lock_lock(&s->error_lock);
+    strlcpy(out, s->error, len);
+    os_unfair_lock_unlock(&s->error_lock);
 }

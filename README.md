@@ -4,8 +4,8 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 
 ## Highlights
 
-- **Standalone Zero-Copy MLX Checkpoint Loading (`memmap2` + `MTLBuffer` no-copy)**:
-  Loads published MLX safetensors checkpoints directly with zero weight conversion or RAM duplication:
+- **Standalone MLX Checkpoint Loading (block-parallel direct I/O into aligned `MTLBuffer`s)**:
+  Loads published MLX safetensors checkpoints directly with zero weight conversion or RAM duplication. Eight workers read 4 MiB blocks without filling the page cache (`F_NOCACHE`, 32 MiB of read buffers in total) while the ANE program, DFlash2 drafter, shaders, and KV pools are set up; a truncated or changed shard stops startup with its name and offset:
   - `Q4/Q6/Q8-MXFP4-MTP-MLX` (4/6/8-bit affine `group_size=64` dense trunk + untouched native MXFP4 `group_size=32` routed experts + native MTP)
   - `REAP-448`, `REAP-384`, and **`REAP-384-Flex`** (native per-layer non-uniform expert counts via `layer_num_experts` + full 512-expert MTP preservation)
   - Mixed/hybrid trunk quantization maps and unquantized BF16 reference checkpoints
@@ -14,7 +14,7 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
   - **3-stream Wide Residual hyper-connections** (`read_weight = sigmoid`, `write_weight = 2*sigmoid`, diagonal `retain_weight = 1 - max_forget * sigmoid(-x)`) with fused `wide_res_read_rmsnorm_dual`
   - **Expert-Coalesced Native MXFP4 `switch_mlp` kernels** with GPU bucketing (`moe_coalesce_experts` + indirect dispatch), zero-spill `template<CNT>` coalesced decode tiles (`M <= 12`, 0 B SRAM, 0 barriers, up to `494 GB/s`), register E2M1 LUT + UE8M0 scaling, and deterministic FP32 top-k reduction + RMSNorm
   - **Fused GDP Megakernel + ReplaySSM + Cooperative Split-K Tree DSA + Mixer/MoE Overlap**: single-dispatch `gdp_fused_core_decode` (`17 KB` SMEM, zero intermediate device bounces, bit-exact `0.000000` layer parity), read-only `ReplaySSM` during verify (`-96` barriers and `11x` less snapshot HBM), cooperative 4-row SRAM Split-K tree attention (`dsa_paged_attention_tree_split_r4` + merge), and Shortcut LatentMoE overlapped directly with GDP and DSA mixers
-  - **Apple Neural Engine (`_ANEClient`) Prefill Acceleration + Idle Boot Warmup**: 1-Phase Shortcut-MoE ANE prefill engine (`IOSurface` + `MTLSharedEvent` overlap across all 40 layers, zero weight changes), automatic `1024+256`-token idle boot prefill warmup (`~2.0s` right after HTTP bind, toggleable via `CHONKMETAL_WARMUP_PREFILL=0`), unlimited-`M` `moe_coalesce_experts` prefill bucketing, register-resident-Q `BK=32` MQA, `simdgroup_matrix` (`steel64x64` at `M >= 48` / `quad_steel64x64`) GEMMs, and `32x32` tiled Lightning Indexer
+  - **Apple Neural Engine (`_ANEClient`) Prefill Acceleration + Idle Boot Warmup**: 1-Phase Shortcut-MoE ANE prefill engine (`IOSurface` + `MTLSharedEvent` overlap across all 40 layers, zero weight changes), automatic `1024+256`-token idle boot prefill warmup (`~2.0s` right after HTTP bind, toggleable via `CHONKMETAL_WARMUP_PREFILL=0`), stale compiled-program recovery with the live state in `/health` (`ane_prefill`), unlimited-`M` `moe_coalesce_experts` prefill bucketing, register-resident-Q `BK=32` MQA, `simdgroup_matrix` (`steel64x64` at `M >= 48` / `quad_steel64x64`) GEMMs, and `32x32` tiled Lightning Indexer
   - **Full Speculative Acceptance Stack**:
     - Native MTP prompt priming and lossless multi-step verification (greedy and stochastic) with fused 1-CB async commit + MTP KV prime (`2` Metal CBs/round, `commandBufferWithUnretainedReferences`)
     - Native pure-Rust Metal 3.2 `DFlash2` + `Tree-DFlash2` 5-layer block-diffusion drafter (`--drafter <DIR>`) with target block-readout tap absorption (`[0, 10, 19, 29, 39]`), 4-row cooperative-tile ring GQA attention with `4096` default global window (`4x` less Layer-4 KV HBM & `+14% to +19%` faster 23K to 45K decode at zero acceptance loss; overridable up to `16384` via `CHONKMETAL_DF2_GLOBAL_WINDOW`), GPU `CandidateSelector` tree walk (`up to 16 nodes`), single-pass batched multi-lane DFlash2 draft + absorb (`B = 2..=4`, `M = B * 16`, up to `173.5 tok/s` bit-exact), automatic MTP prefill/KV skip when active, and exact greedy/stochastic verification (`0` parity mismatches)
@@ -27,14 +27,22 @@ A clean-slate, pure Rust + Metal 3.2 inference engine for **Mistral 5 Nano (`Nem
 - **Instant `<1ms` Zero-Copy GPU Prefix Forking & Multi-Turn L2 Prefix Caching**:
   - Atomic copy-on-write refcounted paged DSA KV + Lightning Indexer cache (`64` tokens/page, `11.25 KB/token` across all 9 attention layers) shares all full prefix pages with O(1) refcount retains (`0` bytes copied) + single COW tail page blit
   - Single batched `MTLBlitCommandEncoder` clones all 32 GDP recurrent states (`28.4 MB` total, `<0.1 ms` GPU DMA on M4 Max)
-  - Automatic prompt-end checkpointing and exact-match prefix reuse across multi-turn chats with thinking and tool-call turns
+  - RAM prefix checkpoints, kept apart from the serving slots: every prompt leaves saved GDP states ("rewind points") just before its end and 1K, 2K, 4K... tokens back, so an identical repeat, an edited tail, interleaved chats and a retry after a mid-prefill disconnect resume at the last saved point they share instead of at token 0
+    - `CHONKMETAL_PREFIX_RAM_MB` sets the budget (default 2048, at most a quarter of the GPU memory left after the model loads; `0`, or anything under 192, returns to one checkpoint in an idle slot). Least recently used prompts go first when the budget or the KV page pool runs out; usage is under `prefix_checkpoints` in `/metrics`, and `DELETE /v1/prefixes` clears it
+    - When macOS reports memory pressure, or a save or restore fails, the store empties itself, logs one `[chonkmetal-prefix]` line and falls back to the idle-slot checkpoint. It fills again after 30 s without pressure
+    - Reuse is keyed by the effective adapters of the prompt (after `answer_lora_scale`): state built under one adapter never serves another or the base model, and `/v1/adapters/reload` drops adapter state. `/v1/fork_batch` lanes still share their base-model prefix by design
   - Disk-backed L2 prefix cache (`~/.cache/chonkmetal/l2_prefix/*.ckl2`, 4 GiB LRU): automatically persists reusable system + tool prefixes and explicit `cache_history: true` multi-turn checkpoints (full GDP + paged DSA KV/indexer + DFlash2 rings), restoring 5.5K-token sessions in `~75 to 100 ms` across RAM eviction or server restarts (`55x to 73x` faster than cold prefill)
+- **Streams Keep Moving While a Long Prompt Is Read**:
+  - Prompts are still read one at a time, start to finish. While other streams are decoding, the prompt is read in pieces of at most `512` tokens and the streams take at least one decode step between pieces. With nothing else decoding, prefill runs in full `1024`-token chunks as before
+  - `CHONKMETAL_PREFILL_YIELD` sets the share of time that goes to the waiting streams (default `0.1`, at most `0.5`). A higher share moves them faster and delays the long prompt's first token, and any request queued behind it, by more. `CHONKMETAL_PREFILL_YIELD=0` never pauses a prompt
+  - Not covered: a request that arrives during a long prompt still waits for it, and the shared prompt of a `fork_batch` is still read without pauses
 - **4-Way Blended KV-Invariant LoRA (`max_blend_slots: 4`) + Local Pure-MLX 95B Trainer**:
   - Auto-discovers `~/.chonkmetal/adapters/*.safetensors` on startup with live `POST /v1/adapters/reload`
   - Per-lane SGMV LoRA on KV-invariant projections (`linear_attn.o_proj`, `self_attn.o_proj`, `mlp.shared_experts.{w1,w2}`, `mlp.routed_expert_up_proj`) with simultaneous multi-adapter weighted blends across concurrent `/v1/fork_batch` lanes plus phase-gated `think_lora_scale`
   - Includes standalone pure-MLX 2-stage trainer (`tools/train_nano_lora.py`) that streams frozen prefix layers at `~5.4 GiB` peak RSS and trains tail layers with vectorized Schur-block WY GDP-H3 + native differentiable `mx.gather_qmm(..., mode="mxfp4")` + top-32 KL-to-base anchoring at `~16.2 GiB` peak RSS
 - **Pure-Rust Mistral v15 Tekken Tokenizer & Protocol**:
-  - Native `tekken.json` BPE tokenizer (262,144 vocab, 1,000 control/special tokens)
+  - Native `tekken.json` BPE tokenizer (262,144 vocab, 1,000 control/special tokens), near-linear on long unbroken runs of digits, spaces or letters
+  - Prompts with more than 4 KB of text are encoded off the async workers, at most 4 at a time, so `/health` and live streams keep moving. A request whose client leaves while it waits is never encoded; one already being encoded runs to the end
   - Mistral v15 turn sanitization, hard `[THINK]` / `[/THINK]` budget enforcement, and structured `[TOOL_CALLS]` parsing resilient to tool markers inside code blocks
 - **Standalone OpenAI + `para-core` HTTP Contract**:
   - `/health`, `/v1/models`, `/v1/chat/completions` (streaming SSE + instant cancel + non-streaming), `/v1/fork_batch`, `/v1/fork_batch/continue`, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters`, `/v1/adapters/reload`, `/metrics`, `/v1/kv-cache`, `/config/*`, plus constant-time Bearer / `x-api-key` auth
@@ -82,9 +90,11 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | --- | --- |
 | `crates/para-core/` | Vendored Apache-2.0 OpenAI + `/v1/fork_batch` wire protocol, Axum SSE server, prefix handles, suffix drafter |
 | `src/config.rs` | `config.json` / `params.json` parser, `hybrid_layer_pattern`, dynamic & per-layer REAP-Flex `layer_num_experts`, mixed quantization map |
-| `src/safetensors.rs` | Zero-copy `memmap2` sharded safetensors reader & Metal page-aligned `wrap_no_copy` |
+| `src/safetensors.rs` | Sharded safetensors header parser, `memmap2` CPU reads, 256-byte-aligned Metal buffer layout & page-aligned `wrap_no_copy` |
+| `src/shard_load.rs` | Block-parallel direct-I/O weight loader: early-tensor priority, explicit load phases, cancellation |
 | `src/weights.rs` | NemoChonk MLX weight loader + bit-exact MXFP4 (E2M1/UE8M0) & affine Q4/Q6/Q8 g64 CPU reference dequantizers |
 | `src/tekken.rs` | Pure-Rust Mistral Tekken v15 BPE tokenizer & incremental UTF-8 streaming decoder |
+| `src/encode_pool.rs` | Bounded pool that runs large prompt encodes off the async workers |
 | `src/chat_protocol.rs` | Mistral v15 turn sanitizer, prompt renderer, `[THINK]` budget state machine, `[TOOL_CALLS]` parser |
 | `src/speculate.rs` | 16-node `SpecTree`, lossless greedy + `T > 0` tree/chain/Leviathan verifiers, CPU reference Tree-GDP / Tree-DSA / Coalesced MXFP4 MoE |
 | `src/drafter.rs` | Hot-reloadable learned drafter state + `TraceRecorder` ring buffer & JSONL logger |
@@ -92,15 +102,36 @@ Adding [`sh0wie/NemoChonk-Nano-95B-A7B-DFlash2-Code`](https://huggingface.co/sh0
 | `src/dflash2_replay.rs` | Opt-in bounded circular `.df2span` tap replay recorder (`--replay-dir` / `POST /config/dflash-record`, per-request `record_dflash` isolation) |
 | `tools/train_dflash2_lora.py` | Zero-95B-RAM local Apple Silicon MLX rank-16 KL-anchored KV-invariant drafter LoRA trainer (`~4.4 GB` RSS) with whole-span holdout promotion gate |
 | `tools/train_nano_lora.py` | Standalone pure-MLX 2-stage low-RAM KV-invariant 95B Nano LoRA Instinct trainer (Schur-block WY GDP-H3 + native MXFP4 `gather_qmm`, `5.4 GiB` Stage-1 / `16.2 GiB` Stage-2 RSS) |
-| `build.rs` / `src/ane.rs` / `src/chonk_ane_bridge.{h,m}` | Native Apple Neural Engine (`_ANEClient` + `IOSurface` + `MTLSharedEvent`) 1-Phase Shortcut-MoE prefill bridge |
+| `build.rs` / `src/ane.rs` / `src/chonk_ane_bridge.{h,m}` | Native Apple Neural Engine (`_ANEClient` + `IOSurface` + `MTLSharedEvent`) 1-Phase Shortcut-MoE prefill bridge, `AneState` lifecycle |
 | `src/kernels.metal` | Complete Metal 3.2 MSL shader library (coalesced MXFP4 MoE, fused GDP + ReplaySSM, Split-K tree DSA, tiled Lightning Indexer, SGMV LoRA) |
 | `src/metal.rs` | `objc2-metal` 3.2 runtime, compute passes + indirect dispatch, hardware blit encoders, pipeline cache |
+| `src/residency.rs` | Keeps model memory wired for the GPU between requests: hold/release state machine, `MTLResidencySet` groups, keep-alive thread |
 | `src/state.rs` / `src/l2_prefix.rs` | Atomic COW refcounted paged DSA KV/indexer pool, compact GDP recurrent states, `<1ms` zero-copy prefix fork, and disk-backed L2 `.ckl2` prefix capsule index & LRU cache |
+| `src/checkpoints.rs` | RAM prefix checkpoint store: rewind points, adapter keys, longest-prefix lookup, byte/page eviction, and the Metal save/restore blits |
+| `src/faults.rs` | Test-only fault injection (`--features fault-injection`): memory pressure, failed GPU copies and allocations, damaged restores, a small KV pool. Compiled out of normal builds |
 | `src/lora.rs` | Adapter loader, 4-way blend parser, per-lane SGMV Metal dispatcher |
 | `src/model.rs` | 40-layer trunk + MTP forward pass, rollback/compaction, sampler |
+| `src/prefill_yield.rs` | Turn-taking between one long prompt and the streams already decoding: piece size, decode share, page reserve |
 | `src/scheduler.rs` | Continuous-batching multi-slot scheduler, idle boot prefill warmup, multi-turn prefix cache, suffix + tree + batched multi-lane DFlash2 spec, CPU mock |
 | `src/server.rs` | `para-core::ParaBackend` implementation, `/v1/prefixes`, `/v1/traces`, `/v1/drafter/reload`, `/v1/adapters/reload`, constant-time auth & redaction |
 | `src/main.rs` | CLI (`serve`, `inspect`, `generate`, `bench`, `parity`) |
+
+## Neural Engine Prefill Status
+
+The server also runs without the Neural Engine; long prompts then prefill more slowly. To see whether it is in use:
+
+```bash
+curl -s http://127.0.0.1:8080/health | jq .ane_prefill
+# {"state":"ready","detail":"cached program"}
+```
+
+`state` is `ready`, `disabled` (by `CHONKMETAL_NO_ANE`), `unsupported` (GPU generation or model), or `failed`, with the reason in `detail`. Anything but `ready` means GPU-only prefill and logs one `[chonkmetal-ane] prefill is GPU-only` line. If the Neural Engine fails during a request, that request returns an error and later ones use the GPU until the next restart.
+
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `CHONKMETAL_ANE_DIR` | `~/.cache/chonkmetal/ane` | Source of the compiled program. Falls back to the user temp dir if it is not writable. |
+| `CHONKMETAL_ANE_TIMEOUT_S` | `30` | Longest startup wait for the ANE service before going GPU-only |
+| `CHONKMETAL_NO_ANE` | unset | Set to turn the Neural Engine off |
 
 ## Build & Verification
 
@@ -130,6 +161,15 @@ RUSTFLAGS="-D warnings" cargo build --release --offline
 ```
 
 Works with any OpenAI-compatible client (curl, OpenCode, Codex, Claude Code via `hmlx`, or Paracode). For `REAP-384-Flex`, pass `--model /path/to/NemoChonk-Nano-95B-A7B-Preview-REAP-384-Flex-Q4-MXFP4-MTP-MLX` with no extra flags. To run native MTP-3 without DFlash2, omit `--drafter` and add `--no-tree-spec`.
+
+### GPU memory hold between requests
+
+macOS unwires a process's GPU memory 1 to 2 s after its last GPU use, so the first request after any pause pays to wire the whole model again. While it is serving, and for a window after startup and after the last request, `chonkmetal` keeps the memory wired by re-requesting its residency sets every 500 ms. For the Q4 model with 4 slots at 131,072 context that is about 61 GB.
+
+- `CHONKMETAL_GPU_HOLD_SECS` sets the idle window in seconds (default `180`). `0` turns the hold off.
+- Held memory cannot be compressed or swapped. The hold ends early, within 500 ms, when macOS reports memory pressure, and starts again with the next request.
+- A model larger than 90% of the GPU's recommended working set is never held while idle. macOS before 15 has no residency sets, so nothing is held there.
+- `GET /metrics` reports the current state under `gpu_residency`.
 
 ## Local Adaptation: Drafter LoRA & Nano Instinct LoRA
 

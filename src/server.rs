@@ -25,6 +25,7 @@ use serde_json::{json, Value};
 use tokio::sync::{mpsc as tokio_mpsc, oneshot};
 
 use crate::chat_protocol::render_mistral_v15_prompt;
+use crate::encode_pool::EncodePool;
 use crate::lora::MAX_BLEND_SLOTS;
 use crate::model::{mtp_depth_for_concurrency, SampleParams};
 use crate::scheduler::{prepare_prompt_and_budget, ScheduledRequest, SchedulerCmd, SchedulerHandle};
@@ -34,6 +35,7 @@ pub struct ChonkBackend {
     pub model_id: String,
     pub default_max_tokens: usize,
     pub scheduler: Arc<SchedulerHandle>,
+    encode: EncodePool,
     default_effort: Mutex<ReasoningEffort>,
     think_lora_scale_bits: AtomicU32,
     api_key: Option<String>,
@@ -50,6 +52,7 @@ impl ChonkBackend {
         Self {
             model_id,
             default_max_tokens,
+            encode: EncodePool::new(scheduler.tokenizer.clone()),
             scheduler,
             default_effort: Mutex::new(default_effort),
             think_lora_scale_bits: AtomicU32::new(1.0f32.to_bits()),
@@ -69,7 +72,14 @@ impl ChonkBackend {
         redact_secret(text, self.api_key.as_deref())
     }
 
-    fn render_fork_lane(
+    async fn encode_draft_hints(&self, hints: Vec<String>) -> Result<Vec<Vec<u32>>, BackendError> {
+        let bytes = hints.iter().map(String::len).sum();
+        self.encode
+            .run(bytes, move |tok| hints.iter().map(|h| tok.encode_ordinary(h)).collect())
+            .await
+    }
+
+    async fn render_fork_lane(
         &self,
         req: &ForkBatchRequest,
         lane: &ForkLaneSpec,
@@ -80,11 +90,12 @@ impl ChonkBackend {
             self.current_effort(),
         );
         let effort = resolve_reasoning_effort(lane.reasoning_effort.as_deref(), None, default_eff);
-        let tools_slice = lane
+        let tools = lane
             .tools
             .as_deref()
             .or(req.tools.as_deref())
-            .filter(|t| !t.is_empty());
+            .filter(|t| !t.is_empty())
+            .map(<[Value]>::to_vec);
 
         let mut all_messages = req.prefix_messages.clone();
         if !lane.suffix_messages.is_empty() {
@@ -102,14 +113,21 @@ impl ChonkBackend {
             });
         }
 
-        let (prompt_tokens, reasoning_budget, preclosed_think) = prepare_prompt_and_budget(
-            &self.scheduler.tokenizer,
-            &all_messages,
-            tools_slice,
-            effort,
-            lane.max_thinking_tokens.or(req.max_thinking_tokens),
-            None,
-        );
+        let max_thinking_tokens = lane.max_thinking_tokens.or(req.max_thinking_tokens);
+        let bytes = prompt_text_bytes(&all_messages, tools.as_deref(), None);
+        let (prompt_tokens, reasoning_budget, preclosed_think) = self
+            .encode
+            .run(bytes, move |tok| {
+                prepare_prompt_and_budget(
+                    tok,
+                    &all_messages,
+                    tools.as_deref(),
+                    effort,
+                    max_thinking_tokens,
+                    None,
+                )
+            })
+            .await?;
         let requested_max_tokens = lane
             .max_tokens
             .or(req.max_tokens)
@@ -141,14 +159,19 @@ impl ParaBackend for ChonkBackend {
         Some(self.current_effort())
     }
 
-    fn validate_fork(&self, req: &ForkBatchRequest) -> Result<(), BackendError> {
-        if self.scheduler.cmd_tx.is_closed() {
-            return Err(BackendError::unavailable("scheduler stopped"));
-        }
-        for lane in &req.lanes {
-            self.render_fork_lane(req, lane)?;
-        }
-        Ok(())
+    fn validate_fork<'a>(
+        &'a self,
+        req: &'a ForkBatchRequest,
+    ) -> BoxFuture<'a, Result<(), BackendError>> {
+        Box::pin(async move {
+            if self.scheduler.cmd_tx.is_closed() {
+                return Err(BackendError::unavailable("scheduler stopped"));
+            }
+            for lane in &req.lanes {
+                self.render_fork_lane(req, lane).await?;
+            }
+            Ok(())
+        })
     }
 
     fn health(&self) -> Value {
@@ -194,11 +217,13 @@ impl ParaBackend for ChonkBackend {
             "drafter_kind": dr.kind.as_str(),
             "drafter_adapter": drafter_adapter,
             "dflash_replay": dflash_replay,
+            "gpu_residency": self.scheduler.metrics.gpu_residency_json(),
             "record_dflash_per_request": true,
             "tree_spec_active": self.scheduler.tree_spec_active && self.scheduler.max_mtp_depth >= 2,
             "tree_nodes": MAX_TREE_NODES,
             "max_suffix_draft": MAX_SUFFIX_DRAFT,
             "coalesced_mxfp4_moe": true,
+            "ane_prefill": self.scheduler.ane_status.to_json(),
             "mtp_adaptive_policy": {
                 "lanes_1": mtp_depth_for_concurrency(1, self.scheduler.max_mtp_depth),
                 "lanes_2": mtp_depth_for_concurrency(2, self.scheduler.max_mtp_depth),
@@ -349,21 +374,32 @@ impl ParaBackend for ChonkBackend {
                 enable_thinking,
                 self.current_effort(),
             );
-            let tools_slice = req
-                .prefix_tools
-                .as_deref()
-                .or(req.tools.as_deref())
-                .filter(|t| !t.is_empty());
-
-            let (prompt_tokens, reasoning_budget, preclosed_think) = crate::scheduler::prepare_with_format(
-                &self.scheduler.tokenizer,
+            fn prompt_tools(req: &ChatCompletionRequest) -> Option<&[Value]> {
+                req.prefix_tools
+                    .as_deref()
+                    .or(req.tools.as_deref())
+                    .filter(|t| !t.is_empty())
+            }
+            let bytes = prompt_text_bytes(
                 &req.messages,
-                tools_slice,
-                effort,
-                req.max_thinking_tokens,
-                req.chat_template_kwargs.as_ref(),
+                prompt_tools(&req),
                 req.response_format.as_ref(),
             );
+            let (req, (prompt_tokens, reasoning_budget, preclosed_think)) = self
+                .encode
+                .run(bytes, move |tok| {
+                    let prompt = crate::scheduler::prepare_with_format(
+                        tok,
+                        &req.messages,
+                        prompt_tools(&req),
+                        effort,
+                        req.max_thinking_tokens,
+                        req.chat_template_kwargs.as_ref(),
+                        req.response_format.as_ref(),
+                    );
+                    (req, prompt)
+                })
+                .await?;
             let requested_max_tokens = req
                 .max_completion_tokens
                 .or(req.max_tokens)
@@ -403,10 +439,7 @@ impl ParaBackend for ChonkBackend {
                     hints_text.push(pred_text);
                 }
             }
-            let draft_hints: Vec<Vec<u32>> = hints_text
-                .iter()
-                .map(|h| self.scheduler.tokenizer.encode_ordinary(h))
-                .collect();
+            let draft_hints = self.encode_draft_hints(hints_text).await?;
 
             let sample = SampleParams {
                 temperature: req.temperature.unwrap_or(0.0),
@@ -459,44 +492,50 @@ impl ParaBackend for ChonkBackend {
         tools: Option<&'a [Value]>,
         effort: ReasoningEffort,
     ) -> BoxFuture<'a, Result<(usize, usize), BackendError>> {
-        let base_tokens =
-            render_mistral_v15_prompt(&self.scheduler.tokenizer, messages, tools, effort, false);
-        // Compute the exact BPE-boundary-invariant prefix shared with any appended user lane:
-        // when `prefix_messages` ends in a `user` turn, `sanitize_mistral_turns` joins the lane's
-        // prompt with `"\n\n"`, which can both drop trailing `[/INST]` and merge trailing whitespace
-        // tokens (e.g. `"\n"` + `"\n\n"` -> `"\n\n\n"`). Taking the LCP against a probe suffix
-        // guarantees every fork lane hits 100% of the primed KV + GDP state via `<1ms` GPU fork!
-        let mut probe_msgs = messages.to_vec();
-        probe_msgs.push(RawChatMessage {
-            role: "user".to_string(),
-            content: Some(Value::String("\u{0001}".to_string())),
-            reasoning_content: None,
-            reasoning: None,
-            tool_calls: None,
-            tool_call_id: None,
-            id: None,
-            name: None,
-        });
-        let probe_tokens =
-            render_mistral_v15_prompt(&self.scheduler.tokenizer, &probe_msgs, tools, effort, false);
-        let lcp = base_tokens
-            .iter()
-            .zip(probe_tokens.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let prompt_tokens = if lcp > 0 {
-            base_tokens[..lcp].to_vec()
-        } else {
-            base_tokens
-        };
-        let bid = batch_id.to_string();
         Box::pin(async move {
+            let bytes = prompt_text_bytes(messages, tools, None);
+            let mut messages = messages.to_vec();
+            let tools = tools.map(<[Value]>::to_vec);
+            let prompt_tokens = self
+                .encode
+                .run(bytes, move |tok| {
+                    let render = |messages: &[RawChatMessage]| {
+                        render_mistral_v15_prompt(tok, messages, tools.as_deref(), effort, false)
+                    };
+                    let mut base_tokens = render(&messages);
+                    // Compute the exact BPE-boundary-invariant prefix shared with any appended user
+                    // lane: when `prefix_messages` ends in a `user` turn, `sanitize_mistral_turns`
+                    // joins the lane's prompt with `"\n\n"`, which can both drop trailing `[/INST]`
+                    // and merge trailing whitespace tokens (e.g. `"\n"` + `"\n\n"` -> `"\n\n\n"`).
+                    // Taking the LCP against a probe suffix guarantees every fork lane hits 100% of
+                    // the primed KV + GDP state via `<1ms` GPU fork!
+                    messages.push(RawChatMessage {
+                        role: "user".to_string(),
+                        content: Some(Value::String("\u{0001}".to_string())),
+                        reasoning_content: None,
+                        reasoning: None,
+                        tool_calls: None,
+                        tool_call_id: None,
+                        id: None,
+                        name: None,
+                    });
+                    let lcp = base_tokens
+                        .iter()
+                        .zip(&render(&messages))
+                        .take_while(|(a, b)| a == b)
+                        .count();
+                    if lcp > 0 {
+                        base_tokens.truncate(lcp);
+                    }
+                    base_tokens
+                })
+                .await?;
             validate_and_clamp_context(prompt_tokens.len(), 1, self.scheduler.max_context)?;
             let (tx, rx) = oneshot::channel();
             self.scheduler
                 .cmd_tx
                 .send(SchedulerCmd::PrimePrefix {
-                    batch_id: bid,
+                    batch_id: batch_id.to_string(),
                     prompt_tokens,
                     reply: tx,
                 })
@@ -507,97 +546,96 @@ impl ParaBackend for ChonkBackend {
         })
     }
 
-    fn submit_fork_lane(
-        &self,
-        batch_id: &str,
+    fn submit_fork_lane<'a>(
+        &'a self,
+        batch_id: &'a str,
         idx: usize,
-        req: &mut ForkBatchRequest,
+        req: &'a mut ForkBatchRequest,
         lane: ForkLaneSpec,
-    ) -> Result<LaneHandle, BackendError> {
-        let lane_id = lane.id.clone().unwrap_or_else(|| format!("lane-{idx}"));
-        let (prompt_tokens, reasoning_budget, preclosed_think, max_tokens) =
-            self.render_fork_lane(req, &lane)?;
+    ) -> BoxFuture<'a, Result<LaneHandle, BackendError>> {
+        Box::pin(async move {
+            let lane_id = lane.id.clone().unwrap_or_else(|| format!("lane-{idx}"));
+            let (prompt_tokens, reasoning_budget, preclosed_think, max_tokens) =
+                self.render_fork_lane(req, &lane).await?;
 
-        let (adapters, adapter_label, meta_think_scale, meta_answer_scale) = {
-            let cat = self.scheduler.catalog.lock().unwrap();
-            match cat.resolve_spec(lane.adapter.as_deref()) {
-                Some((resolved, label)) => {
-                    let ms = cat.metadata_think_lora_scale(&resolved);
-                    let ans = cat.metadata_answer_lora_scale(&resolved);
-                    (resolved, Some(label), ms, ans)
+            let (adapters, adapter_label, meta_think_scale, meta_answer_scale) = {
+                let cat = self.scheduler.catalog.lock().unwrap();
+                match cat.resolve_spec(lane.adapter.as_deref()) {
+                    Some((resolved, label)) => {
+                        let ms = cat.metadata_think_lora_scale(&resolved);
+                        let ans = cat.metadata_answer_lora_scale(&resolved);
+                        (resolved, Some(label), ms, ans)
+                    }
+                    None => (Vec::new(), None, None, None),
                 }
-                None => (Vec::new(), None, None, None),
-            }
-        };
-        let think_lora_scale = lane
-            .think_lora_scale
-            .or(req.think_lora_scale)
-            .or(meta_think_scale)
-            .unwrap_or_else(|| self.current_think_lora_scale())
-            .clamp(0.0, 1.0);
-        let answer_lora_scale = lane
-            .answer_lora_scale
-            .or(req.answer_lora_scale)
-            .or(meta_answer_scale)
-            .unwrap_or(1.0)
-            .clamp(0.0, 1.0);
+            };
+            let think_lora_scale = lane
+                .think_lora_scale
+                .or(req.think_lora_scale)
+                .or(meta_think_scale)
+                .unwrap_or_else(|| self.current_think_lora_scale())
+                .clamp(0.0, 1.0);
+            let answer_lora_scale = lane
+                .answer_lora_scale
+                .or(req.answer_lora_scale)
+                .or(meta_answer_scale)
+                .unwrap_or(1.0)
+                .clamp(0.0, 1.0);
 
-        let hints_text =
-            normalize_draft_hints(req.draft_hints.as_deref(), lane.draft_hints.as_deref());
-        let draft_hints: Vec<Vec<u32>> = hints_text
-            .iter()
-            .map(|h| self.scheduler.tokenizer.encode_ordinary(h))
-            .collect();
+            let hints_text =
+                normalize_draft_hints(req.draft_hints.as_deref(), lane.draft_hints.as_deref());
+            let draft_hints = self.encode_draft_hints(hints_text).await?;
 
-        let sample = SampleParams {
-            temperature: lane.temperature.or(req.temperature).unwrap_or(0.0),
-            top_p: lane.top_p.or(req.top_p).unwrap_or(1.0),
-            top_k: lane.top_k.or(req.top_k).unwrap_or(0),
-            min_p: lane.min_p.unwrap_or(0.0),
-            presence_penalty: lane.presence_penalty.or(req.presence_penalty).unwrap_or(0.0),
-            frequency_penalty: lane.frequency_penalty.unwrap_or(0.0),
-            repetition_penalty: lane
-                .repetition_penalty
-                .or(req.repetition_penalty)
-                .unwrap_or(1.0),
-        };
-        let stop_strings = lane.stop.map(|s| s.into_vec()).unwrap_or_default();
+            let sample = SampleParams {
+                temperature: lane.temperature.or(req.temperature).unwrap_or(0.0),
+                top_p: lane.top_p.or(req.top_p).unwrap_or(1.0),
+                top_k: lane.top_k.or(req.top_k).unwrap_or(0),
+                min_p: lane.min_p.unwrap_or(0.0),
+                presence_penalty: lane.presence_penalty.or(req.presence_penalty).unwrap_or(0.0),
+                frequency_penalty: lane.frequency_penalty.unwrap_or(0.0),
+                repetition_penalty: lane
+                    .repetition_penalty
+                    .or(req.repetition_penalty)
+                    .unwrap_or(1.0),
+            };
+            let stop_strings = lane.stop.map(|s| s.into_vec()).unwrap_or_default();
 
-        let lane_tools = lane.tools.as_deref().or(req.tools.as_deref());
-        let allow_tools = lane_tools.is_some_and(|t| !t.is_empty());
-        let record_dflash = req.record_dflash;
-        let (tx, rx) = tokio_mpsc::unbounded_channel();
-        self.scheduler
-            .cmd_tx
-            .send(SchedulerCmd::Submit(ScheduledRequest {
-                req_id: format!("{batch_id}-{lane_id}"),
-                batch_id: Some(batch_id.to_string()),
-                prompt_tokens,
+            let lane_tools = lane.tools.as_deref().or(req.tools.as_deref());
+            let allow_tools = lane_tools.is_some_and(|t| !t.is_empty());
+            let record_dflash = req.record_dflash;
+            let (tx, rx) = tokio_mpsc::unbounded_channel();
+            self.scheduler
+                .cmd_tx
+                .send(SchedulerCmd::Submit(ScheduledRequest {
+                    req_id: format!("{batch_id}-{lane_id}"),
+                    batch_id: Some(batch_id.to_string()),
+                    prompt_tokens,
+                    max_tokens,
+                    reasoning_budget,
+                    preclosed_think,
+                    allow_tools,
+                    record_dflash,
+                    return_state_vec: req.return_state_vec,
+                    cache_history: false,
+                    sample,
+                    stop_strings,
+                    adapters,
+                    adapter_label: adapter_label.clone(),
+                    think_lora_scale,
+                    answer_lora_scale,
+                    draft_hints,
+                    tx,
+                }))
+                .map_err(|_| BackendError::unavailable("scheduler stopped"))?;
+
+            Ok(LaneHandle {
+                idx,
+                id: lane_id,
+                loop_passes: lane.loop_passes.unwrap_or(1),
+                adapter: adapter_label,
                 max_tokens,
-                reasoning_budget,
-                preclosed_think,
-                allow_tools,
-                record_dflash,
-                return_state_vec: req.return_state_vec,
-                cache_history: false,
-                sample,
-                stop_strings,
-                adapters,
-                adapter_label: adapter_label.clone(),
-                think_lora_scale,
-                answer_lora_scale,
-                draft_hints,
-                tx,
-            }))
-            .map_err(|_| BackendError::unavailable("scheduler stopped"))?;
-
-        Ok(LaneHandle {
-            idx,
-            id: lane_id,
-            loop_passes: lane.loop_passes.unwrap_or(1),
-            adapter: adapter_label,
-            max_tokens,
-            rx,
+                rx,
+            })
         })
     }
 }
@@ -754,6 +792,29 @@ fn validate_and_clamp_context(
     Ok(requested_max_tokens.min(remaining).max(1))
 }
 
+/// Roughly how much text rendering these will encode. Only decides where the work runs.
+fn prompt_text_bytes(
+    messages: &[RawChatMessage],
+    tools: Option<&[Value]>,
+    response_format: Option<&Value>,
+) -> usize {
+    fn text_bytes(value: &Value) -> usize {
+        match value {
+            Value::String(s) => s.len(),
+            Value::Array(items) => items.iter().map(text_bytes).sum(),
+            Value::Object(fields) => fields.iter().map(|(k, v)| k.len() + text_bytes(v)).sum(),
+            _ => 4,
+        }
+    }
+    messages
+        .iter()
+        .flat_map(|m| m.content.iter().chain(m.tool_calls.iter().flatten()))
+        .chain(tools.unwrap_or_default())
+        .chain(response_format)
+        .map(text_bytes)
+        .sum()
+}
+
 pub fn redact_secret(text: &str, secret: Option<&str>) -> String {
     match secret.filter(|s| !s.is_empty()) {
         Some(s) => text.replace(s, "[REDACTED]"),
@@ -787,6 +848,123 @@ pub fn extract_prediction_text(val: &Value) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Duration;
+    use tower::ServiceExt;
+
+    /// Router over the mock scheduler, and the length of every prompt that reaches it.
+    fn mock_app() -> (Arc<ChonkBackend>, Router, std::sync::mpsc::Receiver<usize>) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        let scheduler = SchedulerHandle::spawn_mock(
+            Default::default(),
+            Arc::new(crate::tekken::TekkenTokenizer::synthetic_v15()),
+            crate::lora::AdapterCatalog::from_summaries(None, vec![]),
+            4,
+            131_072,
+            3,
+            Some(Arc::new(move |req, tok| {
+                let _ = tx.send(req.prompt_tokens.len());
+                vec![tok.special.eos]
+            })),
+        );
+        let backend = Arc::new(ChonkBackend::new(
+            "mock".into(),
+            16,
+            ReasoningEffort::Low,
+            None,
+            Arc::new(scheduler),
+        ));
+        (backend.clone(), build_chonk_router(backend, None), rx)
+    }
+
+    fn post(path: &str, prefix: Option<&str>, body: &Value) -> Request {
+        let mut req = Request::post(path).header("content-type", "application/json");
+        if let Some(handle) = prefix {
+            req = req.header(para_core::PREFIX_HEADER, handle);
+        }
+        req.body(axum::body::Body::from(body.to_string())).unwrap()
+    }
+
+    /// Every route that encodes client text must wait its turn in the pool without holding a worker,
+    /// and must not do the work at all if the client leaves first.
+    #[tokio::test]
+    async fn every_encoding_route_goes_through_the_pool() {
+        let (backend, app, prompts) = mock_app();
+        let long = "0123456789 ".repeat(2000);
+        let messages = json!([{"role": "user", "content": long}]);
+        let saved = app
+            .clone()
+            .oneshot(post("/v1/fork_batch", Some("save"), &json!({
+                "prefix_messages": messages, "lanes": [{"prompt": "a"}],
+            })))
+            .await
+            .unwrap();
+        let handle = saved.headers()[para_core::PREFIX_HEADER].to_str().unwrap().to_string();
+        while prompts.try_recv().is_ok() {}
+
+        let short = json!([{"role": "user", "content": "hi"}]);
+        let lanes = json!([{"prompt": "a"}, {"prompt": "b"}]);
+        let cases = [
+            ("chat", "/v1/chat/completions", None, json!({"messages": messages}), 1),
+            ("tools", "/v1/chat/completions", None, json!({"messages": short, "tools": [
+                {"type": "function", "function": {"name": "f", "description": long}},
+            ]}), 1),
+            ("response_format", "/v1/chat/completions", None, json!({"messages": short,
+                "response_format": {"type": "json_schema", "json_schema": {"schema": {"title": long}}},
+            }), 1),
+            ("prediction", "/v1/chat/completions", None,
+                json!({"messages": short, "prediction": long}), 1),
+            ("fork", "/v1/fork_batch", None,
+                json!({"prefix_messages": messages, "lanes": lanes}), 2),
+            ("fork lane", "/v1/fork_batch", None,
+                json!({"prefix_messages": short, "lanes": [{"prompt": long}]}), 1),
+            ("continue", "/v1/fork_batch/continue", Some(handle.as_str()),
+                json!({"prefix_messages": [], "lanes": lanes}), 2),
+        ];
+        for (name, path, prefix, body, expected_prompts) in &cases {
+            let all_slots = backend.encode.running.available_permits() as u32;
+            let busy = backend.encode.running.acquire_many(all_slots).await.unwrap();
+            let abandoned = app.clone().oneshot(post(path, *prefix, body));
+            let waiting = tokio::time::timeout(Duration::from_millis(50), abandoned).await;
+            assert!(waiting.is_err(), "{name} did not wait for the pool");
+            let health = app
+                .clone()
+                .oneshot(Request::get("/health").body(axum::body::Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(health.status(), StatusCode::OK);
+            drop(busy);
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            assert!(prompts.try_recv().is_err(), "{name} ran after its client left");
+
+            let done = app.clone().oneshot(post(path, *prefix, body)).await.unwrap();
+            assert_eq!(done.status(), StatusCode::OK, "{name}");
+            assert_eq!(prompts.try_iter().count(), *expected_prompts, "{name}");
+        }
+    }
+
+    /// A streamed fork answers first and encodes its lanes in a background task, which has to notice
+    /// a disconnect by itself.
+    #[tokio::test]
+    async fn streamed_fork_stops_encoding_when_the_client_leaves() {
+        let (backend, app, _prompts) = mock_app();
+        let running = &backend.encode.running;
+        let all_slots = running.available_permits() as u32;
+        let body = json!({"stream": true, "lanes": [{"prompt": "7 ".repeat(4000)}]});
+        for client_leaves in [false, true] {
+            let response = app.clone().oneshot(post("/v1/fork_batch", None, &body)).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            // The background task has not run yet on this single-threaded runtime.
+            let busy = running.acquire_many(all_slots).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+            if client_leaves {
+                drop(response);
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+            // Released slots go straight to whoever is queued for one.
+            drop(busy);
+            assert_eq!(running.try_acquire_many(all_slots).is_ok(), client_leaves);
+        }
+    }
 
     #[test]
     fn state_vec_requests_default_off() {
